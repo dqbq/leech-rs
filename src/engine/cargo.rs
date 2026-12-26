@@ -263,7 +263,7 @@ pub fn win_cache_tag_exact(folder: &Path) -> bool {
     #[cfg(windows)]
     {
         match win_read_local(folder, "CACHEDIR.TAG", None, false) {
-            Some(bytes) => bytes == super::super::scan::CACHE_TAG_HEADER,
+            Some(bytes) => bytes == super::scan::CACHE_TAG_HEADER,
             None => false,
         }
     }
@@ -722,7 +722,11 @@ mod tests {
         // then a short tag.
         let cache = root.join("cache");
         std::fs::create_dir_all(&cache).unwrap();
-        std::fs::write(cache.join("CACHEDIR.TAG"), super::super::scan::CACHE_TAG_HEADER).unwrap();
+        std::fs::write(
+            cache.join("CACHEDIR.TAG"),
+            super::super::scan::CACHE_TAG_HEADER,
+        )
+        .unwrap();
         assert!(win_cache_tag_exact(&cache));
         std::fs::write(cache.join("CACHEDIR.TAG"), b"Signature: deadbeef").unwrap();
         assert!(!win_cache_tag_exact(&cache));

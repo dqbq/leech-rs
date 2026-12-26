@@ -1020,7 +1020,7 @@ impl LeechView {
         #[cfg(target_os = "macos")]
         {
             self.note = Some(if spawned {
-            "Menu bar helper started.".to_string()
+                "Menu bar helper started.".to_string()
             } else {
                 "Could not start the menu bar helper.".to_string()
             });
