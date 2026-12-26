@@ -281,7 +281,10 @@ mod tests {
     #[test]
     fn picker_path_removes_exactly_one_trailing_newline() {
         assert_eq!(picker_path("/tmp/with space \n"), "/tmp/with space ");
-        assert_eq!(picker_path("/tmp/ends in newline\n\n"), "/tmp/ends in newline\n");
+        assert_eq!(
+            picker_path("/tmp/ends in newline\n\n"),
+            "/tmp/ends in newline\n"
+        );
         assert_eq!(picker_path("/tmp/no newline"), "/tmp/no newline");
         assert_eq!(picker_path("\n"), "");
         assert_eq!(picker_path(""), "");

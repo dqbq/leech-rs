@@ -277,7 +277,10 @@ mod tests {
         ];
         let f = Filter::default();
         let dev = PathBuf::from("/home/u/dev");
-        assert_eq!(f.matched_bytes_under(&items, &scope(), &dev, NOW), 12_000_000);
+        assert_eq!(
+            f.matched_bytes_under(&items, &scope(), &dev, NOW),
+            12_000_000
+        );
         assert_eq!(
             f.matched_bytes_under(&items, &scope(), &scope(), NOW),
             15_000_000

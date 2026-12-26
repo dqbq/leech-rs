@@ -434,8 +434,7 @@ fn scan_dir(
     let scan_child = |child_name: &String, child_path: &PathBuf| -> Node {
         let child_meta = fs::metadata(child_path).ok();
         if let Some(meta) = &child_meta
-            && ((ctx.root_dev != 0 && device(meta) != ctx.root_dev)
-                || is_mount_root(child_path))
+            && ((ctx.root_dev != 0 && device(meta) != ctx.root_dev) || is_mount_root(child_path))
         {
             // Mounted subdirectory: skip it, mark incomplete.
             return Node {
@@ -527,8 +526,8 @@ fn emit_snapshot(root: &Node, own_marks: u16, progress: &ProgressFn) {
     let mut partial = root.clone();
     partial.bytes = partial.loose.iter().map(|f| f.bytes).sum::<u64>()
         + partial.children.iter().map(|c| c.bytes).sum::<u64>();
-    partial.files = partial.loose.len() as u64
-        + partial.children.iter().map(|c| c.files).sum::<u64>();
+    partial.files =
+        partial.loose.len() as u64 + partial.children.iter().map(|c| c.files).sum::<u64>();
     partial.newest = partial
         .children
         .iter()

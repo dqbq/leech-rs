@@ -120,7 +120,7 @@ pub fn page_count(total: usize, per_page: usize) -> usize {
 
 /// The rows on `page`, clamped to the last page when `page` is past
 /// the end. Empty when there are no rows or `per_page` is 0.
-pub fn page_slice<'a, T>(items: &'a [T], page: usize, per_page: usize) -> &'a [T] {
+pub fn page_slice<T>(items: &[T], page: usize, per_page: usize) -> &[T] {
     let pages = page_count(items.len(), per_page);
     if pages == 0 {
         return &items[..0];

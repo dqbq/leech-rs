@@ -96,11 +96,7 @@ fn button(id: impl Into<ElementId>, label: String, active: bool) -> Stateful<Div
         .px_3()
         .py_1()
         .rounded_md()
-        .bg(if active {
-            rgb(0x7f1d1d)
-        } else {
-            rgb(0x334155)
-        })
+        .bg(if active { rgb(0x7f1d1d) } else { rgb(0x334155) })
         .cursor_pointer()
         .hover(|style| style.bg(rgb(0x475569)))
         .child(label)
@@ -163,31 +159,33 @@ impl LeechView {
             thread_done.store(true, Ordering::Relaxed);
         });
 
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
-            let snapshot = slot.lock().ok().and_then(|mut slot| slot.take());
-            let finished = done.load(Ordering::Relaxed);
-            if snapshot.is_none() && !finished {
-                continue;
-            }
-            let alive = this.update(cx, |this, cx| {
-                if this.scan_gen == generation {
-                    if let Some(disk) = snapshot {
-                        this.disk = Some(Arc::new(disk));
-                    }
-                    if finished {
-                        this.scanning = false;
-                        if let Some(disk) = &this.disk {
-                            this.selection.retain_existing(&disk.items);
-                        }
-                    }
-                    cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let snapshot = slot.lock().ok().and_then(|mut slot| slot.take());
+                let finished = done.load(Ordering::Relaxed);
+                if snapshot.is_none() && !finished {
+                    continue;
                 }
-            });
-            if finished || alive.is_err() {
-                break;
+                let alive = this.update(cx, |this, cx| {
+                    if this.scan_gen == generation {
+                        if let Some(disk) = snapshot {
+                            this.disk = Some(Arc::new(disk));
+                        }
+                        if finished {
+                            this.scanning = false;
+                            if let Some(disk) = &this.disk {
+                                this.selection.retain_existing(&disk.items);
+                            }
+                        }
+                        cx.notify();
+                    }
+                });
+                if finished || alive.is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -686,11 +684,14 @@ impl Render for LeechView {
                             format!("Size ≥ {}", SIZE_LABELS[self.filter.size_idx]),
                             self.filter.size_idx > 0,
                         )
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.filter.size_idx = (this.filter.size_idx + 1) % SIZE_LABELS.len();
-                            this.filter_changed();
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.filter.size_idx =
+                                    (this.filter.size_idx + 1) % SIZE_LABELS.len();
+                                this.filter_changed();
+                                cx.notify();
+                            },
+                        )),
                     )
                     .child(
                         button(
@@ -698,39 +699,44 @@ impl Render for LeechView {
                             format!("Unchanged ≥ {}", AGE_LABELS[self.filter.age_idx]),
                             self.filter.age_idx > 0,
                         )
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.filter.age_idx = (this.filter.age_idx + 1) % AGE_LABELS.len();
-                            this.filter_changed();
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.filter.age_idx = (this.filter.age_idx + 1) % AGE_LABELS.len();
+                                this.filter_changed();
+                                cx.notify();
+                            },
+                        )),
                     )
                     .child(
-                        button("matches-only", "Matches only".to_string(), self.matches_only)
-                            .on_click(cx.listener(|this, _event, _window, cx| {
+                        button(
+                            "matches-only",
+                            "Matches only".to_string(),
+                            self.matches_only,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
                                 this.matches_only = !this.matches_only;
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     )
-                    .child(button("reset-filters", "Reset".to_string(), false).on_click(
-                        cx.listener(|this, _event, _window, cx| {
-                            this.filter.reset();
-                            this.matches_only = false;
-                            this.page = 0;
-                            this.selection.clear();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(div().flex_1())
                     .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x94a3b8))
-                            .child(format!(
-                                "{} matched · {}",
-                                count_text(matched_count as u64),
-                                size_text(matched_bytes)
-                            )),
-                    ),
+                        button("reset-filters", "Reset".to_string(), false).on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.filter.reset();
+                                this.matches_only = false;
+                                this.page = 0;
+                                this.selection.clear();
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(div().flex_1())
+                    .child(div().text_sm().text_color(rgb(0x94a3b8)).child(format!(
+                        "{} matched · {}",
+                        count_text(matched_count as u64),
+                        size_text(matched_bytes)
+                    ))),
             )
             .child(
                 div()
@@ -842,26 +848,23 @@ impl Render for LeechView {
                                         }),
                                     )
                                 }))
+                                .child(button("inspect-open", "Open".to_string(), false).on_click(
+                                    cx.listener(move |_this, _event, _window, _cx| {
+                                        let path = open_path.clone();
+                                        std::thread::spawn(move || {
+                                            crate::platform::open_path(&path);
+                                        });
+                                    }),
+                                ))
                                 .child(
-                                    button("inspect-open", "Open".to_string(), false).on_click(
+                                    button("inspect-reveal", "Reveal".to_string(), false).on_click(
                                         cx.listener(move |_this, _event, _window, _cx| {
-                                            let path = open_path.clone();
+                                            let path = reveal_path.clone();
                                             std::thread::spawn(move || {
-                                                crate::platform::open_path(&path);
+                                                crate::platform::reveal_path(&path);
                                             });
                                         }),
                                     ),
-                                )
-                                .child(
-                                    button("inspect-reveal", "Reveal".to_string(), false)
-                                        .on_click(cx.listener(
-                                            move |_this, _event, _window, _cx| {
-                                                let path = reveal_path.clone();
-                                                std::thread::spawn(move || {
-                                                    crate::platform::reveal_path(&path);
-                                                });
-                                            },
-                                        )),
                                 )
                                 .child(
                                     button("inspect-copy", "Copy Path".to_string(), false)
@@ -982,9 +985,7 @@ impl Render for LeechView {
                                 div()
                                     .text_sm()
                                     .text_color(rgb(0x94a3b8))
-                                    .child(age_text(
-                                        now.saturating_sub(item.newest) / 86_400,
-                                    )),
+                                    .child(age_text(now.saturating_sub(item.newest) / 86_400)),
                             )
                             .into_any_element()
                     })
@@ -1013,16 +1014,12 @@ impl Render for LeechView {
                             )))
                             .child(div().flex_1())
                             .children((!reviewing).then(|| {
-                                button(
-                                    "cleanup-sort",
-                                    format!("{} ↓", self.sort.label()),
-                                    false,
-                                )
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.sort = this.sort.toggle();
-                                    this.page = 0;
-                                    cx.notify();
-                                }))
+                                button("cleanup-sort", format!("{} ↓", self.sort.label()), false)
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.sort = this.sort.toggle();
+                                        this.page = 0;
+                                        cx.notify();
+                                    }))
                             }))
                             .children((!reviewing && page > 0).then(|| {
                                 button("cleanup-prev", "‹ Prev".to_string(), false).on_click(
@@ -1033,10 +1030,11 @@ impl Render for LeechView {
                                 )
                             }))
                             .children((!reviewing).then(|| {
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(0x94a3b8))
-                                    .child(format!("Page {} of {}", page + 1, pages))
+                                div().text_sm().text_color(rgb(0x94a3b8)).child(format!(
+                                    "Page {} of {}",
+                                    page + 1,
+                                    pages
+                                ))
                             }))
                             .children((!reviewing && page + 1 < pages).then(|| {
                                 button("cleanup-next", "Next ›".to_string(), false).on_click(
@@ -1169,18 +1167,22 @@ impl Render for LeechView {
                             )
                             .child(div().text_sm().text_color(rgb(0x94a3b8)).child(summary)),
                     )
-                    .child(button("home", "Home".to_string(), false).on_click(
-                        cx.listener(|this, _event, _window, cx| {
-                            if let Some(home) = crate::platform::home_dir() {
-                                this.set_root(home, cx);
-                            }
-                        }),
-                    ))
-                    .child(button("open-folder", "Open…".to_string(), false).on_click(
-                        cx.listener(|this, _event, _window, cx| {
-                            this.pick_folder(cx);
-                        }),
-                    ))
+                    .child(
+                        button("home", "Home".to_string(), false).on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                if let Some(home) = crate::platform::home_dir() {
+                                    this.set_root(home, cx);
+                                }
+                            },
+                        )),
+                    )
+                    .child(
+                        button("open-folder", "Open…".to_string(), false).on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.pick_folder(cx);
+                            },
+                        )),
+                    )
                     .child(
                         button("volumes", "Volumes".to_string(), self.show_volumes).on_click(
                             cx.listener(|this, _event, _window, cx| {
@@ -1202,14 +1204,16 @@ impl Render for LeechView {
                             },
                             in_cleanup,
                         )
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.view = if this.view == View::Map {
-                                View::Cleanup
-                            } else {
-                                View::Map
-                            };
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.view = if this.view == View::Map {
+                                    View::Cleanup
+                                } else {
+                                    View::Map
+                                };
+                                cx.notify();
+                            },
+                        )),
                     )
                     .children(can_go_up.then(|| {
                         button("up", "Up".to_string(), false).on_click(cx.listener(
@@ -1231,9 +1235,11 @@ impl Render for LeechView {
                             },
                             false,
                         )
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.start_scan(cx);
-                        })),
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.start_scan(cx);
+                            },
+                        )),
                     ),
             )
             .child(toolbar)

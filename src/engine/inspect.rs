@@ -260,11 +260,7 @@ mod tests {
         assert_eq!(folder.age_days, 2);
         assert!(folder.is_dir);
 
-        let bloat = inspect_node(
-            &node("/home/u/proj/target", Some(Kind::Rust)),
-            &root(),
-            NOW,
-        );
+        let bloat = inspect_node(&node("/home/u/proj/target", Some(Kind::Rust)), &root(), NOW);
         assert_eq!(bloat.title, "proj");
         assert_eq!(bloat.kind_label, "Rust builds");
         assert_eq!(bloat.remedy, "Comes back with cargo build");
