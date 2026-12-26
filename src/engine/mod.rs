@@ -23,5 +23,8 @@ pub mod render;
 pub mod scan;
 pub mod trash;
 pub mod treemap;
+// Update state machine: UI wiring lands next wave; surface is
+// fake-runner tested meanwhile.
+#[allow(dead_code)]
 pub mod updates;
 pub mod worktrees;

@@ -35,18 +35,18 @@ mod ui;
 mod volumes;
 
 use std::io::Write;
-use std::path::PathBuf;
 #[cfg(any(windows, test))]
 use std::path::Component;
 #[cfg(any(windows, target_os = "macos", test))]
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use engine::format::{count_text, size_text};
 use engine::render::{
-    FrameSpec, cell_count_mode, encode_png, parse_render_mode, playback_progress, render_at_mode,
-    parse_shot_mode, render_shot_mode,
+    FrameSpec, cell_count_mode, encode_png, parse_render_mode, parse_shot_mode, playback_progress,
+    render_at_mode, render_shot_mode,
 };
 use engine::scan::{kinds_in_order, scan};
 
@@ -257,8 +257,7 @@ fn run_macos_flag(flag: &str) -> ExitCode {
 /// and nothing was kept, as upstream reports success there too.
 #[cfg(target_os = "macos")]
 fn menu_scan() -> ExitCode {
-    let Some(home) = platform::home_dir()
-        .filter(|home| engine::menu_summary::valid_home(home))
+    let Some(home) = platform::home_dir().filter(|home| engine::menu_summary::valid_home(home))
     else {
         return ExitCode::from(2);
     };
@@ -285,8 +284,7 @@ fn menu_scan() -> ExitCode {
 /// foreign link (see `platform::link_app`).
 #[cfg(target_os = "macos")]
 fn link_app() -> ExitCode {
-    let Some(home) = platform::home_dir()
-        .filter(|home| engine::menu_summary::valid_home(home))
+    let Some(home) = platform::home_dir().filter(|home| engine::menu_summary::valid_home(home))
     else {
         eprintln!("leech: HOME is not a usable home directory");
         return ExitCode::FAILURE;
@@ -325,8 +323,7 @@ fn link_app() -> ExitCode {
 /// Absent is success; a real app or foreign link stays.
 #[cfg(target_os = "macos")]
 fn unlink_app() -> ExitCode {
-    let Some(home) = platform::home_dir()
-        .filter(|home| engine::menu_summary::valid_home(home))
+    let Some(home) = platform::home_dir().filter(|home| engine::menu_summary::valid_home(home))
     else {
         eprintln!("leech: HOME is not a usable home directory");
         return ExitCode::FAILURE;

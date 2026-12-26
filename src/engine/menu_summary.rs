@@ -168,9 +168,9 @@ pub fn lock_path(home: &Path) -> Option<PathBuf> {
 /// opt-in moment. `0700` on Unix, as upstream. An existing
 /// directory keeps its permissions.
 pub fn prepare_support_dir(home: &Path) -> io::Result<PathBuf> {
-    let dir = support_dir(home).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "unusable home directory")
-    })?;
+    let dir = support_dir(home)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unusable home directory"))?;
+    #[cfg(unix)]
     let existed = dir.is_dir();
     fs::create_dir_all(&dir)?;
     #[cfg(unix)]
@@ -197,9 +197,8 @@ pub enum SaveOutcome {
 /// same directory, renamed over the plist, so a reader never sees
 /// half a summary (upstream `writeToFile:atomically:YES`).
 pub fn save_summary(home: &Path, summary: &Summary) -> io::Result<SaveOutcome> {
-    let dir = support_dir(home).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "unusable home directory")
-    })?;
+    let dir = support_dir(home)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unusable home directory"))?;
     if !dir.is_dir() {
         return Ok(SaveOutcome::Skipped);
     }
@@ -377,9 +376,7 @@ fn parse_plist_date(text: &str) -> Option<u64> {
     if bytes.len() != 20 || bytes[19] != b'Z' || bytes[10] != b'T' {
         return None;
     }
-    let field = |range: std::ops::Range<usize>| -> Option<u64> {
-        text.get(range)?.parse().ok()
-    };
+    let field = |range: std::ops::Range<usize>| -> Option<u64> { text.get(range)?.parse().ok() };
     if bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' || bytes[16] != b':' {
         return None;
     }

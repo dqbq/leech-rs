@@ -41,7 +41,7 @@ use super::format::{age_text, count_text, size_text};
 use super::frames::{FrameCell, FrameOptions, layout_frames};
 use super::inspect::item_title;
 use super::material::{
-    BG_HEX, BONE_HEX, CATEGORY_FROM_HEX, CATEGORY_TO_HEX, DEFAULT_TURN, FRESH_HEX, FaceKind,
+    BG_HEX, BONE_HEX, DEFAULT_TURN, FRESH_HEX, FaceKind,
     GLASS_TINT, MaterialMode, PILL_ON_HEX, Point, Rgba, SEARCH_BORDER_HEX, SOLID_HEX,
     TUBE_BORDER_HEX, TUBE_KEEP_HEX, TUBE_RED_HEX, Vessel, air_glow, drop_outline, dry_tint,
     extrude_polygon, face_shade, glass_stops, layer_projection, layer_target, liquid_color,
@@ -935,7 +935,11 @@ fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, level: 
             };
             let vein = marble_vein(seed, local_x as f32, local_y as f32, scale);
             let pool = marble_pool(seed, local_x as f32, local_y as f32, scale);
-            let label_fade = if local_y < 62.0 { (local_y / 62.0) as f32 } else { 1.0 };
+            let label_fade = if local_y < 62.0 {
+                (local_y / 62.0) as f32
+            } else {
+                1.0
+            };
             let strength = if in_liquid { 0.34 } else { 0.16 * label_fade };
             let mut color = scale_col(base, 0.86 + 0.26 * pool);
             color = lerp_col(color, hex_col(BONE_HEX), vein * strength);
@@ -1274,7 +1278,10 @@ fn shot_tiles_selected(
     // Review selected outline: inside-edge 2.25pt bone band +
     // white halo, following vessel radius (look.blood).
     for cell in &cells {
-        if selected.iter().any(|path| path == &cell.path || path == &cell.deep_path) {
+        if selected
+            .iter()
+            .any(|path| path == &cell.path || path == &cell.deep_path)
+        {
             let rect = at(cell.rect);
             canvas.stroke_rounded_rect(
                 Rect::new(rect.x - 3.0, rect.y - 3.0, rect.w + 6.0, rect.h + 6.0),
@@ -1284,7 +1291,12 @@ fn shot_tiles_selected(
             );
             for inset in [0.0, 1.0, 2.0] {
                 canvas.stroke_rounded_rect(
-                    Rect::new(rect.x + inset, rect.y + inset, rect.w - inset * 2.0, rect.h - inset * 2.0),
+                    Rect::new(
+                        rect.x + inset,
+                        rect.y + inset,
+                        rect.w - inset * 2.0,
+                        rect.h - inset * 2.0,
+                    ),
                     9.0,
                     hex_col(0xf4eae4),
                     0.95,
@@ -2033,10 +2045,6 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
     (SHOT_WIDTH, SHOT_HEIGHT, canvas.pixels)
 }
 
-/// Hand-rolled PNG encoder (stored zlib blocks, no new crate):
-/// signature, IHDR, one IDAT, IEND. Larger than a compressed
-/// PNG (~5 MB at 1440x900) but dependency-free and exact.
-
 /// `--shot` modes: flat/3D window, review screen, updates panel,
 /// menu-bar panel (upstream reference sizes).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2101,7 +2109,16 @@ fn render_shot_review(disk: &Disk, now: u64) -> (u32, u32, Vec<u8>) {
     let mut canvas = Canvas::new(1200, 750, hex_col(BG_HEX));
     let bone = hex_col(BONE_HEX);
     paint_drop(&mut canvas, Rect::new(16.0, 10.0, 30.0, 34.0), None);
-    draw_text(&mut canvas, 54.0, 10.0, 32.0, bone, 1.0, Face::Serif, "Leech");
+    draw_text(
+        &mut canvas,
+        54.0,
+        10.0,
+        32.0,
+        bone,
+        1.0,
+        Face::Serif,
+        "Leech",
+    );
     draw_text(
         &mut canvas,
         196.0,
@@ -2125,7 +2142,16 @@ fn render_shot_review(disk: &Disk, now: u64) -> (u32, u32, Vec<u8>) {
     // Panel.
     let x = 882.0;
     let w = 296.0;
-    draw_text(&mut canvas, x, 108.0, 21.0, bone, 1.0, Face::SansSemiBold, "Review cleanup");
+    draw_text(
+        &mut canvas,
+        x,
+        108.0,
+        21.0,
+        bone,
+        1.0,
+        Face::SansSemiBold,
+        "Review cleanup",
+    );
     let total: u64 = chosen.iter().map(|item| item.bytes).sum();
     draw_text(
         &mut canvas,
@@ -2155,7 +2181,16 @@ fn render_shot_review(disk: &Disk, now: u64) -> (u32, u32, Vec<u8>) {
             Face::SansSemiBold,
             &crate::fonts::fit(Face::SansSemiBold, &name, 13.0, w - 80.0),
         );
-        draw_text_right(&mut canvas, x + w, y, 13.0, bone, 0.82, Face::Sans, &size_text(item.bytes));
+        draw_text_right(
+            &mut canvas,
+            x + w,
+            y,
+            13.0,
+            bone,
+            0.82,
+            Face::Sans,
+            &size_text(item.bytes),
+        );
         draw_text(
             &mut canvas,
             x,
@@ -2177,7 +2212,16 @@ fn render_shot_review(disk: &Disk, now: u64) -> (u32, u32, Vec<u8>) {
     .iter()
     .enumerate()
     {
-        draw_text(&mut canvas, x, y + 8.0 + i as f64 * 17.0, 12.0, bone, 0.80, Face::SansMedium, line);
+        draw_text(
+            &mut canvas,
+            x,
+            y + 8.0 + i as f64 * 17.0,
+            12.0,
+            bone,
+            0.80,
+            Face::SansMedium,
+            line,
+        );
     }
     // Back + Move buttons at panel bottom.
     pill(&mut canvas, Rect::new(x, 692.0, 70.0, 34.0), "Back", false);
@@ -2204,10 +2248,27 @@ fn render_shot_updates() -> (u32, u32, Vec<u8>) {
     let mut canvas = Canvas::new(900, 784, hex_col(0x201a1d));
     let bone = hex_col(BONE_HEX);
     let t = |canvas: &mut Canvas, x: f64, y: f64, size: f64, alpha: f32, face: Face, text: &str| {
-        draw_text(canvas, x * scale, y * scale, size * scale, bone, alpha, face, text);
+        draw_text(
+            canvas,
+            x * scale,
+            y * scale,
+            size * scale,
+            bone,
+            alpha,
+            face,
+            text,
+        );
     };
     paint_drop(&mut canvas, Rect::new(32.0, 32.0, 112.0, 112.0), None);
-    t(&mut canvas, 82.0, 22.0, 19.0, 1.0, Face::SansSemiBold, "Leech 0.3.0 is available");
+    t(
+        &mut canvas,
+        82.0,
+        22.0,
+        19.0,
+        1.0,
+        Face::SansSemiBold,
+        "Leech 0.3.0 is available",
+    );
     for (i, line) in wrap_text(
         Face::Sans,
         "You have Leech 0.2.1. Homebrew will update this copy of Leech.",
@@ -2217,10 +2278,23 @@ fn render_shot_updates() -> (u32, u32, Vec<u8>) {
     .iter()
     .enumerate()
     {
-        t(&mut canvas, 22.0, 58.0 + i as f64 * 18.0, 13.0, 0.88, Face::Sans, line);
+        t(
+            &mut canvas,
+            22.0,
+            58.0 + i as f64 * 18.0,
+            13.0,
+            0.88,
+            Face::Sans,
+            line,
+        );
     }
     // Notes box.
-    canvas.rounded_rect(Rect::new(44.0, 220.0, 812.0, 310.0), 12.0, hex_col(0x161013), 1.0);
+    canvas.rounded_rect(
+        Rect::new(44.0, 220.0, 812.0, 310.0),
+        12.0,
+        hex_col(0x161013),
+        1.0,
+    );
     let notes = "Full 1:1 completion.\n\n- Menu bar helper and summary\n- Homebrew install update\n- Bengali folder names\n- Visual fidelity pass";
     let mut y = 118.0;
     for line in notes.lines() {
@@ -2246,7 +2320,12 @@ fn render_shot_updates() -> (u32, u32, Vec<u8>) {
         (351.0, 77.0, "Close", false),
     ] {
         let rect = Rect::new(x * scale, by * scale, w * scale, 68.0);
-        canvas.rounded_rect(rect, 16.0, hex_col(if red { FRESH_HEX } else { 0x44373c }), 1.0);
+        canvas.rounded_rect(
+            rect,
+            16.0,
+            hex_col(if red { FRESH_HEX } else { 0x44373c }),
+            1.0,
+        );
         let tw = text_width(Face::SansSemiBold, label, 26.0);
         draw_text(
             &mut canvas,
@@ -2270,8 +2349,26 @@ fn render_shot_menu(disk: &Disk) -> (u32, u32, Vec<u8>) {
     let bone = hex_col(BONE_HEX);
     let (cleanup, trash) = super::menu_summary::menu_totals(disk);
     paint_drop(&mut canvas, Rect::new(30.0, 26.0, 64.0, 64.0), None);
-    draw_text(&mut canvas, 104.0, 26.0, 44.0, bone, 1.0, Face::Serif, "Leech");
-    draw_text_right(&mut canvas, 656.0, 36.0, 24.0, bone, 0.75, Face::Sans, "This Mac");
+    draw_text(
+        &mut canvas,
+        104.0,
+        26.0,
+        44.0,
+        bone,
+        1.0,
+        Face::Serif,
+        "Leech",
+    );
+    draw_text_right(
+        &mut canvas,
+        656.0,
+        36.0,
+        24.0,
+        bone,
+        0.75,
+        Face::Sans,
+        "This Mac",
+    );
     draw_text(
         &mut canvas,
         36.0,
@@ -2286,7 +2383,14 @@ fn render_shot_menu(disk: &Disk) -> (u32, u32, Vec<u8>) {
     let meter = Rect::new(36.0, 196.0, 620.0, 24.0);
     canvas.rounded_rect(meter, 12.0, hex_col(0xfff7f2), 1.0);
     let used_w = meter.w * 0.72;
-    canvas.gradient_rect(Rect::new(meter.x, meter.y, used_w, 24.0), 12.0, hex_col(0x571328), hex_col(0x9c354b), true, 1.0);
+    canvas.gradient_rect(
+        Rect::new(meter.x, meter.y, used_w, 24.0),
+        12.0,
+        hex_col(0x571328),
+        hex_col(0x9c354b),
+        true,
+        1.0,
+    );
     let clean_w = (meter.w * 0.08).min(used_w);
     canvas.gradient_rect(
         Rect::new(meter.x + used_w - clean_w, meter.y, clean_w, 24.0),
@@ -2296,25 +2400,137 @@ fn render_shot_menu(disk: &Disk) -> (u32, u32, Vec<u8>) {
         true,
         1.0,
     );
-    draw_text(&mut canvas, 36.0, 234.0, 26.0, hex_col(0xd4c9cc), 1.0, Face::Sans, "Used of total");
-    draw_text(&mut canvas, 36.0, 292.0, 26.0, hex_col(0xff5366), 1.0, Face::SansSemiBold, "●");
-    draw_text(&mut canvas, 72.0, 290.0, 30.0, bone, 1.0, Face::SansSemiBold, "Cleanup estimate");
-    draw_text_right(&mut canvas, 656.0, 288.0, 36.0, bone, 1.0, Face::SansSemiBold, &size_text(cleanup));
-    draw_text(&mut canvas, 36.0, 336.0, 24.0, bone, 0.72, Face::Sans, "Scanned just now");
-    draw_text(&mut canvas, 36.0, 386.0, 26.0, bone, 0.88, Face::Sans, "Already in Trash");
-    draw_text_right(&mut canvas, 656.0, 386.0, 26.0, bone, 0.88, Face::Sans, &size_text(trash));
+    draw_text(
+        &mut canvas,
+        36.0,
+        234.0,
+        26.0,
+        hex_col(0xd4c9cc),
+        1.0,
+        Face::Sans,
+        "Used of total",
+    );
+    draw_text(
+        &mut canvas,
+        36.0,
+        292.0,
+        26.0,
+        hex_col(0xff5366),
+        1.0,
+        Face::SansSemiBold,
+        "●",
+    );
+    draw_text(
+        &mut canvas,
+        72.0,
+        290.0,
+        30.0,
+        bone,
+        1.0,
+        Face::SansSemiBold,
+        "Cleanup estimate",
+    );
+    draw_text_right(
+        &mut canvas,
+        656.0,
+        288.0,
+        36.0,
+        bone,
+        1.0,
+        Face::SansSemiBold,
+        &size_text(cleanup),
+    );
+    draw_text(
+        &mut canvas,
+        36.0,
+        336.0,
+        24.0,
+        bone,
+        0.72,
+        Face::Sans,
+        "Scanned just now",
+    );
+    draw_text(
+        &mut canvas,
+        36.0,
+        386.0,
+        26.0,
+        bone,
+        0.88,
+        Face::Sans,
+        "Already in Trash",
+    );
+    draw_text_right(
+        &mut canvas,
+        656.0,
+        386.0,
+        26.0,
+        bone,
+        0.88,
+        Face::Sans,
+        &size_text(trash),
+    );
     let _ = scale;
     // Scan now / Review buttons.
-    canvas.rounded_rect(Rect::new(32.0, 512.0, 260.0, 72.0), 16.0, hex_col(0x44373c), 1.0);
-    draw_text(&mut canvas, 92.0, 534.0, 26.0, bone, 1.0, Face::SansSemiBold, "Scan now");
-    canvas.rounded_rect(Rect::new(302.0, 512.0, 358.0, 72.0), 16.0, hex_col(0xbf193b), 1.0);
-    draw_text(&mut canvas, 356.0, 534.0, 26.0, bone, 1.0, Face::SansSemiBold, "Review in Leech ↗");
+    canvas.rounded_rect(
+        Rect::new(32.0, 512.0, 260.0, 72.0),
+        16.0,
+        hex_col(0x44373c),
+        1.0,
+    );
+    draw_text(
+        &mut canvas,
+        92.0,
+        534.0,
+        26.0,
+        bone,
+        1.0,
+        Face::SansSemiBold,
+        "Scan now",
+    );
+    canvas.rounded_rect(
+        Rect::new(302.0, 512.0, 358.0, 72.0),
+        16.0,
+        hex_col(0xbf193b),
+        1.0,
+    );
+    draw_text(
+        &mut canvas,
+        356.0,
+        534.0,
+        26.0,
+        bone,
+        1.0,
+        Face::SansSemiBold,
+        "Review in Leech ↗",
+    );
     canvas.stroke_rounded_rect(Rect::new(36.0, 616.0, 28.0, 28.0), 6.0, bone, 0.7);
-    draw_text(&mut canvas, 80.0, 618.0, 26.0, bone, 0.92, Face::Sans, "Start at login");
-    draw_text_right(&mut canvas, 656.0, 620.0, 24.0, bone, 0.8, Face::Sans, "Quit menu bar");
+    draw_text(
+        &mut canvas,
+        80.0,
+        618.0,
+        26.0,
+        bone,
+        0.92,
+        Face::Sans,
+        "Start at login",
+    );
+    draw_text_right(
+        &mut canvas,
+        656.0,
+        620.0,
+        24.0,
+        bone,
+        0.8,
+        Face::Sans,
+        "Quit menu bar",
+    );
     (692, 688, canvas.pixels)
 }
 
+/// Hand-rolled PNG encoder (stored zlib blocks, no new crate):
+/// signature, IHDR, one IDAT, IEND. Larger than a compressed
+/// PNG (~5 MB at 1440x900) but dependency-free and exact.
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = 0xffff_ffffu32;
@@ -2651,7 +2867,10 @@ mod tests {
             let (w, h, pixels) = render_shot_mode(&fixture(), mode, 1_800_000_000, 0.0);
             assert_eq!((w, h), dims, "{mode:?}");
             assert_eq!(pixels.len(), (w * h * 4) as usize);
-            assert_eq!(render_shot_mode(&fixture(), mode, 1_800_000_000, 0.0).2, pixels);
+            assert_eq!(
+                render_shot_mode(&fixture(), mode, 1_800_000_000, 0.0).2,
+                pixels
+            );
             let red = pixels
                 .as_chunks::<4>()
                 .0

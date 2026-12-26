@@ -184,9 +184,7 @@ impl MenuPanel {
         panel.refresh();
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(1))
-                    .await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |this, cx| {
                     this.ticks += 1;
                     let mut changed = this.poll_children();
@@ -386,8 +384,7 @@ impl Render for MenuPanel {
         let free = self.space.free;
         let summary = self.summary;
         let cleanup = summary.map(|s| s.cleanup).unwrap_or(0);
-        let (used_frac, cleanup_frac) =
-            meter_fractions(self.space.total, free, cleanup);
+        let (used_frac, cleanup_frac) = meter_fractions(self.space.total, free, cleanup);
         let scanning = self.scanner.is_some();
 
         let free_label = if available {
@@ -450,9 +447,7 @@ impl Render for MenuPanel {
             "Scanning This Mac…".to_string()
         } else if let Some(note) = &self.note {
             note.clone()
-        } else if available
-            && summary.is_some_and(|s| free_dropped(s.free, free))
-        {
+        } else if available && summary.is_some_and(|s| free_dropped(s.free, free)) {
             "Free space dropped by 10 GB or more. Rescan?".to_string()
         } else {
             String::new()
@@ -466,21 +461,19 @@ impl Render for MenuPanel {
             .flex_col()
             .bg(rgb(PANEL_BG))
             .child(div().h(px(14.0)))
-            .child(row(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .child(
-                        div()
-                            .font_family(crate::fonts::SERIF_FAMILY)
-                            .text_size(px(22.0))
-                            .text_color(rgb(LABEL_BOLD))
-                            .child("Leech"),
-                    )
-                    .child(div().flex_1())
-                    .child(label("This Mac".to_string(), 12.0, false, LABEL)),
-            ))
+            .child(row(div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(
+                    div()
+                        .font_family(crate::fonts::SERIF_FAMILY)
+                        .text_size(px(22.0))
+                        .text_color(rgb(LABEL_BOLD))
+                        .child("Leech"),
+                )
+                .child(div().flex_1())
+                .child(label("This Mac".to_string(), 12.0, false, LABEL))))
             .child(div().h(px(16.0)))
             .child(row(label(free_label, 33.0, true, free_color)))
             .child(div().h(px(8.0)))
@@ -490,38 +483,32 @@ impl Render for MenuPanel {
             .child(div().h(px(12.0)))
             .child(row(div().h(px(1.0)).bg(rgb(BUTTON_BG))))
             .child(div().h(px(14.0)))
-            .child(row(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .child(label("●".to_string(), 13.0, true, DOT))
-                    .child(div().w(px(6.0)))
-                    .child(label(
-                        "Cleanup estimate".to_string(),
-                        15.0,
-                        true,
-                        LABEL_BOLD,
-                    ))
-                    .child(div().flex_1())
-                    .child(label(amount, 18.0, true, LABEL_BOLD)),
-            ))
+            .child(row(div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(label("●".to_string(), 13.0, true, DOT))
+                .child(div().w(px(6.0)))
+                .child(label(
+                    "Cleanup estimate".to_string(),
+                    15.0,
+                    true,
+                    LABEL_BOLD,
+                ))
+                .child(div().flex_1())
+                .child(label(amount, 18.0, true, LABEL_BOLD))))
             .child(div().h(px(4.0)))
             .child(row(label(age, 12.0, false, LABEL)))
             .child(div().h(px(12.0)))
-            .child(row(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .child(label("Already in Trash".to_string(), 13.0, false, LABEL))
-                    .child(div().flex_1())
-                    .child(label(trash, 13.0, false, LABEL)),
-            ))
+            .child(row(div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(label("Already in Trash".to_string(), 13.0, false, LABEL))
+                .child(div().flex_1())
+                .child(label(trash, 13.0, false, LABEL))))
             .child(div().h(px(8.0)))
-            .child(row(
-                div().h(px(18.0)).child(label(note, 12.0, false, NOTE)),
-            ))
+            .child(row(div().h(px(18.0)).child(label(note, 12.0, false, NOTE))))
             .child(div().h(px(6.0)))
             .child(
                 div()
@@ -537,9 +524,11 @@ impl Render for MenuPanel {
                             BUTTON_BG,
                             LABEL_BOLD,
                         )
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.toggle_scan(cx);
-                        })),
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.toggle_scan(cx);
+                            },
+                        )),
                     )
                     .child(div().w(px(5.0)))
                     .child(
@@ -551,9 +540,11 @@ impl Render for MenuPanel {
                             if scanning { BUTTON_BG } else { REVIEW_BG },
                             LABEL_BOLD,
                         )
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.review(cx);
-                        })),
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.review(cx);
+                            },
+                        )),
                     )
                     .child(div().w(px(16.0))),
             )
@@ -584,7 +575,11 @@ impl Render for MenuPanel {
                                     .items_center()
                                     .child(div().flex_1())
                                     .child(label(
-                                        if login { "✓".to_string() } else { String::new() },
+                                        if login {
+                                            "✓".to_string()
+                                        } else {
+                                            String::new()
+                                        },
                                         11.0,
                                         true,
                                         LABEL_BOLD,
@@ -592,12 +587,7 @@ impl Render for MenuPanel {
                                     .child(div().flex_1()),
                             )
                             .child(div().w(px(6.0)))
-                            .child(label(
-                                "Start at login".to_string(),
-                                13.0,
-                                false,
-                                LABEL_BOLD,
-                            ))
+                            .child(label("Start at login".to_string(), 13.0, false, LABEL_BOLD))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.toggle_login(cx);
                             })),
@@ -607,12 +597,7 @@ impl Render for MenuPanel {
                         div()
                             .id("menu-quit")
                             .cursor_pointer()
-                            .child(label(
-                                "Quit menu bar".to_string(),
-                                12.0,
-                                false,
-                                LABEL,
-                            ))
+                            .child(label("Quit menu bar".to_string(), 12.0, false, LABEL))
                             .on_click(cx.listener(|this, _event, _window, _cx| {
                                 this.quit();
                             })),

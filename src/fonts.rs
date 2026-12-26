@@ -226,7 +226,10 @@ mod tests {
         });
         assert!(covered > 100, "bengali covered {covered}");
         // Mixed Latin + Bengali measures wider than Latin alone.
-        assert!(measure(Face::Sans, &format!("Projects/{text}"), 12.0) > measure(Face::Sans, "Projects/", 12.0));
+        assert!(
+            measure(Face::Sans, &format!("Projects/{text}"), 12.0)
+                > measure(Face::Sans, "Projects/", 12.0)
+        );
     }
 
     #[test]

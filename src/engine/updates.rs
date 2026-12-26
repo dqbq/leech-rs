@@ -489,7 +489,10 @@ pub fn installable(snapshot: &Snapshot) -> bool {
     }
     match snapshot.installation {
         Installation::Homebrew(HomebrewState::Ready) => {
-            matches!(snapshot.action, Action::UpgradeFormula | Action::UpgradeCask)
+            matches!(
+                snapshot.action,
+                Action::UpgradeFormula | Action::UpgradeCask
+            )
         }
         Installation::Direct => snapshot.action == Action::AskSparkle,
         _ => false,
@@ -627,7 +630,10 @@ pub fn update_panel(snapshot: &Snapshot, busy: bool) -> UpdatePanel {
                 },
                 ErrorKind::Response => "GitHub returned invalid release data.".to_owned(),
                 ErrorKind::Http => {
-                    format!("GitHub returned HTTP {}. Try again later.", snapshot.http_status)
+                    format!(
+                        "GitHub returned HTTP {}. Try again later.",
+                        snapshot.http_status
+                    )
                 }
                 ErrorKind::Upgrade | ErrorKind::Provider => {
                     "The provider could not complete the update. Check the release and try again."
@@ -644,9 +650,10 @@ pub fn update_panel(snapshot: &Snapshot, busy: bool) -> UpdatePanel {
             if let Some(release) = &snapshot.release
                 && release.version != *current
             {
-                panel
-                    .detail
-                    .push_str(&format!(" The latest stable release is {}.", release.version));
+                panel.detail.push_str(&format!(
+                    " The latest stable release is {}.",
+                    release.version
+                ));
             }
         }
         Status::Idle => {}
@@ -2793,7 +2800,11 @@ mod tests {
         );
         next.status = Status::RestartRequired;
         assert_eq!(update_panel(&next, true).command, COMMAND_NONE);
-        assert!(update_panel(&next, true).detail.contains("before restarting"));
+        assert!(
+            update_panel(&next, true)
+                .detail
+                .contains("before restarting")
+        );
         assert_eq!(update_panel(&next, false).command, COMMAND_RESTART);
         next.status = Status::Restarting;
         assert_eq!(update_panel(&next, false).command, COMMAND_NONE);
@@ -3093,10 +3104,7 @@ mod tests {
             assert!(updater.complete_install(Err(kind)));
             let result = updater.snapshot();
             assert_eq!(result.status, Status::Failed(kind));
-            assert!(matches!(
-                updater.restart(false),
-                RestartOutcome::Failed(_)
-            ));
+            assert!(matches!(updater.restart(false), RestartOutcome::Failed(_)));
             let panel = update_panel(&result, false);
             assert_eq!(panel.command, COMMAND_NONE);
             assert!(!panel.url.is_empty());
@@ -3246,7 +3254,13 @@ mod tests {
         );
         assert_eq!(
             runner.calls.borrow()[0],
-            vec!["brew", "info", "--json=v2", "--cask", "turjaun985123/tap/leech-rs"]
+            vec![
+                "brew",
+                "info",
+                "--json=v2",
+                "--cask",
+                "turjaun985123/tap/leech-rs"
+            ]
         );
         // Pinned formula / cask.
         for (kind, info) in [
@@ -3271,7 +3285,10 @@ mod tests {
             FORMULA_INFO.replace("\"stable\":\"2.0.0\"", "\"stable\":\"0.2.1\""),
             FORMULA_INFO.replace("\"version\":\"0.2.1\"", "\"version\":\"0.2.0\""),
             r#"{"formulae":[],"casks":[]}"#.to_owned(),
-            FORMULA_INFO.replace("\"installed\":[{\"version\":\"0.2.1\"}]", "\"installed\":[]"),
+            FORMULA_INFO.replace(
+                "\"installed\":[{\"version\":\"0.2.1\"}]",
+                "\"installed\":[]",
+            ),
         ] {
             let runner = FakeRunner::new(vec![FakeRunner::ok(&info)]);
             assert_eq!(
@@ -3322,8 +3339,7 @@ mod tests {
         assert!(runner.calls.borrow().is_empty());
         // Newer release: probed once.
         let runner = FakeRunner::new(vec![FakeRunner::ok(FORMULA_INFO)]);
-        let (installation, _) =
-            resolve_installation(&runner, &config, exe, &release("2.0.0", ""));
+        let (installation, _) = resolve_installation(&runner, &config, exe, &release("2.0.0", ""));
         assert_eq!(installation, Installation::Homebrew(HomebrewState::Ready));
         assert_eq!(runner.calls.borrow().len(), 1);
         // Direct / unknown copies never probe.
@@ -3405,10 +3421,8 @@ mod tests {
 
     #[test]
     fn auto_updates_pref_defaults_off_and_roundtrips() {
-        let dir = std::env::temp_dir().join(format!(
-            "leech-rs-updates-test-{}-pref",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("leech-rs-updates-test-{}-pref", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("nested").join("auto-updates.json");
         assert!(!load_auto_updates(&path)); // missing = OFF
@@ -3445,5 +3459,4 @@ mod tests {
             )
         );
     }
-
 }

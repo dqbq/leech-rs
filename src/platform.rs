@@ -644,9 +644,8 @@ pub fn link_app(home: &Path, exe: &Path) -> Result<LinkOutcome, String> {
     if !crate::engine::menu_summary::valid_home(home) {
         return Err("leech: HOME is not a usable home directory".to_string());
     }
-    let bundle = resolve_app_bundle(exe, |path| path.is_dir()).ok_or_else(|| {
-        "leech: could not find Leech.app beside this executable".to_string()
-    })?;
+    let bundle = resolve_app_bundle(exe, |path| path.is_dir())
+        .ok_or_else(|| "leech: could not find Leech.app beside this executable".to_string())?;
     let dest = app_link_path(home);
     // Running through the link itself: already linked by
     // definition, whatever the target spelling.
@@ -671,9 +670,7 @@ pub fn link_app(home: &Path, exe: &Path) -> Result<LinkOutcome, String> {
             } else if is_our_link_target(&target, Some(&bundle)) {
                 std::fs::remove_file(&dest)
                     .and_then(|()| std::os::unix::fs::symlink(&bundle, &dest))
-                    .map_err(|error| {
-                        format!("leech: cannot update {}: {error}", dest.display())
-                    })?;
+                    .map_err(|error| format!("leech: cannot update {}: {error}", dest.display()))?;
                 Ok(LinkOutcome::Updated)
             } else {
                 Err(format!(
@@ -880,20 +877,12 @@ mod macos_root_tests {
     fn usual_path_shortens_only_existing_usual_paths() {
         let exists = |path: &Path| path == Path::new("/Users/me");
         assert_eq!(
-            usual_path_on(
-                Path::new("/System/Volumes/Data/Users/me"),
-                true,
-                exists
-            ),
+            usual_path_on(Path::new("/System/Volumes/Data/Users/me"), true, exists),
             PathBuf::from("/Users/me")
         );
         // The usual path does not exist: keep the real one.
         assert_eq!(
-            usual_path_on(
-                Path::new("/System/Volumes/Data/Users/ghost"),
-                true,
-                exists
-            ),
+            usual_path_on(Path::new("/System/Volumes/Data/Users/ghost"), true, exists),
             PathBuf::from("/System/Volumes/Data/Users/ghost")
         );
         // The volume root itself keeps its name.
@@ -961,13 +950,10 @@ mod macos_root_tests {
 
     #[test]
     fn launch_agent_plist_names_exe_and_label() {
-        let plist = launch_agent_plist(Path::new(
-            "/Applications/Leech.app/Contents/MacOS/leech-rs",
-        ));
+        let plist =
+            launch_agent_plist(Path::new("/Applications/Leech.app/Contents/MacOS/leech-rs"));
         assert!(plist.contains("<string>com.github.turjaun985123.leech-rs.menu</string>"));
-        assert!(plist.contains(
-            "<string>/Applications/Leech.app/Contents/MacOS/leech-rs</string>"
-        ));
+        assert!(plist.contains("<string>/Applications/Leech.app/Contents/MacOS/leech-rs</string>"));
         assert!(plist.contains("<string>--menu-bar</string>"));
         // Paths with XML specials are escaped, never raw.
         let plist = launch_agent_plist(Path::new("/Users/a&b/<Leech>/leech-rs"));
@@ -986,10 +972,8 @@ mod app_link_tests {
     use super::*;
 
     fn temp_home(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "leech-rs-app-link-{}-{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("leech-rs-app-link-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp home");
         dir
