@@ -42,11 +42,10 @@ use super::cargo::{
     win_case_flags,
 };
 use super::classify::{
-    Cleanup, KINDS, Kind, MARK_BARE, MARK_CACHE_TAG, MARK_GIT, classify,
-    holds_projects, mark_of,
+    Cleanup, KINDS, Kind, MARK_BARE, MARK_CACHE_TAG, MARK_GIT, classify, holds_projects, mark_of,
 };
 #[cfg(windows)]
-use super::classify::{MARK_WIN_CARGO_TARGET, windows_project_root};
+use super::classify::{MARK_CARGO, MARK_WIN_CARGO_TARGET, windows_project_root};
 #[cfg(target_os = "linux")]
 use super::classify::{linux_cleanup, linux_cleanup_start, linux_extra_roots};
 use super::worktrees::linked_gitdir;

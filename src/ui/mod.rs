@@ -863,24 +863,20 @@ impl LeechView {
                     && let (Some(kind), crate::engine::updates::Installation::Homebrew(_)) =
                         (snapshot.homebrew_kind, snapshot.installation)
                 {
-                        let token = match kind {
-                            crate::engine::updates::HomebrewKind::Formula => {
-                                crate::engine::updates::FORMULA
-                            }
-                            crate::engine::updates::HomebrewKind::Cask => {
-                                crate::engine::updates::CASK
-                            }
-                        };
-                        let argv = crate::engine::updates::brew_upgrade_argv(kind, token);
-                        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-                        let result = match crate::engine::updates::CommandRunner::run(
-                            &SystemRunner,
-                            &refs,
-                        ) {
+                    let token = match kind {
+                        crate::engine::updates::HomebrewKind::Formula => {
+                            crate::engine::updates::FORMULA
+                        }
+                        crate::engine::updates::HomebrewKind::Cask => crate::engine::updates::CASK,
+                    };
+                    let argv = crate::engine::updates::brew_upgrade_argv(kind, token);
+                    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                    let result =
+                        match crate::engine::updates::CommandRunner::run(&SystemRunner, &refs) {
                             Ok(output) if output.success() => Ok(()),
                             _ => Err(crate::engine::updates::ErrorKind::Upgrade),
                         };
-                        updater.complete_install(result);
+                    updater.complete_install(result);
                     // Direct: no Sparkle provider in this port;
                     // stays Installing (panel says keep Leech open).
                 }
