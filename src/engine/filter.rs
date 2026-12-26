@@ -6,8 +6,10 @@
 //! - zero-byte items never match;
 //! - size and age are minimums, compared against the indexed tables;
 //! - the query is split into terms and every term must appear in the
-//!   lowercased `"<path> <kind label>"` text (upstream searches the
-//!   path below the scan root; here the full path is searched);
+//!   lowercased `"<path> <kind label>"` text, where the path is the
+//!   part below the scan root (upstream `Disk.below`), so searching
+//!   for a component of the root itself matches nothing; inspect-only
+//!   items are the exception and search their full path, as upstream;
 //! - an empty category mask matches every kind;
 //! - category totals ignore the category mask, so the user can add
 //!   another category after selecting the first.
@@ -72,13 +74,21 @@ impl Filter {
     }
 
     /// Whether `item` passes every filter and lies under `scope`
-    /// (the scope itself counts as under itself). `now` is seconds
-    /// since the Unix epoch.
-    pub fn item_matches(&self, item: &Item, scope: &Path, now: u64) -> bool {
-        self.matches(item, scope, now, false)
+    /// (the scope itself counts as under itself). `root` is the scan
+    /// root the query haystack is taken below. `now` is seconds since
+    /// the Unix epoch.
+    pub fn item_matches(&self, item: &Item, scope: &Path, root: &Path, now: u64) -> bool {
+        self.matches(item, scope, root, now, false)
     }
 
-    fn matches(&self, item: &Item, scope: &Path, now: u64, ignore_categories: bool) -> bool {
+    fn matches(
+        &self,
+        item: &Item,
+        scope: &Path,
+        root: &Path,
+        now: u64,
+        ignore_categories: bool,
+    ) {
         if (item.kind == Kind::Tree) != self.trees {
             return false;
         }
@@ -101,16 +111,32 @@ impl Filter {
         if query.is_empty() {
             return true;
         }
-        let haystack = format!("{} {}", item.path.display(), item.kind.label()).to_lowercase();
+        // Upstream searches the path below the scan root, so the
+        // root's own components never match; an inspect-only item
+        // (a managed tree, possibly outside the root's naming) keeps
+        // its full path. An item not under the root at all also
+        // falls back to the full path rather than matching nothing.
+        let shown = if item.inspect_only {
+            item.path.as_path()
+        } else {
+            item.path.strip_prefix(root).unwrap_or(&item.path)
+        };
+        let haystack = format!("{} {}", shown.display(), item.kind.label()).to_lowercase();
         query.split_whitespace().all(|term| haystack.contains(term))
     }
 
     /// The items passing the filter under `scope`, in input order
     /// (upstream keeps the size order `Disk.sort` established).
-    pub fn matched_items<'a>(&self, items: &'a [Item], scope: &Path, now: u64) -> Vec<&'a Item> {
+    pub fn matched_items<'a>(
+        &self,
+        items: &'a [Item],
+        scope: &Path,
+        root: &Path,
+        now: u64,
+    ) -> Vec<&'a Item> {
         let matched: Vec<&Item> = items
             .iter()
-            .filter(|item| self.item_matches(item, scope, now))
+            .filter(|item| self.item_matches(item, scope, root, now))
             .collect();
         if !self.trees {
             return matched;
@@ -132,7 +158,13 @@ impl Filter {
     /// Bytes and count per kind index under `scope`, respecting query,
     /// size and age but ignoring the category mask (upstream
     /// `Disk.measure` fills `sums` before applying the mask).
-    pub fn category_sums(&self, items: &[Item], scope: &Path, now: u64) -> [(u64, u64); 15] {
+    pub fn category_sums(
+        &self,
+        items: &[Item],
+        scope: &Path,
+        root: &Path,
+        now: u64,
+    ) -> [(u64, u64); 15] {
         let mut sums = [(0u64, 0u64); 15];
         let mut counted_trees: Vec<&Path> = Vec::new();
         for item in items {
@@ -144,7 +176,7 @@ impl Filter {
             {
                 continue;
             }
-            if self.matches(item, scope, now, true) {
+            if self.matches(item, scope, root, now, true) {
                 if item.kind == Kind::Tree {
                     counted_trees.push(&item.path);
                 }
@@ -158,8 +190,15 @@ impl Filter {
 
     /// Total bytes of matched items at or under `under`, for weighting
     /// tiles when only matches are shown.
-    pub fn matched_bytes_under(&self, items: &[Item], scope: &Path, under: &Path, now: u64) -> u64 {
-        self.matched_items(items, scope, now)
+    pub fn matched_bytes_under(
+        &self,
+        items: &[Item],
+        scope: &Path,
+        root: &Path,
+        under: &Path,
+        now: u64,
+    ) -> u64 {
+        self.matched_items(items, scope, root, now)
             .iter()
             .filter(|item| item.path.starts_with(under))
             .map(|item| item.bytes)
@@ -205,12 +244,35 @@ mod tests {
             query: "app node".to_string(),
             ..Filter::default()
         };
-        assert!(f.item_matches(&it, &scope(), NOW));
+        assert!(f.item_matches(&it, &scope(), &scope(), NOW));
         f.query = "app rust".to_string();
-        assert!(!f.item_matches(&it, &scope(), NOW));
+        assert!(!f.item_matches(&it, &scope(), &scope(), NOW));
         // Case and extra whitespace do not matter.
         f.query = "  APP   Node_Modules ".to_string();
-        assert!(f.item_matches(&it, &scope(), NOW));
+        assert!(f.item_matches(&it, &scope(), &scope(), NOW));
+    }
+
+    #[test]
+    fn query_searches_below_the_scan_root() {
+        // Scope is a focused subfolder; the haystack is still taken
+        // below the scan root, so "dev" (between root and scope)
+        // matches but the root's own components ("home", "u") do not.
+        let it = item("/home/u/dev/app/node_modules", Kind::Node, 5_000_000, 0);
+        let dev = PathBuf::from("/home/u/dev");
+        let mut f = Filter {
+            query: "dev app".to_string(),
+            ..Filter::default()
+        };
+        assert!(f.item_matches(&it, &dev, &scope(), NOW));
+        f.query = "home".to_string();
+        assert!(!f.item_matches(&it, &dev, &scope(), NOW));
+        f.query = "u dev".to_string();
+        assert!(!f.item_matches(&it, &dev, &scope(), NOW));
+        // Inspect-only items search the full path, as upstream.
+        let mut managed = it.clone();
+        managed.inspect_only = true;
+        f.query = "home".to_string();
+        assert!(f.item_matches(&managed, &dev, &scope(), NOW));
     }
 
     #[test]
@@ -222,7 +284,7 @@ mod tests {
             query: "rust builds".to_string(),
             ..Filter::default()
         };
-        assert!(f.item_matches(&it, &scope(), NOW));
+        assert!(f.item_matches(&it, &scope(), &scope(), NOW));
     }
 
     #[test]
@@ -233,11 +295,11 @@ mod tests {
         };
         let exact = item("/home/u/a/node_modules", Kind::Node, 10_000_000, 0);
         let under = item("/home/u/b/node_modules", Kind::Node, 9_999_999, 0);
-        assert!(f.item_matches(&exact, &scope(), NOW));
-        assert!(!f.item_matches(&under, &scope(), NOW));
+        assert!(f.item_matches(&exact, &scope(), &scope(), NOW));
+        assert!(!f.item_matches(&under, &scope(), &scope(), NOW));
         // Zero bytes never match, even at "Any".
         let empty = item("/home/u/c/node_modules", Kind::Node, 0, 0);
-        assert!(!Filter::default().item_matches(&empty, &scope(), NOW));
+        assert!(!Filter::default().item_matches(&empty, &scope(), &scope(), NOW));
     }
 
     #[test]
@@ -248,12 +310,12 @@ mod tests {
         };
         let exact = item("/home/u/a/target", Kind::Rust, 5_000_000, 30);
         let younger = item("/home/u/b/target", Kind::Rust, 5_000_000, 29);
-        assert!(f.item_matches(&exact, &scope(), NOW));
-        assert!(!f.item_matches(&younger, &scope(), NOW));
+        assert!(f.item_matches(&exact, &scope(), &scope(), NOW));
+        assert!(!f.item_matches(&younger, &scope(), &scope(), NOW));
         // A future timestamp is age 0, not a huge age.
         let mut future = item("/home/u/c/target", Kind::Rust, 5_000_000, 0);
         future.newest = NOW + SECONDS_PER_DAY;
-        assert!(!f.item_matches(&future, &scope(), NOW));
+        assert!(!f.item_matches(&future, &scope(), &scope(), NOW));
     }
 
     #[test]
@@ -261,16 +323,16 @@ mod tests {
         let node = item("/home/u/app/node_modules", Kind::Node, 5_000_000, 0);
         let rust = item("/home/u/proj/target", Kind::Rust, 5_000_000, 0);
         let mut f = Filter::default();
-        assert!(f.item_matches(&node, &scope(), NOW));
-        assert!(f.item_matches(&rust, &scope(), NOW));
+        assert!(f.item_matches(&node, &scope(), &scope(), NOW));
+        assert!(f.item_matches(&rust, &scope(), &scope(), NOW));
         f.toggle_kind(Kind::Node);
         assert!(f.kind_selected(Kind::Node));
         assert!(!f.kind_selected(Kind::Rust));
-        assert!(f.item_matches(&node, &scope(), NOW));
-        assert!(!f.item_matches(&rust, &scope(), NOW));
+        assert!(f.item_matches(&node, &scope(), &scope(), NOW));
+        assert!(!f.item_matches(&rust, &scope(), &scope(), NOW));
         f.toggle_kind(Kind::Node);
         assert_eq!(f.categories, 0);
-        assert!(f.item_matches(&rust, &scope(), NOW));
+        assert!(f.item_matches(&rust, &scope(), &scope(), NOW));
     }
 
     #[test]
@@ -280,12 +342,12 @@ mod tests {
         // A sibling sharing a name prefix is not under the scope.
         let sibling = item("/home/u2/app/node_modules", Kind::Node, 5_000_000, 0);
         let f = Filter::default();
-        assert!(f.item_matches(&inside, &scope(), NOW));
-        assert!(!f.item_matches(&outside, &scope(), NOW));
-        assert!(!f.item_matches(&sibling, &scope(), NOW));
+        assert!(f.item_matches(&inside, &scope(), &scope(), NOW));
+        assert!(!f.item_matches(&outside, &scope(), &scope(), NOW));
+        assert!(!f.item_matches(&sibling, &scope(), &scope(), NOW));
         // The scope folder itself counts as under itself.
         let at_scope = item("/home/u", Kind::Caches, 5_000_000, 0);
-        assert!(f.item_matches(&at_scope, &scope(), NOW));
+        assert!(f.item_matches(&at_scope, &scope(), &scope(), NOW));
     }
 
     #[test]
@@ -298,12 +360,12 @@ mod tests {
         ];
         let mut f = Filter::default();
         f.toggle_kind(Kind::Node);
-        let sums = f.category_sums(&items, &scope(), NOW);
+        let sums = f.category_sums(&items, &scope(), &scope(), NOW);
         assert_eq!(sums[Kind::Node.index()], (8_000_000, 2));
         // Rust totals survive the Node-only mask, but not the scope.
         assert_eq!(sums[Kind::Rust.index()], (7_000_000, 1));
         // matched_items does apply the mask, preserving input order.
-        let matched = f.matched_items(&items, &scope(), NOW);
+        let matched = f.matched_items(&items, &scope(), &scope(), NOW);
         assert_eq!(matched.len(), 2);
         assert_eq!(matched[0].bytes, 5_000_000);
         assert_eq!(matched[1].bytes, 3_000_000);
@@ -319,11 +381,11 @@ mod tests {
         let f = Filter::default();
         let dev = PathBuf::from("/home/u/dev");
         assert_eq!(
-            f.matched_bytes_under(&items, &scope(), &dev, NOW),
+            f.matched_bytes_under(&items, &scope(), &scope(), &dev, NOW),
             12_000_000
         );
         assert_eq!(
-            f.matched_bytes_under(&items, &scope(), &scope(), NOW),
+            f.matched_bytes_under(&items, &scope(), &scope(), &scope(), NOW),
             15_000_000
         );
     }
@@ -338,7 +400,7 @@ mod tests {
         ];
         // Normal mode never shows worktrees.
         let normal = Filter::default();
-        let matched = normal.matched_items(&items, &scope(), NOW);
+        let matched = normal.matched_items(&items, &scope(), &scope(), NOW);
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].kind, Kind::Node);
         // Trees mode shows only worktrees, nested one covered.
@@ -347,10 +409,10 @@ mod tests {
             ..Filter::default()
         };
         assert!(trees.active());
-        let matched = trees.matched_items(&items, &scope(), NOW);
+        let matched = trees.matched_items(&items, &scope(), &scope(), NOW);
         assert_eq!(matched.len(), 2);
         assert_eq!(matched[0].path, PathBuf::from("/home/u/wt"));
-        let sums = trees.category_sums(&items, &scope(), NOW);
+        let sums = trees.category_sums(&items, &scope(), &scope(), NOW);
         assert_eq!(sums[Kind::Tree.index()], (14_000_000, 2));
         assert_eq!(sums[Kind::Node.index()], (0, 0));
     }

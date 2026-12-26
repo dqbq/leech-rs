@@ -127,6 +127,12 @@ pub struct SystemReleaseSource;
 
 impl ReleaseSource for SystemReleaseSource {
     fn latest_release_json(&self) -> Option<String> {
+        // Fixed GitHub CLI install path on Windows, consistent with
+        // the worktree PR check (`worktrees::SystemGh`): a `gh` found
+        // through PATH could be any program a hostile folder planted.
+        #[cfg(windows)]
+        let mut gh = Command::new("C:\\Program Files\\GitHub CLI\\gh.exe");
+        #[cfg(not(windows))]
         let mut gh = Command::new("gh");
         gh.args(["api", &format!("repos/{REPO}/releases/latest")])
             .env("GH_PROMPT_DISABLED", "1")
@@ -710,7 +716,9 @@ pub fn should_notify(cache: &UpdateCache, release: &Release, current: &str) -> b
 /// Cache file location from environment values: `$XDG_CACHE_HOME` when
 /// set, non-empty and absolute, else `$HOME/.cache`, always under
 /// `leech-rs/update-check.json`. `None` when neither yields a path.
-/// Pure, so tests do not mutate the process environment.
+/// Pure, so tests do not mutate the process environment. Windows
+/// uses `windows_cache_path_from` instead, hence the allowance.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn cache_path_from(xdg_cache_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     let base = match xdg_cache_home {
         Some(dir) if !dir.is_empty() && Path::new(dir).is_absolute() => PathBuf::from(dir),
@@ -722,11 +730,45 @@ pub fn cache_path_from(xdg_cache_home: Option<&str>, home: Option<&str>) -> Opti
     Some(base.join("leech-rs").join("update-check.json"))
 }
 
-/// [`cache_path_from`] reading the real environment.
+/// Windows cache location from environment values:
+/// `%LOCALAPPDATA%\\leech-rs\\update-check.json`, falling back to
+/// `%USERPROFILE%\\AppData\\Local\\leech-rs\\update-check.json` when
+/// `LOCALAPPDATA` is unset or empty. `None` when neither yields a
+/// path. Pure, so tests do not mutate the process environment;
+/// compiled on other platforms only for its test, hence the cfg.
+#[cfg(any(windows, test))]
+pub fn windows_cache_path_from(
+    local_app_data: Option<&str>,
+    user_profile: Option<&str>,
+) -> Option<PathBuf> {
+    let base = match local_app_data {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => match user_profile {
+            Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("AppData").join("Local"),
+            _ => return None,
+        },
+    };
+    Some(base.join("leech-rs").join("update-check.json"))
+}
+
+/// [`cache_path_from`] reading the real environment. On Windows the
+/// cache lives under `%LOCALAPPDATA%` instead (see
+/// [`windows_cache_path_from`]).
+#[cfg(not(windows))]
 pub fn cache_path() -> Option<PathBuf> {
     cache_path_from(
         std::env::var("XDG_CACHE_HOME").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+/// The update-check cache under `%LOCALAPPDATA%` (see
+/// [`windows_cache_path_from`]).
+#[cfg(windows)]
+pub fn cache_path() -> Option<PathBuf> {
+    windows_cache_path_from(
+        std::env::var("LOCALAPPDATA").ok().as_deref(),
+        std::env::var("USERPROFILE").ok().as_deref(),
     )
 }
 
@@ -1053,6 +1095,9 @@ mod tests {
         assert!(should_check(1_000 + day + 1, 1_000));
     }
 
+    // The fixtures are Unix-absolute paths; on Windows `/xdg/cache`
+    // is not absolute and the XDG branch never fires, by design.
+    #[cfg(unix)]
     #[test]
     fn cache_path_resolution() {
         assert_eq!(
@@ -1074,6 +1119,36 @@ mod tests {
         );
         assert_eq!(cache_path_from(None, None), None);
         assert_eq!(cache_path_from(None, Some("")), None);
+    }
+
+    #[test]
+    fn windows_cache_path_resolution() {
+        assert_eq!(
+            windows_cache_path_from(
+                Some("C:\\Users\\u\\AppData\\Local"),
+                Some("C:\\Users\\u")
+            ),
+            Some(
+                PathBuf::from("C:\\Users\\u\\AppData\\Local")
+                    .join("leech-rs")
+                    .join("update-check.json")
+            )
+        );
+        // LOCALAPPDATA unset or empty falls back under USERPROFILE.
+        for local in [None, Some("")] {
+            assert_eq!(
+                windows_cache_path_from(local, Some("C:\\Users\\u")),
+                Some(
+                    PathBuf::from("C:\\Users\\u")
+                        .join("AppData")
+                        .join("Local")
+                        .join("leech-rs")
+                        .join("update-check.json")
+                )
+            );
+        }
+        assert_eq!(windows_cache_path_from(None, None), None);
+        assert_eq!(windows_cache_path_from(Some(""), Some("")), None);
     }
 
     #[test]

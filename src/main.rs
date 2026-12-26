@@ -1,12 +1,26 @@
 //! Leech, ported to Rust with GPUI.
 //!
 //! Usage: `leech-rs [ROOT] [--time]`
-//!        `leech-rs ROOT --render FROM TO [SPEED [EVERY [flow|intro]]]`
+//!        `leech-rs ROOT --render FROM TO [SPEED [EVERY [MODE]]]`
 //! Without arguments it scans the home directory in a window.
 //! `--time` prints scan statistics without opening a window,
 //! matching the upstream output shape. `--render` writes BGRA
 //! treemap frames to stdout on a 60 fps clock, as upstream does;
-//! see `engine::render` for the flat-renderer deviations.
+//! MODE is `flat` (the default), `liquid` or `3d` (upstream's
+//! scripted `flow` / `intro` render as liquid). Liquid and 3D are
+//! CPU approximations of the upstream shader material, not
+//! pixel-identical to it; see `engine::render` for the deviations.
+//!
+//! Windows subsystem decision: this binary deliberately stays a
+//! console-subsystem executable. `windows_subsystem = "windows"`
+//! plus `AttachConsole` for the CLI modes is doable with std-only
+//! FFI, but reattaching stdio after the fact (redirected pipes,
+//! `CONOUT$` reopening, Rust's cached stdout handle) is exactly the
+//! kind of unverifiable-without-hardware plumbing that breaks
+//! `--render` piping silently. The cost of staying console is a
+//! console window beside the GUI on Windows; the CLI modes keep
+//! working in every shell. Revisit only with a real Windows machine
+//! to verify against.
 
 mod engine;
 mod platform;
@@ -14,28 +28,47 @@ mod ui;
 mod volumes;
 
 use std::io::Write;
+#[cfg(any(windows, test))]
+use std::path::{Component, Path};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use engine::format::{count_text, size_text};
-use engine::render::{FrameSpec, cell_count, playback_progress, render_at};
+use engine::render::{
+    FrameSpec, cell_count_mode, parse_render_mode, playback_progress, render_at_mode,
+};
 use engine::scan::{kinds_in_order, scan};
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `args_os`, never `args`: a non-Unicode argument (a folder name
+    // in a legacy code page on Windows, invalid UTF-8 on Unix) must
+    // be refused with a message, not panic the process. Upstream
+    // refuses such paths the same way ("valid Unicode path").
+    let mut args: Vec<String> = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        match arg.into_string() {
+            Ok(arg) => args.push(arg),
+            Err(_) => {
+                eprintln!("leech: Choose a folder with a valid Unicode path.");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("Usage: leech-rs [ROOT] [--time]");
-        println!("       leech-rs ROOT --render FROM TO [SPEED [EVERY [flow|intro]]]");
+        println!("       leech-rs ROOT --render FROM TO [SPEED [EVERY [MODE]]]");
         println!();
         println!("Scan ROOT (default: your home directory) and show what is");
         println!("taking space. --time prints scan statistics, no window.");
         println!("--render writes 2880x1800 BGRA treemap frames to stdout");
         println!("between FROM and TO seconds on a 60 fps clock, for piping");
         println!("to ffmpeg. SPEED plays the scan faster than real time,");
-        println!("EVERY writes one frame in every N. The renderer is flat");
-        println!("CPU tiles: no liquid shader, and flow/intro are accepted");
-        println!("but render the same map as the default mode.");
+        println!("EVERY writes one frame in every N. MODE is flat (the");
+        println!("default), liquid or 3d; upstream's scripted flow/intro");
+        println!("render as liquid, without the scripted actions. Liquid");
+        println!("and 3d are CPU approximations of the shader material,");
+        println!("not pixel-identical to it.");
         return ExitCode::SUCCESS;
     }
 
@@ -56,18 +89,25 @@ fn main() -> ExitCode {
     let root: PathBuf = match root_arg {
         Some(path) => {
             let path = PathBuf::from(path);
-            if path.is_absolute() {
+            let joined = if path.is_absolute() {
                 path
             } else {
-                std::env::current_dir()
-                    .unwrap_or_else(|_| PathBuf::from("/"))
-                    .join(path)
-            }
+                // Upstream `windows_root` joins against the working
+                // directory, falling back to home when there is none.
+                let cwd = std::env::current_dir()
+                    .ok()
+                    .or_else(|| platform::home_dir())
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                cwd.join(path)
+            };
+            // Upstream normalizes the Windows root lexically, so
+            // `C:\\Users\\me\\..\\me` scans (and displays) as the
+            // folder it names. Unix keeps the path as given.
+            #[cfg(windows)]
+            let joined = normalize_root(&joined);
+            joined
         }
-        None => std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|home| home.is_dir())
-            .unwrap_or_else(|| PathBuf::from("/")),
+        None => default_root(),
     };
 
     if !root.exists() {
@@ -93,6 +133,56 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The folder scanned with no argument: the home directory when it
+/// is a real folder. On Windows that is `%USERPROFILE%`, falling
+/// back to the system drive root (`%SystemDrive%`, upstream
+/// `windows_start`) when the profile is missing or unreadable as a
+/// folder; elsewhere `$HOME`, falling back to `/`.
+fn default_root() -> PathBuf {
+    if let Some(home) = platform::home_dir().filter(|home| home.is_dir()) {
+        return home;
+    }
+    #[cfg(windows)]
+    {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        let drive = drive.trim_end_matches(['\\', '/']);
+        if drive.is_empty() {
+            PathBuf::from("C:\\")
+        } else {
+            PathBuf::from(format!("{drive}\\"))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/")
+    }
+}
+
+/// Collapse `.` and `..` components lexically, without touching the
+/// filesystem (upstream `std.path.normalize_in(.Windows, ...)`). A
+/// `..` at the root stays at the root; leading `..` in a relative
+/// path is kept. Compiled on other platforms only for its test,
+/// hence the cfg.
+#[cfg(any(windows, test))]
+fn normalize_root(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(name) => out.push(name),
+        }
+    }
+    out
+}
+
 /// Upstream `shots.blood`: scan once, then write BGRA frames between
 /// FROM and TO seconds on a 60 fps clock, one in every EVERY frames.
 /// SPEED plays the scan back faster than real time; here that drives
@@ -102,7 +192,7 @@ fn main() -> ExitCode {
 /// included), 0 after the stderr summary.
 fn render_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
     if args.len() < 2 {
-        eprintln!("usage: leech ROOT --render FROM TO [SPEED [EVERY [flow|intro]]]");
+        eprintln!("usage: leech ROOT --render FROM TO [SPEED [EVERY [flat|liquid|3d]]]");
         return ExitCode::from(2);
     }
     // Upstream defaults for unparsable numbers: FROM/TO 0, SPEED and
@@ -118,13 +208,20 @@ fn render_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
         .map(|arg| arg.parse::<f64>().unwrap_or(1.0) as u64)
         .unwrap_or(1)
         .max(1);
-    let mode = args.get(4).map(String::as_str).unwrap_or("");
-    // Upstream's flat-fallback notice on Linux; this renderer is
-    // always flat, and the scripted modes are not ported.
-    #[cfg(target_os = "linux")]
-    eprintln!("leech: liquid shader unavailable, rendering flat tiles");
-    if !mode.is_empty() {
-        eprintln!("leech: {mode} scripted actions are not ported, rendering the flat map");
+    let mode_arg = args.get(4).map(String::as_str).unwrap_or("");
+    let mode = parse_render_mode(mode_arg);
+    // Honest notices: liquid/3D here are CPU approximations of the
+    // upstream shader, and the scripted visits keep only the
+    // material, not their actions. Unknown words render flat.
+    match mode_arg {
+        "" | "flat" => {}
+        "flow" | "intro" => {
+            eprintln!("leech: {mode_arg} scripted actions are not ported, rendering liquid")
+        }
+        "liquid" | "3d" | "three-d" | "threed" => {
+            eprintln!("leech: {mode_arg} is a CPU approximation of the shader material")
+        }
+        other => eprintln!("leech: unknown mode {other}, rendering flat tiles"),
     }
 
     let scan_start = Instant::now();
@@ -133,7 +230,7 @@ fn render_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
 
     let spec = FrameSpec::UPSTREAM;
     let last = (to * 60.0) as u64;
-    let mut cells = cell_count(&disk, spec);
+    let mut cells = cell_count_mode(&disk, spec, mode);
     let mut busiest = Duration::ZERO;
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::with_capacity(spec.byte_len(), stdout.lock());
@@ -145,7 +242,8 @@ fn render_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
         // the flat renderer is stateless, so only written frames are
         // rasterized and timed.
         let frame_start = Instant::now();
-        let rendered = render_at(&disk, spec, playback_progress(frame, speed, scan_seconds));
+        let progress = playback_progress(frame, speed, scan_seconds);
+        let rendered = render_at_mode(&disk, spec, progress, mode);
         busiest = busiest.max(frame_start.elapsed());
         cells = rendered.cells;
         if out.write_all(&rendered.pixels).is_err() {
@@ -210,6 +308,10 @@ fn time_scan(root: &std::path::Path) -> ExitCode {
         read.as_millis(),
         finish_start.elapsed().as_millis()
     ));
+    // Windows sizes are logical lengths, not allocated blocks;
+    // upstream says so on its own line, in this position.
+    #[cfg(windows)]
+    out.push_str("Sizes are logical file lengths, not estimates of space freed.\n");
     out.push_str(&format!(
         "  {} linked worktrees\n",
         count_text(disk.linked_worktrees)
@@ -227,4 +329,33 @@ fn time_scan(root: &std::path::Path) -> ExitCode {
     }
     print!("{out}");
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_root_collapses_dot_and_dotdot() {
+        assert_eq!(
+            normalize_root(Path::new("/Users/me/../me/proj")),
+            PathBuf::from("/Users/me/proj")
+        );
+        assert_eq!(
+            normalize_root(Path::new("/Users/./me//proj/")),
+            PathBuf::from("/Users/me/proj")
+        );
+        // `..` at the root stays at the root.
+        assert_eq!(normalize_root(Path::new("/../etc")), PathBuf::from("/etc"));
+        // Leading `..` in a relative path is kept.
+        assert_eq!(
+            normalize_root(Path::new("../a/../b")),
+            PathBuf::from("../b")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            normalize_root(Path::new("C:\\Users\\me\\..\\me\\proj")),
+            PathBuf::from("C:\\Users\\me\\proj")
+        );
+    }
 }

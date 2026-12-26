@@ -271,7 +271,9 @@ pub fn classify(
 
 /// Whether projects can live in the folder `name`, given the answer for its
 /// parent. A git checkout is always a project. A `node_modules` that is not
-/// bloat itself has lost its project.
+/// bloat itself has lost its project. On Windows the name table is
+/// upstream `windows_project_folder` (case-insensitive, because the
+/// filesystem usually is): the system trees never hold projects.
 pub fn holds_projects(name: &str, own: u16, parent: bool) -> bool {
     if own & MARK_GIT != 0 {
         return true;
@@ -279,12 +281,55 @@ pub fn holds_projects(name: &str, own: u16, parent: bool) -> bool {
     if !parent {
         return false;
     }
-    !name.starts_with('.')
-        && name != "Library"
-        && name != "System"
-        && name != "extensions"
-        && name != "node_modules"
-        && !name.ends_with(".app")
+    #[cfg(windows)]
+    {
+        windows_project_folder(name)
+    }
+    #[cfg(not(windows))]
+    {
+        !name.starts_with('.')
+            && name != "Library"
+            && name != "System"
+            && name != "extensions"
+            && name != "node_modules"
+            && !name.ends_with(".app")
+    }
+}
+
+/// Upstream `windows_project_folder`: the same names judge a selected
+/// Windows path and its enumerated folders. Hidden folders, app bundles
+/// and the Windows system trees do not hold projects. Compiled on other
+/// platforms only for its test, hence the cfg.
+#[cfg(any(windows, test))]
+pub fn windows_project_folder(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with('.') || lower.ends_with(".app") {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        "library"
+            | "system"
+            | "extensions"
+            | "node_modules"
+            | "appdata"
+            | "windows"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+    )
+}
+
+/// Upstream `windows_project_root`: a scan root holds projects only when
+/// every named component of its path does, so scanning inside
+/// `C:\\Users\\me\\AppData` never treats its contents as projects. The
+/// drive prefix and root are not names and do not vote.
+#[cfg(any(windows, test))]
+pub fn windows_project_root(path: &Path) -> bool {
+    path.components().all(|component| match component {
+        Component::Normal(name) => windows_project_folder(&name.to_string_lossy()),
+        _ => true,
+    })
 }
 
 /// How a Linux package manager owns a folder tree, ported from upstream
@@ -594,6 +639,35 @@ mod tests {
     }
 
     #[test]
+    fn windows_project_folder_table() {
+        for name in [
+            "AppData",
+            "appdata",
+            "Windows",
+            "Program Files",
+            "Program Files (x86)",
+            "ProgramData",
+            "Library",
+            "System",
+            "extensions",
+            "node_modules",
+            ".hidden",
+            "Thing.app",
+            "THING.APP",
+        ] {
+            assert!(!windows_project_folder(name), "{name}");
+        }
+        for name in ["proj", "Users", "Documents", "target", "app"] {
+            assert!(windows_project_folder(name), "{name}");
+        }
+        // Every component votes: a project folder under AppData is not
+        // a project root, the drive prefix does not vote.
+        assert!(windows_project_root(Path::new("Users/me/proj")));
+        assert!(!windows_project_root(Path::new("Users/me/AppData/Local/proj")));
+        assert!(!windows_project_root(Path::new("Windows/System32")));
+    }
+
+    #[test]
     fn holds_projects_rules() {
         assert!(holds_projects("proj", MARK_GIT, false));
         assert!(holds_projects("proj", 0, true));
@@ -731,6 +805,9 @@ mod tests {
         list.iter().map(PathBuf::from).collect()
     }
 
+    // The fixtures are Unix-absolute paths; on Windows `/data/cargo` is
+    // rooted but not absolute and every root is dropped, by design.
+    #[cfg(unix)]
     #[test]
     fn linux_extra_roots_from_environment() {
         let roots = roots_from(&[
@@ -753,6 +830,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn linux_extra_roots_ignore_relative_and_empty() {
         // Relative XDG/Flatpak values are ignored outright; a relative
@@ -769,6 +847,7 @@ mod tests {
         assert_eq!(roots_from(&[]), Vec::<PathBuf>::new());
     }
 
+    #[cfg(unix)]
     #[test]
     fn linux_extra_roots_normalize_and_dedupe() {
         let roots = roots_from(&[

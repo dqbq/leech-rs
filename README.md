@@ -11,8 +11,9 @@ This is a Rust port of [cyriltovena/leech](https://github.com/cyriltovena/leech)
 
 ## Status
 
-Wave 4 — **not parity yet** (43 DONE / 22 PARTIAL / 13 MISSING of 78
-rows). What works:
+Wave 5 — **not parity yet** (45 DONE / 29 PARTIAL / 4 MISSING of 78
+rows; the missing four are the macOS menu-bar helper, `--link-app`,
+Homebrew-verified update install, and automatic idle updates). What works:
 
 - Parallel scan with upstream semantics: allocated blocks, mounted
   subdirectories skipped (device change + `statx` mount-root, so bind
@@ -22,9 +23,20 @@ rows). What works:
   new scan cancels the old one.
 - Bloat classification ported rule-for-rule from upstream `bloat.blood`
   (15 categories).
-- Squarified treemap with labels, header summary, single-click to
-  inspect, double-click to enter, breadcrumb click-to-jump, hover
-  footer, Esc/Backspace or **Up** to go back, Ctrl+R / **Rescan**.
+- Squarified treemap with nested titled folder frames and
+  single-child chain collapse, labels, header summary with cleanup
+  estimate tube, single-click to inspect, double-click to enter,
+  breadcrumb click-to-jump, This Mac / Home / This PC root reset,
+  hover footer, Esc/Backspace or **Up** to go back, Ctrl+R /
+  **Rescan**, Cancel while scanning, drag a folder onto the window
+  to rescan it. Tiles fade/glide in as scan batches arrive.
+- **Flat | Liquid | 3D** material toggle. Liquid is a glass
+  approximation (gradient glass, wavy liquid surface, skin strip,
+  depth shading) — GPUI 0.3.0 exposes no custom shaders, so there
+  are no noise veins/caustics and it is not pixel-identical to
+  upstream's Metal/Vulkan/D3D shader. 3D is a layered cutaway with
+  drag-to-turn and a 0.82s spread animation, without upstream's
+  animated stream shading.
 - Search + filters scoped to the current folder: AND terms over path
   and category, category multi-select, minimum size, unchanged-for
   age, Matches-only map resizing, Reset.
@@ -58,12 +70,13 @@ rows). What works:
 - `leech-rs ROOT --time` prints scan statistics without a window, in the
   upstream output shape.
 - `leech-rs ROOT --render FROM TO [SPEED [EVERY [MODE]]]` writes
-  2880×1800 BGRA frames to stdout at 60 fps (CPU flat-tile rasterizer,
-  no window/GPU), e.g. piped to `ffmpeg -f rawvideo -pix_fmt bgra
-  -s 2880x1800 -r 60`. No liquid shader or scripted scenes yet.
+  2880×1800 BGRA frames to stdout at 60 fps (CPU rasterizer, no
+  window/GPU), e.g. piped to `ffmpeg -f rawvideo -pix_fmt bgra
+  -s 2880x1800 -r 60`. MODE is `flat`, `liquid` or `3d` (CPU
+  approximations); no scripted scenes yet.
 
 The full feature-by-feature contract, including everything still missing
-(3D/liquid view, menu bar, Windows, drag-folder, nested frames), is in
+(menu-bar helper, Homebrew update install, automatic updates), is in
 [docs/PARITY.md](docs/PARITY.md). The measured Blood-vs-Rust comparison
 plan for the final gate is in
 [docs/COMPARISON-PLAN.md](docs/COMPARISON-PLAN.md).
@@ -82,6 +95,11 @@ Prebuilt binaries are on the
 - **macOS arm64** — unzip `Leech.app` into Applications. macOS 13+,
   Apple Silicon only. Not notarized: right-click → Open on first
   launch, or `xattr -dr com.apple.quarantine /Applications/Leech.app`.
+- **Windows x64** — single `.exe`, Windows 10/11. Unsigned
+  (SmartScreen: More info → Run anyway), needs the VC++ 2015–2022
+  x64 runtime, and opens a console window beside the GUI. Sizes are
+  logical file lengths, not space freed, and **Leech does not delete
+  files on Windows** — review in File Explorer.
 
 Verify downloads with `sha256sum -c SHA256SUMS`. Optional tools:
 `gio` (Linux Trash), `git` (worktree checks), `gh` (GitHub PR check
@@ -118,4 +136,5 @@ you need.
 
 Verification is GitHub Actions CI only: `cargo fmt --check`,
 `cargo clippy -- -D warnings`, `cargo test`, release build, and a CLI
-smoke test on Linux; clippy/test/build on macOS.
+smoke test on Linux; clippy/test/build on macOS; clippy/test/build/
+smoke on Windows.

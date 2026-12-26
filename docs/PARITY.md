@@ -14,11 +14,11 @@ need a real-window verdict on a desktop.
 | Feature | Upstream | Port | Source |
 |---|---|---|---|
 | Scan a path argument | `leech ROOT` | DONE | `main.blood` |
-| Default root | macOS `/` (This Mac), Linux home, Windows profile | PARTIAL — home, else `/` | `main.blood` |
+| Default root | macOS `/` (This Mac), Linux home, Windows profile | PARTIAL — Linux home, Windows profile/SystemDrive; macOS default still home, This Mac button resets to `/` | `main.blood` |
 | `--time` scan summary, no window | files/nodes/private/size/bloat/items, read+finish ms, worktrees, per-kind lines | DONE — real linked-worktree count | `main.blood` |
 | Missing root error | `leech: ROOT does not exist`, exit 1 | DONE | `main.blood` |
 | File as root | Windows: `leech: ROOT is not a folder`, exit 1; Unix: scan denied/empty, still runs | DONE | `main.blood` |
-| `--render FROM TO …` BGRA frames to stdout | scripted visit recording | PARTIAL — CPU flat-tile rasterizer, growth playback, 2880×1800 BGRA; no liquid shader, scripted actions or flow/intro scenes | `shots.blood` |
+| `--render FROM TO …` BGRA frames to stdout | scripted visit recording | PARTIAL — CPU rasterizer, growth playback, 2880×1800 BGRA, flat/liquid/3d modes (liquid/3d are CPU approximations, no shader); no scripted actions | `shots.blood` |
 | `--link-app` / `--unlink-app` / `--menu-bar` | macOS packaging helpers | MISSING | `main.blood`, `desktop.blood` |
 | `--help` | — | DONE (port addition) | — |
 
@@ -27,14 +27,14 @@ need a real-window verdict on a desktop.
 | Feature | Upstream | Port | Source |
 |---|---|---|---|
 | Allocated-block sizes (Linux/macOS) | `st_blocks * 512` | DONE | `scan.blood` |
-| Logical sizes on Windows | file lengths, with disclaimer line | MISSING (no Windows build) | `windows.blood` |
+| Logical sizes on Windows | file lengths, with disclaimer line | DONE — logical lengths + disclaimer in `--time` and UI, Windows CI smoke asserts it | `windows.blood` |
 | Mounted subdirectories skipped | statx mount-root + device change | DONE — device change + statx `STATX_ATTR_MOUNT_ROOT` (bind mounts) on Linux | `scan.blood` |
 | Directory symlinks not followed | yes | DONE | `scan.blood` |
 | Hard links / clones counted once | shared inode/clone-id dedupe | PARTIAL — hard links deduped, APFS clones not | `scan.blood`, `disk.blood` |
 | Unreadable folders | counted "private", ancestors incomplete | DONE | `scan.blood`, `disk.blood` |
 | Node/file counting | nodes = folders + files ≥1,000,000 bytes; files = every non-directory entry; folders contribute 0 bytes | DONE |
-| Parallel scan, live drawing while scanning | batches merge into the map as they arrive | PARTIAL — partial snapshots redraw the map while scanning (engine CI-tested; live feel unverified on a desktop) | `scan.blood`, `flow.blood` |
-| Scan cancellation | menu-bar scan can cancel | PARTIAL — new scan/root change cancels the old walk (engine CI-tested; no cancel button) | `app.blood` |
+| Parallel scan, live drawing while scanning | batches merge into the map as they arrive | PARTIAL — partial snapshots + tile fade/glide flow animation (engine CI-tested; live feel unverified on a desktop) | `scan.blood`, `flow.blood` |
+| Scan cancellation | menu-bar scan can cancel | PARTIAL — new scan/root change + Cancel button cancel the walk (engine CI-tested; button compile-only) | `app.blood` |
 | Volume free/total space gauge | whole-drive capacity + available | DONE — statvfs gauge in header + Volumes, mount-id validated navigation | `main.blood` |
 | Linux managed trees (Nix store, cargo registry/git, Flatpak, distro caches) | listed inspect-only, Trash disabled, enclosing caches protected | DONE — managed/protected classification, env-configured roots, canonical root, inspect-only items | `bloat.blood`, `linux_cleanup_tests.blood` |
 | Cargo `build.target-dir` configured target | identified as Rust build, exact names | PARTIAL — declared child/parent target renames a cache-tagged item to Rust; upstream exact-name/Windows handle rules not ported | `cargo_target.blood` |
@@ -44,7 +44,7 @@ need a real-window verdict on a desktop.
 
 | Feature | Upstream | Port | Source |
 |---|---|---|---|
-| 15 kinds with labels + remedies | node_modules, Rust/Web/Java/Flutter/CMake builds, Python envs, Go caches, Terraform, package downloads, Xcode, AI models, app caches, Trash, worktrees | DONE (labels/remedies in engine; remedy not shown in UI yet) | `bloat.blood` |
+| 15 kinds with labels + remedies | node_modules, Rust/Web/Java/Flutter/CMake builds, Python envs, Go caches, Terraform, package downloads, Xcode, AI models, app caches, Trash, worktrees | DONE — labels/remedies in engine, remedy shown in inspector | `bloat.blood` |
 | Marker-based rules (`package.json`, `Cargo.toml`, `pyvenv.cfg`, `pubspec.yaml`, Gradle/Maven/Podfile, `CMakeCache.txt`) | exact rule table | DONE | `bloat.blood` |
 | Project-context gating (hidden/Library/app bundles) | `holds_projects` propagation | DONE | `bloat.blood` |
 | Git checkout / bare repo never bloat | yes | DONE | `disk.blood` |
@@ -61,21 +61,21 @@ need a real-window verdict on a desktop.
 |---|---|---|---|
 | Squarified treemap, area ∝ size | yes | DONE | `map.blood` |
 | Cell inclusion (≤160 parts, ≥70 sq pt, `small files` rest cell) | yes | DONE | `map.blood` |
-| Nested frames, single-child chain collapse | titled folder frames inside tiles | MISSING — one level per screen | `map.blood` |
+| Nested frames, single-child chain collapse | titled folder frames inside tiles | PARTIAL — nested titled frames + single-child chain collapse wired (layout engine CI-tested; GUI look unverified); matches-only keeps flat tiles | `map.blood` |
 | Tile labels (name + size) | yes | DONE (large tiles only) | `look.blood` |
 | Bloat tiles red | yes | DONE | `look.blood` |
-| File-extension glass colors | video plum, image rose, audio violet, archive amber, document taupe | DONE (flat colors) | `look.blood`, README |
-| Liquid/glass material tiles | Metal (macOS), Vulkan (Linux), D3D12 (Windows), flat fallback | MISSING — flat tiles only | `liquid.blood`, `direct3d.blood` |
+| File-extension glass colors | video plum, image rose, audio violet, archive amber, document taupe | DONE — flat colors; liquid mode adds tinted glass gradient | `look.blood`, README |
+| Liquid/glass material tiles | Metal (macOS), Vulkan (Linux), D3D12 (Windows), flat fallback | PARTIAL — liquid/glass approximation: gradient glass, wavy surface, skin strip, depth body, rim (GPUI 0.3.0 has no custom shaders/backdrop blur; no noise veins/caustics/bubbles, not pixel-identical) | `liquid.blood`, `direct3d.blood` |
 | Hover: footer path+size, vein lighting | yes | PARTIAL — hover footer path+size wired, no vein lighting; feel unverified | `app.blood`, `look.blood` |
 | Click folder title to inspect, double-click to enter | yes | PARTIAL — single-click inspect, double-click enter wired; feel unverified | `app.blood` |
 | Escape clears selection / goes up | yes | DONE (Esc/Backspace go up) | `app.blood` |
-| Breadcrumb / This Mac root reset | yes | PARTIAL — breadcrumb click-to-jump wired; no This Mac root reset | `app.blood` |
+| Breadcrumb / This Mac root reset | yes | PARTIAL — breadcrumb click-to-jump + This Mac/Home/This PC root reset wired; compile-only | `app.blood` |
 | Rescan (⌘R) | yes | DONE (Ctrl+R + button) | `app.blood` |
-| Folder picker (Ctrl+O, Zenity on Linux) | yes | PARTIAL — Zenity on Linux, osascript on macOS; compile-only, unverified on desktop | `desktop.blood` |
-| Home / Volumes / This PC drive picker | yes | PARTIAL — Home + Volumes from `/proc/self/mountinfo` (parser CI-tested); no This PC | `app.blood`, `desktop.blood` |
-| Drag a folder onto the app | Windows/macOS | MISSING | `main.blood` |
-| 3D view (layered cutaway, drag to turn, per-layer scale) | yes | MISSING | `liquid.blood`, `map.blood` |
-| Live scan animation / flow | tiles grow as batches arrive | MISSING | `flow.blood` |
+| Folder picker (Ctrl+O, Zenity on Linux) | yes | PARTIAL — Zenity Linux, osascript macOS (start folder ignored by macOS impl), PowerShell FolderBrowserDialog Windows; compile-only | `desktop.blood` |
+| Home / Volumes / This PC drive picker | yes | PARTIAL — Home + Volumes (mountinfo Linux, /Volumes macOS, drive roots Windows, This PC label); compile-only | `app.blood`, `desktop.blood` |
+| Drag a folder onto the app | Windows/macOS | PARTIAL — GPUI ExternalPaths drop wired (dir rescans, file scans parent) + argv path; per-platform delivery unverified | `main.blood` |
+| 3D view (layered cutaway, drag to turn, per-layer scale) | yes | PARTIAL — projected extruded layers, drag-to-turn ±0.5, 0.82s spread, labels; no animated stream/swirl shading, look unverified | `liquid.blood`, `map.blood` |
+| Live scan animation / flow | tiles grow as batches arrive | PARTIAL — fade/glide tiles, liquid level spring + splash, spread animation (math CI-tested; feel unverified) | `flow.blood` |
 
 ## Search and filters
 
@@ -91,8 +91,8 @@ need a real-window verdict on a desktop.
 | Feature | Upstream | Port | Source |
 |---|---|---|
 | Inspector sidebar (path, size, category, remedy, age) | yes | DONE — sidebar with upstream title rules | `look.blood` |
-| Open in file manager (⌘O) | Finder/Explorer/xdg-open | PARTIAL — xdg-open / macOS `open` wired, compile-only | `desktop.blood` |
-| Reveal / Show parent | select in parent folder | PARTIAL — FileManager1 D-Bus via gdbus, xdg-open parent fallback; compile-only | `desktop.blood` |
+| Open in file manager (⌘O) | Finder/Explorer/xdg-open | PARTIAL — xdg-open / macOS `open` / explorer.exe wired, compile-only | `desktop.blood` |
+| Reveal / Show parent | select in parent folder | PARTIAL — FileManager1 D-Bus via gdbus, xdg-open parent fallback, explorer.exe /select, on Windows; compile-only | `desktop.blood` |
 | Copy Path (⌥⌘C) | yes | PARTIAL — GPUI clipboard wired, compile-only | `app.blood` |
 | Context menu | macOS right-click | PARTIAL — right-click Enter/Open/Reveal/Copy Path wired, compile-only | `app.blood` |
 
@@ -103,9 +103,9 @@ need a real-window verdict on a desktop.
 | Cleanup list with checkboxes, paging | yes | DONE — sort Largest/Oldest, paging | `bulk.blood`, `look.blood` |
 | Multi-select across pages, combined size | yes | DONE | `bulk.blood` |
 | Review screen, Back to edit, final confirmation | yes | DONE — review + Back + arm/confirm Trash | `bulk.blood` |
-| Move to Trash (per-item success/failure, never empties) | macOS Trash, GIO Trash on Linux, none on Windows | PARTIAL — `gio trash` / `/usr/bin/trash`, whole-selection revalidation, per-item results; real move unverified on a desktop | `bulk.blood`, `desktop.blood` |
+| Move to Trash (per-item success/failure, never empties) | macOS Trash, GIO Trash on Linux, none on Windows | PARTIAL — `gio trash` / `/usr/bin/trash`, whole-selection revalidation, per-item results; Windows never deletes ("Use File Explorer to review this folder."); real move unverified on a desktop | `bulk.blood`, `desktop.blood` |
 | Manual selection (⌘-click files/folders, Delete key) | macOS All-files map | PARTIAL — Ctrl/Cmd-click + Delete arm/confirm wired (Unix-wide, upstream macOS-only); feel unverified | `bulk.blood` |
-| Cleanup estimate in menu bar | burgundy/red/white meter | MISSING | `desktop.blood` |
+| Cleanup estimate in menu bar | burgundy/red/white meter | PARTIAL — in-window estimate tube (kept vs cleanup, free-of-total; Windows capacity-only); no menu-bar meter | `desktop.blood` |
 
 ## Git worktrees
 
@@ -126,7 +126,7 @@ need a real-window verdict on a desktop.
 | Menu bar helper (free space, scan now, estimate, start at login) | macOS | MISSING | `desktop.blood` |
 | App bundle / Homebrew formula + cask | macOS | PARTIAL — release workflow builds unsigned arm64 `Leech.app` zip; no Homebrew, not notarized | `scripts/package-macos.sh` |
 | Single-file Linux binary release | fork PR cyriltovena/leech#52 | DONE — v0.1.0 release, one executable per arch (glibc 2.39 floor, fresh-download SHA256 verified) | — |
-| Windows preview build | Blood IR + PowerShell link | MISSING (no Windows CI) | `windows.blood`, `direct3d.blood` |
+| Windows preview build | Blood IR + PowerShell link | PARTIAL — windows-latest CI + single-exe release asset, logical sizes, reparse/offline skips; GUI unverified, console subsystem kept, picker approximated | `windows.blood`, `direct3d.blood` |
 
 ## Platform / build
 
@@ -134,7 +134,7 @@ need a real-window verdict on a desktop.
 |---|---|---|---|
 | Linux build + test in CI | Nix flake | DONE (cargo, ubuntu-24.04) | `flake.nix` |
 | macOS build + test in CI | Xcode/Metal | DONE (cargo, runtime_shaders) — window unverified | `package.blood` |
-| Windows build in CI | windows-2025 job | MISSING | `.github/workflows/windows.yml` |
+| Windows build in CI | windows-2025 job | DONE — windows-latest clippy/test/release/CLI smoke, own rust-cache key | `.github/workflows/windows.yml` |
 | Test suite | `blood test` (1,761-line suite + desktop/Linux suites) | PARTIAL — engine unit tests for scan/classify/treemap/format | `leech_tests.blood` |
 
 ## Wave counts
@@ -142,4 +142,5 @@ need a real-window verdict on a desktop.
 78 rows: wave 1 **26 DONE, 10 PARTIAL, 42 MISSING** → wave 2
 **36 DONE, 14 PARTIAL, 28 MISSING** → wave 3
 **40 DONE, 18 PARTIAL, 20 MISSING** → wave 4
-**43 DONE, 22 PARTIAL, 13 MISSING**. Recount when rows move.
+**43 DONE, 22 PARTIAL, 13 MISSING** → wave 5
+**45 DONE, 29 PARTIAL, 4 MISSING**. Recount when rows move.

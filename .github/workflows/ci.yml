@@ -117,3 +117,99 @@ jobs:
         run: cargo test --locked --all-targets
       - name: Build release
         run: cargo build --locked --release
+
+  windows:
+    name: Windows (clippy, test, build, smoke)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # No fmt here (the Linux job gates formatting for every
+      # platform; .gitattributes keeps line endings LF) and no mold
+      # (MSVC linker). Clippy still runs: cfg(windows) code is only
+      # type-checked on this job.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: windows
+          cache-on-failure: "true"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --all-targets
+      - name: Build release
+        run: cargo build --locked --release
+      # Same fixture and assertions as the Linux smoke, plus the
+      # Windows-only output: the logical-sizes disclaimer and the
+      # file-root error. Start-Process with redirection is used
+      # throughout so stdout/stderr/exit code are captured exactly;
+      # the fixture path under RUNNER_TEMP contains no spaces, which
+      # Start-Process -ArgumentList requires to pass arguments
+      # through unquoted.
+      - name: CLI smoke (--help, --time, --render, bad roots)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $PWD 'target\release\leech-rs.exe'
+          function Invoke-Leech {
+            param([string[]]$LeechArgs, [string]$Out, [string]$Err)
+            $proc = Start-Process -FilePath $exe -ArgumentList $LeechArgs `
+              -NoNewWindow -Wait -PassThru `
+              -RedirectStandardOutput $Out -RedirectStandardError $Err
+            return $proc.ExitCode
+          }
+          function Assert-Contains {
+            param([string]$Path, [string]$Needle)
+            $text = Get-Content -Raw $Path
+            if (-not $text.Contains($Needle)) {
+              throw "expected '$Needle' in $Path, got:`n$text"
+            }
+          }
+          $sample = Join-Path $env:RUNNER_TEMP 'leech-smoke'
+          New-Item -ItemType Directory -Force `
+            "$sample\app\node_modules\pkg", "$sample\proj\target", "$sample\wt" | Out-Null
+          [IO.File]::WriteAllText("$sample\app\package.json", '{}')
+          [IO.File]::WriteAllBytes("$sample\app\node_modules\pkg\bundle.js", [byte[]]::new(2000000))
+          [IO.File]::WriteAllText("$sample\proj\Cargo.toml", '[package]')
+          [IO.File]::WriteAllBytes("$sample\proj\target\build", [byte[]]::new(65536))
+          [IO.File]::WriteAllText("$sample\wt\.git", "gitdir: $sample\main\.git\worktrees\wt`n")
+          [IO.File]::WriteAllBytes("$sample\wt\file.bin", [byte[]]::new(32768))
+
+          $code = Invoke-Leech @('--help') "$env:RUNNER_TEMP\help.txt" "$env:RUNNER_TEMP\help.err"
+          if ($code -ne 0) { throw "--help exited $code" }
+          Assert-Contains "$env:RUNNER_TEMP\help.txt" 'Usage: leech-rs'
+
+          $code = Invoke-Leech @($sample, '--time') "$env:RUNNER_TEMP\time.txt" "$env:RUNNER_TEMP\time.err"
+          if ($code -ne 0) { throw "--time exited $code" }
+          $time = Get-Content -Raw "$env:RUNNER_TEMP\time.txt"
+          Write-Host $time
+          if ($time -notmatch '(?m)^[0-9]+ files, [0-9]+ nodes, 0 private,') {
+            throw "--time header missing"
+          }
+          Assert-Contains "$env:RUNNER_TEMP\time.txt" 'Sizes are logical file lengths, not estimates of space freed.'
+          Assert-Contains "$env:RUNNER_TEMP\time.txt" 'node_modules'
+          Assert-Contains "$env:RUNNER_TEMP\time.txt" 'Rust builds'
+          Assert-Contains "$env:RUNNER_TEMP\time.txt" '  1 linked worktrees'
+
+          # --render 0 0.05 at 60fps emits whole 2880x1800 BGRA frames.
+          $frames = "$env:RUNNER_TEMP\frames.bgra"
+          $code = Invoke-Leech @($sample, '--render', '0', '0.05') $frames "$env:RUNNER_TEMP\render.err"
+          if ($code -ne 0) { throw "--render exited $code" }
+          $bytes = (Get-Item $frames).Length
+          $frame = 2880 * 1800 * 4
+          if ($bytes -le 0 -or ($bytes % $frame) -ne 0) {
+            throw "--render wrote $bytes bytes, not a whole number of $frame-byte frames"
+          }
+          Assert-Contains "$env:RUNNER_TEMP\render.err" 'cells, slowest frame'
+
+          $code = Invoke-Leech @("$sample\does-not-exist", '--time') "$env:RUNNER_TEMP\missing.txt" "$env:RUNNER_TEMP\missing.err"
+          if ($code -eq 0) { throw "missing root unexpectedly succeeded" }
+
+          $code = Invoke-Leech @("$sample\app\package.json", '--time') "$env:RUNNER_TEMP\file.txt" "$env:RUNNER_TEMP\file.err"
+          if ($code -eq 0) { throw "file root unexpectedly succeeded" }
+          Assert-Contains "$env:RUNNER_TEMP\file.err" 'is not a folder'

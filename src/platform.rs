@@ -3,8 +3,12 @@
 //! Ported from upstream `desktop.blood` / `main.blood`. Everything is
 //! std-only process spawning, like upstream: `xdg-open` and the
 //! FileManager1 D-Bus interface (via `gdbus`) on Linux, `open` and
-//! `osascript` on macOS. No shell is ever involved, so paths are passed
-//! as single arguments and need no quoting.
+//! `osascript` on macOS, `explorer.exe` on Windows (upstream's native
+//! folder dialog is replaced by a PowerShell `FolderBrowserDialog`,
+//! the std-only route; see [`pick_folder`]). No shell is ever
+//! involved, so paths are passed as single arguments and need no
+//! quoting; the one script (the picker) takes its start path through
+//! an environment variable, never interpolated.
 //!
 //! `open_path` is fire-and-forget. `reveal_path` on Linux waits for the
 //! `gdbus` call (bounded by its `--timeout=3`) before falling back, and
@@ -12,15 +16,25 @@
 //! thread, as upstream's desktop worker does.
 
 use std::borrow::Cow;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::process::{Command, Stdio};
 
-/// The user's home directory, from `$HOME`.
+/// The user's home directory, from `$HOME` (`%USERPROFILE%` on
+/// Windows, as upstream `main.blood` reads it).
+#[cfg(not(windows))]
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The user's home directory, from `%USERPROFILE%`.
+#[cfg(windows)]
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
 }
@@ -39,9 +53,19 @@ pub fn open_path(path: &Path) -> bool {
     spawn_detached("open", &[path.as_os_str()])
 }
 
+/// Open a path with the desktop's default handler: `explorer.exe`
+/// with the path as its one argument. Fire-and-forget; returns
+/// whether Explorer started. (Explorer's own exit code is famously
+/// meaningless — it reports failure after succeeding — so only the
+/// spawn is judged, as upstream's `run_tool` result is ignored here.)
+#[cfg(windows)]
+pub fn open_path(path: &Path) -> bool {
+    spawn_detached("explorer.exe", &[path.as_os_str()])
+}
+
 /// Open a path with the desktop's default handler. Unsupported on this
 /// platform, so it always returns false.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn open_path(_path: &Path) -> bool {
     false
 }
@@ -100,9 +124,17 @@ pub fn reveal_path(path: &Path) -> bool {
     spawn_detached("open", &[OsStr::new("-R"), path.as_os_str()])
 }
 
+/// Show a path selected in Explorer, upstream's exact invocation:
+/// `explorer.exe /select, <path>` with `/select,` and the path as
+/// separate arguments. Returns whether Explorer started.
+#[cfg(windows)]
+pub fn reveal_path(path: &Path) -> bool {
+    spawn_detached("explorer.exe", &[OsStr::new("/select,"), path.as_os_str()])
+}
+
 /// Show a path selected in the file manager. Unsupported on this
 /// platform, so it always returns false.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn reveal_path(_path: &Path) -> bool {
     false
 }
@@ -163,9 +195,60 @@ pub fn pick_folder(_start: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Ask the user to choose a folder. BLOCKING: the coordinator calls
+/// this on a background thread. Returns `None` on cancel or picker
+/// failure.
+///
+/// Upstream opens the native `IFileOpenDialog` through its platform
+/// skin; std-only Rust has no COM route here, so this drives the
+/// in-box Windows PowerShell's `FolderBrowserDialog` instead. The
+/// start path travels in an environment variable the script reads —
+/// it is never interpolated into script text, so no quoting or
+/// injection question arises. An empty or non-directory `start`
+/// leaves `SelectedPath` unset, which opens at the dialog's default
+/// root (the closest this dialog gets to upstream's empty-start
+/// "This PC" semantics; the native dialog's exact root is not
+/// reproduced).
+#[cfg(windows)]
+pub fn pick_folder(start: &Path) -> Option<PathBuf> {
+    const SCRIPT: &str = concat!(
+        "Add-Type -AssemblyName System.Windows.Forms; ",
+        "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog; ",
+        "$dialog.Description = 'Choose a folder to scan'; ",
+        "$dialog.ShowNewFolderButton = $false; ",
+        "if ($env:LEECH_PICK_START -and ",
+        "[System.IO.Directory]::Exists($env:LEECH_PICK_START)) ",
+        "{ $dialog.SelectedPath = $env:LEECH_PICK_START }; ",
+        "if ($dialog.ShowDialog() -eq ",
+        "[System.Windows.Forms.DialogResult]::OK) ",
+        "{ [Console]::Out.WriteLine($dialog.SelectedPath) } ",
+        "else { exit 1 }",
+    );
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", SCRIPT])
+        .env("LEECH_PICK_START", start.as_os_str())
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    // PowerShell's WriteLine ends the path with CRLF; `picker_path`
+    // removes the LF, the CR is this platform's extra.
+    let picked = picker_path(&text);
+    let picked = picked.strip_suffix('\r').unwrap_or(picked);
+    if picked.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(picked))
+    }
+}
+
 /// Ask the user to choose a folder. Unsupported on this platform, so it
 /// always returns `None`.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn pick_folder(_start: &Path) -> Option<PathBuf> {
     None
 }
@@ -226,7 +309,7 @@ fn reveal_parent(path: &Path) -> PathBuf {
 /// The path a folder picker printed. Zenity and osascript print one
 /// trailing newline; remove exactly that one. Do not strip whitespace
 /// belonging to the path (upstream `picker_path`).
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 pub(crate) fn picker_path(out: &str) -> &str {
     out.strip_suffix('\n').unwrap_or(out)
 }
@@ -234,7 +317,7 @@ pub(crate) fn picker_path(out: &str) -> &str {
 /// Start a desktop tool with all streams closed and do not wait for it.
 /// A short-lived thread reaps the child so it does not linger as a
 /// zombie in a long-running GUI. Returns whether it started.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn spawn_detached(program: &str, args: &[&OsStr]) -> bool {
     let spawned = Command::new(program)
         .args(args)
@@ -338,8 +421,16 @@ fn system_trash(path: &Path) -> Result<(), String> {
     run_trash_tool("/usr/bin/trash", &[path.as_os_str()])
 }
 
+/// Windows never moves files: upstream's worker answers every Trash
+/// job with this instruction instead, and the cleanup UI surfaces it
+/// before anything is attempted (see `engine::trash`).
+#[cfg(windows)]
+fn system_trash(_path: &Path) -> Result<(), String> {
+    Err("Use File Explorer to review this folder.".to_string())
+}
+
 /// Unsupported elsewhere, as upstream `trash_path`.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn system_trash(_path: &Path) -> Result<(), String> {
     Err("Trash is not supported on this platform".to_string())
 }
@@ -383,9 +474,16 @@ mod system_trash_tests {
 
     #[test]
     fn trash_path_is_safe_requires_absolute_without_replacement() {
-        assert!(trash_path_is_safe(Path::new("/home/tester/proj")));
+        // A rooted-but-driveless path is not absolute on Windows.
+        #[cfg(windows)]
+        let absolute = "C:\\Users\\tester\\proj";
+        #[cfg(not(windows))]
+        let absolute = "/home/tester/proj";
+        assert!(trash_path_is_safe(Path::new(absolute)));
         assert!(!trash_path_is_safe(Path::new("relative/proj")));
         assert!(!trash_path_is_safe(Path::new("")));
-        assert!(!trash_path_is_safe(Path::new("/home/tester/pr\u{fffd}j")));
+        let mut lossy = absolute.to_string();
+        lossy.push('\u{fffd}');
+        assert!(!trash_path_is_safe(Path::new(&lossy)));
     }
 }

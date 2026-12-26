@@ -5,7 +5,8 @@
 //! On Linux the list comes from `/proc/self/mountinfo`: the mount points
 //! visible to this process, not the host's fstab or all attached devices.
 //! macOS has no mountinfo, so it reports the root volume plus the entries
-//! under `/Volumes`. Other platforms report nothing.
+//! under `/Volumes`. Windows reports its drive roots from the
+//! `GetLogicalDrives` bitmask. Other platforms report nothing.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -115,11 +116,56 @@ pub fn list_volumes() -> Vec<Volume> {
     volumes
 }
 
+/// Drive roots from a `GetLogicalDrives` bitmask: bit 0 is `A:\`,
+/// bit 25 is `Z:\`. Pure, so the mapping is tested everywhere;
+/// compiled on other platforms only for its test, hence the cfg.
+#[cfg(any(windows, test))]
+pub fn drive_roots(mask: u32) -> Vec<PathBuf> {
+    (0..26u32)
+        .filter(|bit| mask & (1u32 << bit) != 0)
+        .map(|bit| PathBuf::from(format!("{}:\\", (b'A' + bit as u8) as char)))
+        .collect()
+}
+
+/// The volumes visible to this process right now: every drive root
+/// `GetLogicalDrives` reports that can actually be read as a folder.
+/// The readability filter hides empty card readers and unready
+/// removable drives the bitmask still lists; [`validate_mount`]
+/// re-checks before a scan replaces the current one. Windows has no
+/// mount ids, so `id` is 0.
+#[cfg(windows)]
+pub fn list_volumes() -> Vec<Volume> {
+    // SAFETY: `GetLogicalDrives` takes no arguments and only reads
+    // the process's drive table; the returned bitmask is plain data.
+    let mask = unsafe { win32::GetLogicalDrives() };
+    drive_roots(mask)
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .map(|path| Volume { id: 0, path })
+        .collect()
+}
+
 /// The volumes visible to this process right now. This platform has no
 /// mount list we know how to read, so it reports none.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn list_volumes() -> Vec<Volume> {
     Vec::new()
+}
+
+/// The two kernel32 entry points Windows volumes need, declared
+/// directly: std-only FFI, no new crate. Both are `system` ABI and
+/// link from kernel32, which every Windows Rust binary already links.
+#[cfg(windows)]
+mod win32 {
+    unsafe extern "system" {
+        pub fn GetLogicalDrives() -> u32;
+        pub fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_available: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
 }
 
 /// Filesystem size and the space available to an unprivileged user
@@ -183,9 +229,42 @@ pub fn space_of(path: &Path) -> Space {
     }
 }
 
+/// Reads the filesystem size and the space available to this user
+/// for the volume holding `path` (upstream `space_of` on Windows, via
+/// `GetDiskFreeSpaceExW`). `free` is the available-to-caller figure,
+/// not total free: quota and reserved space are not the user's to
+/// spend. Any failure reports unknown (zero).
+#[cfg(windows)]
+pub fn space_of(path: &Path) -> Space {
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    // An interior NUL would silently truncate the path the API sees.
+    if wide.contains(&0) {
+        return Space::default();
+    }
+    let mut wide = wide;
+    wide.push(0);
+    let (mut available, mut total, mut total_free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the
+    // three out-pointers are live, writable `u64`s for its duration,
+    // exactly the `ULARGE_INTEGER` outputs the API writes.
+    let ok = unsafe {
+        win32::GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut total_free)
+    };
+    if ok == 0 {
+        return Space::default();
+    }
+    Space {
+        total,
+        free: available,
+    }
+}
+
 /// Reads the filesystem size and free space for `path`. This platform
-/// has no `statvfs` we know how to call, so it reports unknown (zero).
-#[cfg(not(unix))]
+/// has neither `statvfs` nor `GetDiskFreeSpaceExW` we know how to
+/// call, so it reports unknown (zero).
+#[cfg(not(any(unix, windows)))]
 pub fn space_of(_path: &Path) -> Space {
     Space::default()
 }
@@ -240,11 +319,34 @@ pub fn validate_mount(volume: &Volume) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
+/// Validate a volume before replacing the scan with it (upstream
+/// `windows_readable` / `windows_location`): the drive root must
+/// still be a directory this process can list — a disconnected or
+/// unready drive fails here instead of scanning as empty. Windows
+/// has no mount ids, so the id is read and set aside; the path is
+/// returned as given.
+#[cfg(windows)]
+pub fn validate_mount(volume: &Volume) -> Result<PathBuf, String> {
+    use std::os::windows::fs::MetadataExt;
+
+    let _ = volume.id;
+    // A reparse point (junction/symlink) is not a volume root
+    // upstream would scan; `windows_readable` refuses it too.
+    let reparse = std::fs::symlink_metadata(&volume.path)
+        .map(|meta| meta.file_attributes() & 0x400 != 0)
+        .unwrap_or(true);
+    if !reparse && volume.path.is_dir() && std::fs::read_dir(&volume.path).is_ok() {
+        Ok(volume.path.clone())
+    } else {
+        Err("The selected folder is not available or cannot be read.".to_string())
+    }
+}
+
 /// Validate a volume before replacing the scan with it. This platform
 /// has no mount ids to check against (the id is read and set aside), so
 /// the folder merely has to still be a readable directory; the path is
 /// returned as given.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn validate_mount(volume: &Volume) -> Result<PathBuf, String> {
     let _ = volume.id;
     if volume.path.is_dir() {
@@ -414,6 +516,34 @@ mod tests {
         );
         // A path that does not exist reports unknown, not a guess.
         assert_eq!(space_of(&dir.join("missing")), Space::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drive_roots_from_bitmask() {
+        assert_eq!(drive_roots(0), Vec::<PathBuf>::new());
+        // A: and C: and Z:.
+        let mask = (1u32 << 0) | (1u32 << 2) | (1u32 << 25);
+        let roots = drive_roots(mask);
+        assert_eq!(roots.len(), 3);
+        assert_eq!(roots[0], PathBuf::from("A:\\"));
+        assert_eq!(roots[1], PathBuf::from("C:\\"));
+        assert_eq!(roots[2], PathBuf::from("Z:\\"));
+        assert_eq!(drive_roots(u32::MAX).len(), 26);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn space_of_temp_dir_windows() {
+        let dir = temp_dir("space-win");
+        let space = space_of(&dir);
+        assert!(space.total > 0, "total {}", space.total);
+        assert!(
+            space.free <= space.total,
+            "free {} of {}",
+            space.free,
+            space.total
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

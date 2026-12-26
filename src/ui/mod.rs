@@ -2,25 +2,42 @@
 //! inspector sidebar, cleanup list and review. All scan, classify,
 //! filter and selection logic lives in `crate::engine`; desktop
 //! actions in `crate::platform`.
+//!
+//! The map is the nested frame layout (`engine::frames`) painted
+//! in one of three materials (`engine::material`): flat tiles,
+//! liquid vessels, or the layered 3D cutaway. GPUI has no custom
+//! shaders or backdrop blur, so liquid/3D are CPU approximations
+//! built from gradient quads and filled paths, as in `--render`.
+//! Matches-only keeps the old flat tile weighting (matched bytes
+//! per direct child), which the frame layout cannot express.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, FocusHandle, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, QuitMode, Render,
-    SharedString, Stateful, TextAlign, TextRun, Window, WindowBounds, WindowOptions, canvas, div,
-    fill, point, px, rgb, size,
+    AnyElement, App, Background, Bounds, ClipboardItem, Context, Div, ElementId, ExternalPaths,
+    FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, Pixels, Point, QuitMode, Render, SharedString, Stateful, TextAlign, TextRun,
+    Window, WindowBounds, WindowOptions, canvas, div, fill, linear_color_stop, linear_gradient,
+    point, px, rgb, size,
 };
 
 use crate::engine::classify::{KINDS, Kind};
 use crate::engine::cleanup::{Selection, SortOrder, page_count, page_slice, sort_items};
 use crate::engine::filter::{AGE_LABELS, Filter, SIZE_LABELS};
+use crate::engine::flow::{LiquidMotion, SpreadMotion, TileMotion};
 use crate::engine::format::{age_text, count_text, size_text};
+use crate::engine::frames::{FrameCell, FrameOptions, hit_test, layout_frames};
 use crate::engine::inspect::{Inspect, inspect_file, inspect_item, inspect_node, item_title};
+use crate::engine::material::{
+    BoxFaces, DEFAULT_TURN, FaceKind, GLASS_TINT, MaterialMode, Point as MatPoint, Rgba, Vessel,
+    clamp_turn, dry_tint, extrude_polygon, face_shade, glass_stops, hit_test_boxes,
+    layer_projection, liquid_color, liquid_reach, skin_color, skin_glow, stir_wave_y, wave_y,
+};
 use crate::engine::scan::{Disk, Node, ProgressFn, scan_with};
 use crate::engine::trash::{
     ManualItem, ManualNode, can_trash, manual_selection_conflicts, manual_trash_eligibility,
@@ -66,8 +83,53 @@ struct Tile {
     label: String,
     bytes: u64,
     color: Hsla,
+    /// Base colour as `0xRRGGBB`, for liquid/3D shading.
+    hex: u32,
     target: TileTarget,
     hover: String,
+    /// Frame nesting depth (0 for the shown folder's parts).
+    depth: u32,
+    /// A folder frame around its own cells (paint head, not fill).
+    is_group: bool,
+    /// Title band height in points; 0 without a head.
+    head_height: f64,
+    /// Cleanup kind when this folder is a cleanup item.
+    kind: Option<Kind>,
+    /// Bloat share `0.0..=1.0`: the liquid level (spring-animated).
+    level: f64,
+    /// Wave amplitudes / stir from the liquid motion, for the
+    /// vessel surface. Zero at rest.
+    wave: [f64; 3],
+    stir: f64,
+    /// Overall opacity: filter dimming times the fade-in.
+    alpha: f32,
+    /// Fade-in progress, `0.0..=1.0`.
+    seen: f64,
+    /// Folder a double-click enters (the deep end of a collapsed
+    /// chain); the inspect target stays the outermost folder.
+    enter_path: Option<PathBuf>,
+    /// Extruded faces in the 3D cutaway; `None` in flat/liquid.
+    faces: Option<BoxFaces>,
+}
+
+impl Tile {
+    fn path(&self) -> Option<&Path> {
+        match &self.target {
+            TileTarget::Dir(path) => Some(path),
+            TileTarget::File(_, path, _, _) => Some(path),
+            TileTarget::Rest => None,
+        }
+    }
+}
+
+/// A 3D drag-to-turn in progress. The click that started it is
+/// held back until mouse-up: under the 4pt threshold it still
+/// selects, past it the drag turns the cutaway instead.
+struct TurnDrag {
+    start_x: f32,
+    start_turn: f64,
+    moved: bool,
+    pending: Option<(Tile, usize)>,
 }
 
 pub struct LeechView {
@@ -110,6 +172,25 @@ pub struct LeechView {
     update_checking: bool,
     /// Right-click context menu: (x, y, path, is_dir).
     menu: Option<(f32, f32, PathBuf, bool)>,
+    /// Map material: flat tiles, liquid vessels, 3D cutaway.
+    mode: MaterialMode,
+    /// 3D spread animation (0 flat, 1 fully layered).
+    spread: SpreadMotion,
+    /// 3D turn, clamped to `-0.5..=0.5`.
+    turn: f64,
+    /// Frame cells behind `tiles`, for `frames::hit_test`.
+    /// Empty in matches-only, which keeps the old tile list.
+    cells: Vec<FrameCell>,
+    /// Per-tile glide/fade state, keyed by path.
+    tile_motion: HashMap<PathBuf, TileMotion>,
+    /// Per-vessel liquid spring state, keyed by path.
+    liquid_motion: HashMap<PathBuf, LiquidMotion>,
+    /// Last animation frame instant, for `dt`.
+    last_frame: Option<Instant>,
+    /// A folder drag is hovering the map (drop highlight).
+    drop_hover: bool,
+    /// 3D drag-to-turn in progress.
+    turn_drag: Option<TurnDrag>,
     focus_handle: FocusHandle,
 }
 
@@ -165,6 +246,15 @@ impl LeechView {
             update: None,
             update_checking: false,
             menu: None,
+            mode: MaterialMode::Flat,
+            spread: SpreadMotion::default(),
+            turn: DEFAULT_TURN,
+            cells: Vec::new(),
+            tile_motion: HashMap::new(),
+            liquid_motion: HashMap::new(),
+            last_frame: None,
+            drop_hover: false,
+            turn_drag: None,
             focus_handle: cx.focus_handle(),
         };
         view.start_scan(cx);
@@ -252,6 +342,12 @@ impl LeechView {
         self.view = View::Map;
         self.show_volumes = false;
         self.disk = None;
+        self.tiles.clear();
+        self.cells.clear();
+        self.tile_motion.clear();
+        self.liquid_motion.clear();
+        self.drop_hover = false;
+        self.turn_drag = None;
         self.start_scan(cx);
         cx.notify();
     }
@@ -386,13 +482,19 @@ impl LeechView {
         .detach();
     }
 
-    /// Ancestor chain root-first down to the folder being shown,
-    /// for manual-selection eligibility.
-    fn ancestor_chain<'a>(&self, disk: &'a Disk) -> Vec<&'a Node> {
+    /// Ancestor chain root-first down to `parent`, for
+    /// manual-selection eligibility. Nested frame tiles sit below
+    /// the shown folder, so the chain must reach the tile's own
+    /// parent, not just the folder being shown.
+    fn ancestor_chain_to<'a>(&self, disk: &'a Disk, parent: &Path) -> Vec<&'a Node> {
         let mut chain = vec![&disk.root];
         let mut node = &disk.root;
-        for path in &self.stack {
-            match node.children.iter().find(|child| &child.path == path) {
+        while node.path != parent {
+            match node
+                .children
+                .iter()
+                .find(|child| parent.starts_with(&child.path))
+            {
                 Some(child) => {
                     chain.push(child);
                     node = child;
@@ -425,14 +527,11 @@ impl LeechView {
             self.note = Some("Select the folder or its contents.".to_string());
             return;
         }
-        let ancestors = self.ancestor_chain(&disk);
-        let focus = ancestors
-            .last()
-            .map(|node| node.path.clone())
-            .unwrap_or_else(|| disk.root.path.clone());
+        let parent = path.parent().unwrap_or(&disk.root.path).to_path_buf();
+        let ancestors = self.ancestor_chain_to(&disk, &parent);
+        let focus = self.current(&disk).path.clone();
         let home =
             crate::platform::home_dir().unwrap_or_else(|| PathBuf::from("/nonexistent-home"));
-        let current = self.current(&disk);
         let result = match &tile.target {
             TileTarget::Dir(_) => find_node(&disk.root, &path).map(|node| {
                 manual_trash_eligibility(
@@ -443,10 +542,8 @@ impl LeechView {
                     &home,
                 )
             }),
-            TileTarget::File(_, _, _, _) => current
-                .loose
-                .iter()
-                .find(|file| file.path == path)
+            TileTarget::File(_, _, _, _) => find_node(&disk.root, &parent)
+                .and_then(|node| node.loose.iter().find(|file| file.path == path))
                 .map(|file| {
                     manual_trash_eligibility(
                         ManualNode::File(file),
@@ -593,58 +690,261 @@ impl LeechView {
         cx.notify();
     }
 
+    /// The material actually painted: while the 3D spread is
+    /// folding back, the cutaway stays on screen until it is flat.
+    fn paint_mode(&self) -> MaterialMode {
+        if self.mode == MaterialMode::ThreeD || self.spread.spread > 0.001 {
+            MaterialMode::ThreeD
+        } else {
+            self.mode
+        }
+    }
+
+    fn set_mode(&mut self, mode: MaterialMode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        self.spread.open = mode == MaterialMode::ThreeD;
+        self.turn_drag = None;
+        cx.notify();
+    }
+
+    fn cancel_scan(&mut self, cx: &mut Context<Self>) {
+        if self.scanning {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.note = Some("Cancelling scan…".to_string());
+            cx.notify();
+        }
+    }
+
+    /// A folder dropped on the window becomes the scan root; a
+    /// dropped file scans its parent folder.
+    fn drop_paths(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        self.drop_hover = false;
+        let Some(path) = paths.0.first().cloned() else {
+            cx.notify();
+            return;
+        };
+        let root = if path.is_dir() {
+            path
+        } else {
+            match path.parent() {
+                Some(parent) => parent.to_path_buf(),
+                None => return,
+            }
+        };
+        self.set_root(root, cx);
+    }
+
+    /// Advance tile glide/fade, liquid springs and the 3D spread
+    /// by the time since the last frame. Returns whether anything
+    /// is still moving, so the caller can request another frame.
+    /// Liquid springs advance in every mode (cheap, and settled by
+    /// the time liquid is shown) but only keep frames coming in
+    /// liquid mode, where they are visible.
+    fn advance_animations(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = self
+            .last_frame
+            .map(|last| now.duration_since(last).as_secs_f64())
+            .unwrap_or(1.0 / 60.0);
+        self.last_frame = Some(now);
+        let mut moving = false;
+        for motion in self.tile_motion.values_mut() {
+            moving |= motion.advance(dt, self.scanning);
+        }
+        for liquid in self.liquid_motion.values_mut() {
+            let liquid_moving = liquid.advance(dt);
+            if self.mode == MaterialMode::Liquid {
+                moving |= liquid_moving;
+            }
+        }
+        moving |= self.spread.advance(dt);
+        moving
+    }
+
     fn build_tiles(&mut self, area: Rect) {
         self.tiles.clear();
+        self.cells.clear();
         let Some(disk) = self.disk.clone() else {
             return;
         };
         let node = self.current(&disk);
         let scope = node.path.clone();
         let now = now_secs();
-        let matched_only = self.matches_only && self.filter.active();
-        let mut entries: Vec<(String, u64, Hsla, TileTarget, String)> = Vec::new();
+        if self.matches_only && self.filter.active() {
+            // Matches-only weights direct children by matched
+            // bytes; the frame layout has no such weighting, so
+            // this keeps the old flat tile list in every material.
+            self.build_tiles_matched(&disk, node, area);
+            let detail = self.paint_mode() == MaterialMode::ThreeD;
+            self.apply_motion(area, detail);
+            if detail {
+                self.extrude_tiles(area);
+            }
+            return;
+        }
+        let detail = self.paint_mode() == MaterialMode::ThreeD;
+        let options = if detail {
+            FrameOptions::detail()
+        } else {
+            FrameOptions::default()
+        };
+        let cells = layout_frames(node, area, options);
+        // Filter dimming: a cell stays lit when a matched item is
+        // inside it or it sits inside a matched item (detail mode
+        // expands cleanup items, so their contents stay lit).
+        let matched: Vec<PathBuf> = if self.filter.active() {
+            self.filter
+                .matched_items(&disk.items, &scope, &disk.root.path, now)
+                .iter()
+                .map(|item| item.path.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut matched_sorted = matched;
+        matched_sorted.sort();
+        let matched_set: HashSet<&Path> =
+            matched_sorted.iter().map(|path| path.as_path()).collect();
+        let dim: Vec<bool> = cells
+            .iter()
+            .map(|cell| {
+                self.filter.active()
+                    && !cell.is_rest
+                    && !cell_has_match(&cell.path, &matched_sorted, &matched_set)
+            })
+            .collect();
+        self.tiles = cells
+            .iter()
+            .zip(dim)
+            .map(|(cell, dim)| {
+                let (target, enter_path) = if cell.is_rest {
+                    (TileTarget::Rest, None)
+                } else if cell.is_dir {
+                    (
+                        TileTarget::Dir(cell.path.clone()),
+                        Some(cell.deep_path.clone()),
+                    )
+                } else {
+                    (
+                        TileTarget::File(
+                            cell.name.clone(),
+                            cell.path.clone(),
+                            cell.bytes,
+                            // Resolved on click from the parent
+                            // folder; frame cells carry no mtime.
+                            0,
+                        ),
+                        None,
+                    )
+                };
+                let hex = if cell.is_group {
+                    0x111827
+                } else if cell.is_item {
+                    0xb91c1c
+                } else if cell.is_dir {
+                    0x334155
+                } else if cell.is_rest {
+                    0x1e293b
+                } else {
+                    file_color_hex(&cell.name)
+                };
+                Tile {
+                    selected: !cell.is_rest
+                        && self.manual.iter().any(|item| item.path == cell.path),
+                    rect: cell.rect,
+                    label: cell.title.clone(),
+                    bytes: cell.bytes,
+                    color: rgb(hex).into(),
+                    hex,
+                    target,
+                    hover: if cell.is_rest {
+                        format!("small files  ·  {}", size_text(cell.bytes))
+                    } else {
+                        format!("{}  ·  {}", cell.path.display(), size_text(cell.bytes))
+                    },
+                    depth: cell.depth,
+                    is_group: cell.is_group,
+                    head_height: cell.head_height,
+                    kind: cell.kind,
+                    level: cell.level(),
+                    wave: [0.0; 3],
+                    stir: 0.0,
+                    alpha: if dim { 0.3 } else { 1.0 },
+                    seen: 1.0,
+                    enter_path,
+                    faces: None,
+                }
+            })
+            .collect();
+        if detail {
+            self.extrude_tiles(area);
+        }
+        self.cells = cells;
+        self.apply_motion(area, detail);
+        // Hit testing reads the cells, so keep their rects at the
+        // gliding display position, not the layout rest position.
+        for (cell, tile) in self.cells.iter_mut().zip(&self.tiles) {
+            cell.rect = tile.rect;
+        }
+    }
+
+    /// Project tiles into the 3D cutaway: one layer per frame
+    /// depth, root parts at the bottom, deeper cells spread above
+    /// them. Bloat slabs extrude taller than dry ones.
+    fn extrude_tiles(&mut self, area: Rect) {
+        let layers = self
+            .tiles
+            .iter()
+            .map(|tile| tile.depth as usize + 1)
+            .max()
+            .unwrap_or(1);
+        let ease = self.spread.ease();
+        let turn = self.turn;
+        for tile in &mut self.tiles {
+            let projection = layer_projection(area, tile.depth as usize, layers, ease, turn);
+            let base = projection.project_rect(area, tile.rect);
+            let depth = (4.0 + 16.0 * tile.level) * ease;
+            tile.faces = Some(extrude_polygon(base, depth, turn));
+        }
+    }
+
+    /// The pre-frames tile list, kept for matches-only: direct
+    /// children weighted by matched bytes, loose files hidden.
+    fn build_tiles_matched(&mut self, disk: &Disk, node: &Node, area: Rect) {
+        let scope = node.path.clone();
+        let now = now_secs();
+        type Entry = (String, u64, u32, TileTarget, String, f64, Option<Kind>);
+        let mut entries: Vec<Entry> = Vec::new();
         for child in &node.children {
-            let matched = self
-                .filter
-                .matched_bytes_under(&disk.items, &scope, &child.path, now);
-            let weight = if matched_only { matched } else { child.bytes };
-            if weight == 0 {
+            let matched = self.filter.matched_bytes_under(
+                &disk.items,
+                &scope,
+                &disk.root.path,
+                &child.path,
+                now,
+            );
+            if matched == 0 {
                 continue;
             }
-            let mut color = folder_color(child.category);
-            if self.filter.active() && !matched_only && matched == 0 {
-                color.a = 0.3;
-            }
+            let hex = if child.category.is_some() {
+                0xb91c1c
+            } else {
+                0x334155
+            };
+            let level = if child.bytes == 0 {
+                0.0
+            } else {
+                child.bloat_bytes() as f64 / child.bytes as f64
+            };
             entries.push((
                 child.name.clone(),
-                weight,
-                color,
+                matched,
+                hex,
                 TileTarget::Dir(child.path.clone()),
                 format!("{}  ·  {}", child.path.display(), size_text(child.bytes)),
+                level,
+                child.category,
             ));
-        }
-        if !matched_only {
-            for file in &node.loose {
-                if file.bytes == 0 {
-                    continue;
-                }
-                let mut color = file_color(&file.name);
-                if self.filter.active() {
-                    color.a = 0.3;
-                }
-                entries.push((
-                    file.name.clone(),
-                    file.bytes,
-                    color,
-                    TileTarget::File(
-                        file.name.clone(),
-                        file.path.clone(),
-                        file.bytes,
-                        file.modified,
-                    ),
-                    format!("{}  ·  {}", file.path.display(), size_text(file.bytes)),
-                ));
-            }
         }
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         // Upstream cell inclusion: at most 160 parts, each at least
@@ -652,7 +952,7 @@ impl LeechView {
         let total: u64 = entries.iter().map(|e| e.1).sum();
         let area_pt = (area.w * area.h).max(1.0);
         let min_bytes = (total as f64 * MIN_TILE_AREA / area_pt) as u64 + 1;
-        let mut kept: Vec<(String, u64, Hsla, TileTarget, String)> = Vec::new();
+        let mut kept: Vec<Entry> = Vec::new();
         let mut rest_bytes: u64 = 0;
         for entry in entries {
             if kept.len() < MAX_TILES && entry.1 >= min_bytes {
@@ -665,9 +965,11 @@ impl LeechView {
             kept.push((
                 "small files".to_string(),
                 rest_bytes,
-                rgb(0x1e293b).into(),
+                0x1e293b,
                 TileTarget::Rest,
                 format!("small files  ·  {}", size_text(rest_bytes)),
+                0.0,
+                None,
             ));
         }
         let sizes: Vec<f64> = kept.iter().map(|e| e.1 as f64).collect();
@@ -675,7 +977,7 @@ impl LeechView {
         self.tiles = kept
             .into_iter()
             .zip(rects)
-            .map(|((label, bytes, color, target, hover), rect)| {
+            .map(|((label, bytes, hex, target, hover, level, kind), rect)| {
                 let selected = match &target {
                     TileTarget::Dir(path) => self.manual.iter().any(|item| &item.path == path),
                     TileTarget::File(_, path, _, _) => {
@@ -683,17 +985,84 @@ impl LeechView {
                     }
                     TileTarget::Rest => false,
                 };
+                let enter_path = match &target {
+                    TileTarget::Dir(path) => Some(path.clone()),
+                    _ => None,
+                };
                 Tile {
                     selected,
                     rect,
                     label,
                     bytes,
-                    color,
+                    color: rgb(hex).into(),
+                    hex,
                     target,
                     hover,
+                    depth: 0,
+                    is_group: false,
+                    head_height: 0.0,
+                    kind,
+                    level,
+                    wave: [0.0; 3],
+                    stir: 0.0,
+                    alpha: 1.0,
+                    seen: 1.0,
+                    enter_path,
+                    faces: None,
                 }
             })
             .collect();
+    }
+
+    /// Fold glide/fade and liquid-spring state into the freshly
+    /// laid-out tiles. Motion is keyed by path and positions are
+    /// fractions of the map area, so a tile glides from its
+    /// previous rect when a scan snapshot re-lays the map out,
+    /// and a new tile fades in. In the 3D cutaway the spread is
+    /// the motion, so rects stay at rest and only fade/level
+    /// apply. State for tiles no longer shown is dropped.
+    fn apply_motion(&mut self, area: Rect, detail: bool) {
+        let mut live: HashSet<PathBuf> = HashSet::new();
+        for tile in &mut self.tiles {
+            let Some(path) = tile.path().map(|path| path.to_path_buf()) else {
+                continue;
+            };
+            live.insert(path.clone());
+            let rest = Rect::new(
+                tile.rect.x / area.w.max(1.0),
+                tile.rect.y / area.h.max(1.0),
+                tile.rect.w / area.w.max(1.0),
+                tile.rect.h / area.h.max(1.0),
+            );
+            let motion = self
+                .tile_motion
+                .entry(path.clone())
+                .or_insert_with(|| TileMotion::appearing(rest));
+            motion.rest = rest;
+            tile.seen = motion.seen;
+            tile.alpha *= motion.seen as f32;
+            if !detail {
+                tile.rect = Rect::new(
+                    motion.now.x * area.w,
+                    motion.now.y * area.h,
+                    (motion.now.w * area.w).max(0.0),
+                    (motion.now.h * area.h).max(0.0),
+                );
+            }
+            if tile.level > 0.0 || tile.kind.is_some() {
+                let liquid = self.liquid_motion.entry(path).or_insert_with(|| {
+                    LiquidMotion::new(tile.rect.w, tile.rect.h, tile.level)
+                });
+                liquid.goal = tile.level;
+                liquid.width = tile.rect.w.max(1.0);
+                liquid.height = tile.rect.h.max(1.0);
+                tile.level = liquid.level.clamp(0.0, 1.0);
+                tile.wave = liquid.wave;
+                tile.stir = liquid.stir;
+            }
+        }
+        self.tile_motion.retain(|path, _| live.contains(path));
+        self.liquid_motion.retain(|path, _| live.contains(path));
     }
 
     fn map_offset_y(&self) -> f64 {
@@ -703,8 +1072,23 @@ impl LeechView {
     fn tile_at(&self, event_position: Point<Pixels>) -> Option<Tile> {
         let x = f32::from(event_position.x) as f64;
         let y = f32::from(event_position.y) as f64 - self.map_offset_y();
+        if self.paint_mode() == MaterialMode::ThreeD {
+            let boxes: Vec<BoxFaces> =
+                self.tiles.iter().filter_map(|tile| tile.faces).collect();
+            if boxes.len() == self.tiles.len() && !boxes.is_empty() {
+                return hit_test_boxes(&boxes, x, y)
+                    .map(|(index, _face)| self.tiles[index].clone());
+            }
+        }
+        if !self.cells.is_empty() && self.cells.len() == self.tiles.len() {
+            // Frames precede their children, so the last cell
+            // containing the point is the front-most: a title band
+            // or gap hits the frame, the interior hits the child.
+            return hit_test(&self.cells, x, y).map(|index| self.tiles[index].clone());
+        }
         self.tiles
             .iter()
+            .rev()
             .find(|tile| tile.rect.contains(x, y))
             .cloned()
     }
@@ -713,19 +1097,53 @@ impl LeechView {
         self.focus_handle.focus(window, cx);
         self.search_focused = false;
         self.menu = None;
-        let Some(tile) = self.tile_at(event.position) else {
-            return;
-        };
+        let tile = self.tile_at(event.position);
         if event.modifiers.control || event.modifiers.platform {
-            self.toggle_manual(&tile);
+            if let Some(tile) = tile {
+                self.toggle_manual(&tile);
+            }
             cx.notify();
             return;
+        }
+        if self.paint_mode() == MaterialMode::ThreeD {
+            // Hold the click until mouse-up: a drag past 4pt turns
+            // the cutaway, anything less still selects.
+            self.turn_drag = Some(TurnDrag {
+                start_x: f32::from(event.position.x),
+                start_turn: self.turn,
+                moved: false,
+                pending: tile.map(|tile| (tile, event.click_count)),
+            });
+            return;
+        }
+        if let Some(tile) = tile {
+            self.activate_tile(tile, event.click_count, cx);
+        }
+    }
+
+    fn on_mouse_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if let Some(drag) = self.turn_drag.take()
+            && !drag.moved
+            && let Some((tile, click_count)) = drag.pending
+        {
+            self.activate_tile(tile, click_count, cx);
+        }
+    }
+
+    /// Click a tile: inspect a folder/file, enter a folder on
+    /// double-click (the deep end of a collapsed chain).
+    fn activate_tile(&mut self, tile: Tile, click_count: usize, cx: &mut Context<Self>) {
+        if let Some(path) = tile.path().map(|path| path.to_path_buf())
+            && let Some(liquid) = self.liquid_motion.get_mut(&path)
+        {
+            liquid.splash(tile.rect.w * 0.5, 46.0);
         }
         let now = now_secs();
         match tile.target {
             TileTarget::Dir(path) => {
-                if event.click_count >= 2 {
-                    self.enter_path(&path);
+                if click_count >= 2 {
+                    let enter = tile.enter_path.clone().unwrap_or_else(|| path.clone());
+                    self.enter_path(&enter);
                 } else if let Some(disk) = &self.disk {
                     self.inspect = find_node(&disk.root, &path)
                         .map(|node| inspect_node(node, &disk.root.path, now));
@@ -733,6 +1151,14 @@ impl LeechView {
                 cx.notify();
             }
             TileTarget::File(name, path, bytes, modified) => {
+                let modified = if modified == 0 {
+                    self.disk
+                        .as_ref()
+                        .map(|disk| file_modified(disk, &path))
+                        .unwrap_or(0)
+                } else {
+                    modified
+                };
                 self.inspect = Some(inspect_file(&name, &path, bytes, modified, now));
                 cx.notify();
             }
@@ -741,6 +1167,17 @@ impl LeechView {
     }
 
     fn on_hover(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some(drag) = &mut self.turn_drag {
+            let dx = f32::from(event.position.x) - drag.start_x;
+            if dx.abs() > 4.0 {
+                drag.moved = true;
+            }
+            if drag.moved {
+                self.turn = clamp_turn(drag.start_turn + dx as f64 / 600.0);
+                cx.notify();
+                return;
+            }
+        }
         let hover = self.tile_at(event.position).map(|tile| tile.hover);
         if hover != self.hover {
             self.hover = hover;
@@ -860,25 +1297,41 @@ fn find_node<'a>(node: &'a Node, path: &Path) -> Option<&'a Node> {
         .find_map(|child| find_node(child, path))
 }
 
-fn folder_color(category: Option<Kind>) -> Hsla {
-    match category {
-        Some(_) => rgb(0xb91c1c).into(), // bloat red, as upstream
-        None => rgb(0x334155).into(),    // neutral glass
+/// Whether a matched item sits inside `path` or `path` sits
+/// inside a matched item. `sorted` is the matched paths sorted,
+/// `set` the same paths for ancestor checks.
+fn cell_has_match(path: &Path, sorted: &[PathBuf], set: &HashSet<&Path>) -> bool {
+    if path.ancestors().any(|ancestor| set.contains(ancestor)) {
+        return true;
     }
+    let index = sorted.partition_point(|matched| matched.as_path() < path);
+    sorted
+        .get(index)
+        .is_some_and(|matched| matched.starts_with(path))
+}
+
+/// Modification time of a loose file, looked up in its parent
+/// folder (frame cells carry no mtime). 0 when not found.
+fn file_modified(disk: &Disk, path: &Path) -> u64 {
+    path.parent()
+        .and_then(|parent| find_node(&disk.root, parent))
+        .and_then(|node| node.loose.iter().find(|file| file.path == path))
+        .map(|file| file.modified)
+        .unwrap_or(0)
 }
 
 /// File-extension glass colors from the upstream README.
-fn file_color(name: &str) -> Hsla {
+fn file_color_hex(name: &str) -> u32 {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    let hex = match ext.as_str() {
+    match ext.as_str() {
         "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v" => 0x7e3a5e, // plum
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "svg" | "bmp" => 0xa84a5e, // rose
         "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" => 0x6d4a8a, // violet
         "zip" | "tar" | "gz" | "xz" | "bz2" | "7z" | "rar" | "dmg" | "iso" => 0xa87a2e, // amber
-        "pdf" | "doc" | "docx" | "txt" | "md" | "xls" | "xlsx" | "ppt" | "pptx" => 0x8a7a63, // taupe
+        // taupe
+        "pdf" | "doc" | "docx" | "txt" | "md" | "xls" | "xlsx" | "ppt" | "pptx" => 0x8a7a63,
         _ => 0x475569,
-    };
-    rgb(hex).into()
+    }
 }
 
 impl Render for LeechView {
@@ -899,9 +1352,17 @@ impl Render for LeechView {
                 - FOOTER_H)
                 .max(0.0) as f64,
         );
+        let animating = self.advance_animations();
         if self.view == View::Map {
             self.build_tiles(map_area);
         }
+        // Frames only while scanning or something is moving:
+        // glide/fade, liquid springs, the 3D spread.
+        let fading = self.tiles.iter().any(|tile| tile.seen < 0.999);
+        if self.view == View::Map && (animating || fading || self.scanning) {
+            window.request_animation_frame();
+        }
+        let paint_mode = self.paint_mode();
         let tiles = self.tiles.clone();
         let disk = self.disk.clone();
 
@@ -994,11 +1455,14 @@ impl Render for LeechView {
             .unwrap_or_else(|| self.root_path.clone());
         let (matched_count, matched_bytes, sums) = match &disk {
             Some(disk) => {
-                let matched = self.filter.matched_items(&disk.items, &scope, now);
+                let matched = self
+                    .filter
+                    .matched_items(&disk.items, &scope, &disk.root.path, now);
                 (
                     matched.len(),
                     matched.iter().map(|item| item.bytes).sum::<u64>(),
-                    self.filter.category_sums(&disk.items, &scope, now),
+                    self.filter
+                        .category_sums(&disk.items, &scope, &disk.root.path, now),
                 )
             }
             None => (0, 0, [(0, 0); 15]),
@@ -1369,6 +1833,8 @@ impl Render for LeechView {
                         }))
                         .into_any_element()
                 });
+                let drop_hover = self.drop_hover;
+                let drop_weak = cx.entity().downgrade();
                 div()
                     .flex_1()
                     .flex()
@@ -1376,6 +1842,7 @@ impl Render for LeechView {
                     .child(
                         div()
                             .flex_1()
+                            .relative()
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -1387,21 +1854,61 @@ impl Render for LeechView {
                                     this.on_hover(event, cx);
                                 },
                             ))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseUpEvent, _window, cx| {
+                                    this.on_mouse_up(event, cx);
+                                }),
+                            )
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(|this, event: &MouseDownEvent, _window, cx| {
                                     this.on_right_click(event, cx);
                                 }),
                             )
+                            .on_drop(cx.listener(
+                                |this, paths: &ExternalPaths, _window, cx| {
+                                    this.drop_paths(paths, cx);
+                                },
+                            ))
+                            .drag_over::<ExternalPaths>(
+                                move |style, _paths, _window, cx| {
+                                    let weak = drop_weak.clone();
+                                    weak.update(cx, |this, cx| {
+                                        if !this.drop_hover {
+                                            this.drop_hover = true;
+                                            cx.notify();
+                                        }
+                                    })
+                                    .ok();
+                                    style.bg(rgb(0x1e3a5f))
+                                },
+                            )
+                            .on_file_drop_exit(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.drop_hover = false;
+                                    cx.notify();
+                                },
+                            ))
                             .child(
                                 canvas(
                                     |_bounds, _window, _cx| {},
                                     move |bounds, _state, window, cx| {
-                                        paint_tiles(&tiles, bounds, window, cx);
+                                        paint_tiles(&tiles, paint_mode, bounds, window, cx);
                                     },
                                 )
                                 .size_full(),
-                            ),
+                            )
+                            .children(drop_hover.then(|| {
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                    .border_2()
+                                    .border_color(rgb(0x38bdf8))
+                                    .into_any_element()
+                            })),
                     )
                     .children(sidebar_element)
                     .into_any_element()
@@ -1410,7 +1917,9 @@ impl Render for LeechView {
                 let reviewing = self.view == View::Review;
                 let mut results: Vec<&crate::engine::scan::Item> = match &disk {
                     Some(disk) if reviewing => self.selection.selected_items(&disk.items),
-                    Some(disk) => self.filter.matched_items(&disk.items, &scope, now),
+                    Some(disk) => self
+                        .filter
+                        .matched_items(&disk.items, &scope, &disk.root.path, now),
                     None => Vec::new(),
                 };
                 if !reviewing {
@@ -1659,6 +2168,10 @@ impl Render for LeechView {
             .note
             .clone()
             .or_else(|| self.hover.clone())
+            .or_else(|| {
+                (paint_mode == MaterialMode::ThreeD)
+                    .then(|| "Drag to turn · Click to select".to_string())
+            })
             .unwrap_or_else(|| match &disk {
                 Some(disk) => match disk
                     .items
@@ -1685,6 +2198,83 @@ impl Render for LeechView {
             });
         let can_go_up = !self.stack.is_empty();
         let in_cleanup = self.view != View::Map;
+
+        // Estimate meter: kept vs cleanup share of the shown
+        // folder, captioned with the volume's free-of-total. On
+        // Windows sizes are logical, so the tube shows capacity
+        // only and the header carries the not-space-freed line.
+        let (kept_bytes, cleanup_bytes) = match &disk {
+            Some(disk) => {
+                let node = self.current(disk);
+                (
+                    node.bytes.saturating_sub(node.bloat_bytes()),
+                    node.bloat_bytes(),
+                )
+            }
+            None => (0, 0),
+        };
+        #[cfg(windows)]
+        let (segment_a, segment_b) = (
+            150.0 * self.space.used_fraction().unwrap_or(0.0) as f32,
+            0.0,
+        );
+        #[cfg(not(windows))]
+        let (segment_a, segment_b) = {
+            let total = kept_bytes + cleanup_bytes;
+            if total == 0 {
+                (0.0, 0.0)
+            } else {
+                let kept = 150.0 * kept_bytes as f32 / total as f32;
+                (kept, 150.0 - kept)
+            }
+        };
+        let meter_caption = if self.space.total > 0 {
+            self.space.gauge_text()
+        } else {
+            format!(
+                "{} kept · {} cleanup",
+                size_text(kept_bytes),
+                size_text(cleanup_bytes)
+            )
+        };
+        let meter = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .w(px(150.0))
+                    .h(px(10.0))
+                    .rounded_full()
+                    .bg(rgb(0x0f172a))
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(div().w(px(segment_a)).h(px(10.0)).bg(rgb(0x475569)))
+                    .child(div().w(px(segment_b)).h(px(10.0)).bg(rgb(0xb91c1c))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child(meter_caption),
+            );
+        let mode_buttons = div().flex().flex_row().gap_1().children(
+            [
+                ("mode-flat", "Flat", MaterialMode::Flat),
+                ("mode-liquid", "Liquid", MaterialMode::Liquid),
+                ("mode-3d", "3D", MaterialMode::ThreeD),
+            ]
+            .into_iter()
+            .map(|(id, label, mode)| {
+                button(id, label.to_string(), self.mode == mode)
+                    .text_sm()
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.set_mode(mode, cx);
+                    }))
+                    .into_any_element()
+            }),
+        );
 
         div()
             .relative()
@@ -1717,16 +2307,39 @@ impl Render for LeechView {
                                     .items_center()
                                     .children(crumb_elements),
                             )
-                            .child(div().text_sm().text_color(rgb(0x94a3b8)).child(summary)),
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0x94a3b8))
+                                    .truncate()
+                                    .child(summary),
+                            )
+                            .children(cfg!(windows).then(|| {
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x64748b))
+                                    .child("Logical size · not space freed")
+                            })),
                     )
+                    .child(meter)
+                    .child(mode_buttons)
                     .child(
-                        button("home", "Home".to_string(), false).on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                if let Some(home) = crate::platform::home_dir() {
-                                    this.set_root(home, cx);
-                                }
+                        button(
+                            "home",
+                            if cfg!(target_os = "macos") {
+                                "This Mac".to_string()
+                            } else {
+                                "Home".to_string()
                             },
-                        )),
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            if cfg!(target_os = "macos") {
+                                this.set_root(PathBuf::from("/"), cx);
+                            } else if let Some(home) = crate::platform::home_dir() {
+                                this.set_root(home, cx);
+                            }
+                        })),
                     )
                     .child(
                         button("open-folder", "Open…".to_string(), false).on_click(cx.listener(
@@ -1736,7 +2349,16 @@ impl Render for LeechView {
                         )),
                     )
                     .child(
-                        button("volumes", "Volumes".to_string(), self.show_volumes).on_click(
+                        button(
+                            "volumes",
+                            if cfg!(windows) {
+                                "This PC".to_string()
+                            } else {
+                                "Volumes".to_string()
+                            },
+                            self.show_volumes,
+                        )
+                        .on_click(
                             cx.listener(|this, _event, _window, cx| {
                                 this.show_volumes = !this.show_volumes;
                                 if this.show_volumes {
@@ -1808,7 +2430,14 @@ impl Render for LeechView {
                                 this.start_scan(cx);
                             },
                         )),
-                    ),
+                    )
+                    .children(self.scanning.then(|| {
+                        button("cancel-scan", "Cancel".to_string(), false).on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.cancel_scan(cx);
+                            },
+                        ))
+                    })),
             )
             .child(toolbar)
             .children(volumes_row)
@@ -1941,50 +2570,448 @@ impl Render for LeechView {
     }
 }
 
-fn paint_tiles(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-    let origin: Point<Pixels> = bounds.origin;
-    for tile in tiles {
-        let rect = Bounds {
-            origin: origin + point(px(tile.rect.x as f32 + 1.0), px(tile.rect.y as f32 + 1.0)),
-            size: size(
-                px((tile.rect.w as f32 - 2.0).max(0.0)),
-                px((tile.rect.h as f32 - 2.0).max(0.0)),
+fn with_alpha(mut color: Hsla, alpha: f32) -> Hsla {
+    color.a = alpha.clamp(0.0, 1.0);
+    color
+}
+
+/// A linear-light material colour as GPUI paint, via the sRGB
+/// encoding the CPU renderer uses.
+fn hsla_of(color: Rgba, alpha: f32) -> Hsla {
+    let bgra = color.to_bgra();
+    let hex = (u32::from(bgra[2]) << 16) | (u32::from(bgra[1]) << 8) | u32::from(bgra[0]);
+    with_alpha(rgb(hex).into(), alpha)
+}
+
+/// Vertical gradient, top colour first.
+fn gradient(top: Hsla, bottom: Hsla) -> Background {
+    linear_gradient(
+        180.0,
+        linear_color_stop(top, 0.0),
+        linear_color_stop(bottom, 1.0),
+    )
+}
+
+fn bounds_of(origin: Point<Pixels>, rect: Rect, inset: f64) -> Bounds<Pixels> {
+    Bounds {
+        origin: origin
+            + point(
+                px((rect.x + inset) as f32),
+                px((rect.y + inset) as f32),
             ),
+        size: size(
+            px((rect.w - 2.0 * inset).max(0.0) as f32),
+            px((rect.h - 2.0 * inset).max(0.0) as f32),
+        ),
+    }
+}
+
+fn truncate_to(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn paint_text(
+    window: &mut Window,
+    cx: &mut App,
+    position: Point<Pixels>,
+    text: &str,
+    font_px: f32,
+    color: Hsla,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let shared: SharedString = text.to_string().into();
+    let run = TextRun {
+        len: shared.len(),
+        font: window.text_style().font(),
+        color,
+        ..Default::default()
+    };
+    let line = window
+        .text_system()
+        .shape_line(shared, px(font_px), &[run], None);
+    let _ = line.paint(
+        position,
+        px(font_px + 4.0),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
+fn paint_polygon(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    points: &[MatPoint],
+    background: Background,
+) {
+    if points.len() < 3 {
+        return;
+    }
+    let mut builder = PathBuilder::fill();
+    builder.move_to(origin + point(px(points[0].x as f32), px(points[0].y as f32)));
+    for vertex in &points[1..] {
+        builder.line_to(origin + point(px(vertex.x as f32), px(vertex.y as f32)));
+    }
+    builder.close();
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, background);
+    }
+}
+
+fn paint_polygon_stroke(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    points: &[MatPoint],
+    color: Hsla,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let mut builder = PathBuilder::stroke(px(1.0));
+    builder.move_to(origin + point(px(points[0].x as f32), px(points[0].y as f32)));
+    for vertex in &points[1..] {
+        builder.line_to(origin + point(px(vertex.x as f32), px(vertex.y as f32)));
+    }
+    builder.close();
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn rect_corners(rect: Rect) -> [MatPoint; 4] {
+    [
+        MatPoint::new(rect.x, rect.y),
+        MatPoint::new(rect.x + rect.w, rect.y),
+        MatPoint::new(rect.x + rect.w, rect.y + rect.h),
+        MatPoint::new(rect.x, rect.y + rect.h),
+    ]
+}
+
+fn paint_label(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    if tile.rect.w > 72.0 && tile.rect.h > 34.0 {
+        let max_chars = (tile.rect.w / 7.0) as usize;
+        let color = with_alpha(rgb(0xf8fafc).into(), 0.95 * tile.alpha);
+        paint_text(
+            window,
+            cx,
+            origin + point(px(tile.rect.x as f32 + 7.0), px(tile.rect.y as f32 + 5.0)),
+            &truncate_to(&tile.label, max_chars),
+            13.0,
+            color,
+        );
+        paint_text(
+            window,
+            cx,
+            origin + point(px(tile.rect.x as f32 + 7.0), px(tile.rect.y as f32 + 23.0)),
+            &size_text(tile.bytes),
+            11.0,
+            with_alpha(rgb(0xe2e8f0).into(), 0.75 * tile.alpha),
+        );
+    }
+}
+
+/// A folder frame: near-black gradient, rim, and the head band
+/// with its title. Children paint over the interior afterwards
+/// (frames precede children in the tile list).
+fn paint_frame(
+    tile: &Tile,
+    mode: MaterialMode,
+    origin: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let rim = bounds_of(origin, tile.rect, 0.0);
+    window.paint_quad(
+        fill(rim, with_alpha(rgb(0x475569).into(), 0.35 * tile.alpha)).corner_radii(px(6.0)),
+    );
+    let body = bounds_of(origin, tile.rect, 1.0);
+    if body.size.width <= px(0.0) || body.size.height <= px(0.0) {
+        return;
+    }
+    let background = if mode == MaterialMode::Liquid {
+        let stops = glass_stops(GLASS_TINT);
+        gradient(
+            hsla_of(stops[0].color.scaled(0.55), tile.alpha),
+            hsla_of(stops[2].color.scaled(0.55), tile.alpha),
+        )
+    } else {
+        gradient(
+            with_alpha(rgb(0x141c2c).into(), tile.alpha),
+            with_alpha(rgb(0x070b14).into(), tile.alpha),
+        )
+    };
+    window.paint_quad(fill(body, background).corner_radii(px(5.0)));
+    if tile.head_height > 0.0 {
+        let head = Rect::new(tile.rect.x, tile.rect.y, tile.rect.w, tile.head_height);
+        window.paint_quad(
+            fill(
+                bounds_of(origin, head, 1.0),
+                gradient(
+                    with_alpha(rgb(0xe7e5e4).into(), 0.08 * tile.alpha),
+                    with_alpha(rgb(0xe7e5e4).into(), 0.02 * tile.alpha),
+                ),
+            )
+            .corner_radii(px(5.0)),
+        );
+        let (font_px, alpha) = if tile.depth == 0 {
+            (12.5, 0.92)
+        } else {
+            (11.0, 0.62)
         };
-        if rect.size.width <= px(0.0) || rect.size.height <= px(0.0) {
+        let title = if tile.rect.w > 170.0 {
+            format!("{}  ·  {}", tile.label, size_text(tile.bytes))
+        } else {
+            tile.label.clone()
+        };
+        paint_text(
+            window,
+            cx,
+            origin
+                + point(
+                    px(tile.rect.x as f32 + 8.0),
+                    px(tile.rect.y as f32 + (tile.head_height as f32 - font_px) * 0.5),
+                ),
+            &truncate_to(&title, (tile.rect.w / 6.5) as usize),
+            font_px,
+            with_alpha(rgb(0xe7e5e4).into(), alpha * tile.alpha),
+        );
+    }
+}
+
+/// A liquid vessel: glass gradient, wavy liquid surface with the
+/// skin strip and depth gradient, highlight streak and rim. A
+/// dry tile is tinted glass with a faint streak. This is the
+/// CPU approximation of the upstream shader material.
+fn paint_vessel(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let body = bounds_of(origin, tile.rect, 1.0);
+    if body.size.width <= px(0.0) || body.size.height <= px(0.0) {
+        return;
+    }
+    let tint = match &tile.target {
+        TileTarget::File(name, _, _, _) => dry_tint(name),
+        _ => GLASS_TINT,
+    };
+    let stops = glass_stops(tint);
+    window.paint_quad(
+        fill(
+            body,
+            gradient(
+                hsla_of(stops[0].color, tile.alpha),
+                hsla_of(stops[2].color, tile.alpha),
+            ),
+        )
+        .corner_radii(px(4.0)),
+    );
+    let rect = Rect::new(
+        tile.rect.x + 1.0,
+        tile.rect.y + 1.0,
+        (tile.rect.w - 2.0).max(0.0),
+        (tile.rect.h - 2.0).max(0.0),
+    );
+    let vessel = Vessel::with_level(rect.w, rect.h, tile.level);
+    if tile.level > 0.001 && vessel.depth > 0.5 {
+        let steps = ((rect.w / 14.0) as usize).clamp(2, 24);
+        let stirred = tile.wave.iter().any(|amp| *amp != 0.0);
+        let surface: Vec<MatPoint> = (0..=steps)
+            .map(|step| {
+                let x = rect.w * step as f64 / steps as f64;
+                let wave = if stirred {
+                    wave_y(x, rect.w, tile.wave)
+                } else {
+                    stir_wave_y(x, rect.w, tile.stir.max(0.15))
+                };
+                MatPoint::new(
+                    rect.x + x,
+                    (rect.y + vessel.surface_y + wave)
+                        .clamp(rect.y + 1.0, rect.y + rect.h - 1.0),
+                )
+            })
+            .collect();
+        let mut body_points = surface.clone();
+        body_points.push(MatPoint::new(rect.x + rect.w, rect.y + rect.h));
+        body_points.push(MatPoint::new(rect.x, rect.y + rect.h));
+        let reach = liquid_reach(rect.h as f32);
+        paint_polygon(
+            window,
+            origin,
+            &body_points,
+            gradient(
+                hsla_of(liquid_color(0.0, reach).plus(skin_glow(0.0)), tile.alpha),
+                hsla_of(liquid_color(vessel.depth as f32, reach), tile.alpha),
+            ),
+        );
+        // Skin strip: the far surface band, one lip above the front.
+        let mut skin: Vec<MatPoint> = surface
+            .iter()
+            .map(|point| MatPoint::new(point.x, (point.y - vessel.lip).max(rect.y + 1.0)))
+            .collect();
+        skin.extend(surface.iter().rev().copied());
+        paint_polygon(
+            window,
+            origin,
+            &skin,
+            gradient(
+                hsla_of(skin_color(0.0), tile.alpha),
+                hsla_of(skin_color(1.0), tile.alpha),
+            ),
+        );
+        if rect.w > 24.0 && vessel.depth > 18.0 {
+            let streak = Rect::new(
+                rect.x + 6.0,
+                rect.y + vessel.surface_y + 5.0,
+                3.0,
+                vessel.depth - 10.0,
+            );
+            window.paint_quad(
+                fill(
+                    bounds_of(origin, streak, 0.0),
+                    with_alpha(rgb(0xffffff).into(), 0.10 * tile.alpha),
+                )
+                .corner_radii(px(2.0)),
+            );
+        }
+    } else if rect.w > 24.0 && rect.h > 18.0 {
+        // Dry glass: a faint highlight streak down the vessel.
+        let streak = Rect::new(rect.x + 6.0, rect.y + 5.0, 3.0, rect.h - 10.0);
+        window.paint_quad(
+            fill(
+                bounds_of(origin, streak, 0.0),
+                with_alpha(rgb(0xffffff).into(), 0.06 * tile.alpha),
+            )
+            .corner_radii(px(2.0)),
+        );
+    }
+    paint_polygon_stroke(
+        window,
+        origin,
+        &rect_corners(rect),
+        with_alpha(rgb(0xe7e5e4).into(), 0.18 * tile.alpha),
+    );
+    paint_label(tile, origin, window, cx);
+}
+
+/// The 3D cutaway: detail-layout cells as extruded slabs, one
+/// layer per frame depth, sides shaded under their roofs. Painted
+/// layer by layer so a deeper layer's sides cover the roof below.
+fn paint_tiles_3d(tiles: &[Tile], origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let layers = tiles
+        .iter()
+        .map(|tile| tile.depth as usize + 1)
+        .max()
+        .unwrap_or(0);
+    for layer in 0..layers {
+        for tile in tiles.iter().filter(|tile| tile.depth as usize == layer) {
+            let Some(faces) = tile.faces else {
+                continue;
+            };
+            for (face, polygon) in [
+                (FaceKind::SideB, faces.side_b),
+                (FaceKind::SideA, faces.side_a),
+            ] {
+                let color = hsla_of(
+                    Rgba::from_hex(tile.hex).scaled(face_shade(face)),
+                    tile.alpha,
+                );
+                paint_polygon(window, origin, &polygon, color.into());
+            }
+        }
+        for tile in tiles.iter().filter(|tile| tile.depth as usize == layer) {
+            let Some(faces) = tile.faces else {
+                continue;
+            };
+            let color = hsla_of(
+                Rgba::from_hex(tile.hex).scaled(face_shade(FaceKind::Roof)),
+                tile.alpha,
+            );
+            paint_polygon(window, origin, &faces.roof, color.into());
+            if tile.selected {
+                paint_polygon_stroke(
+                    window,
+                    origin,
+                    &faces.roof,
+                    with_alpha(rgb(0xf8fafc).into(), tile.alpha),
+                );
+            }
+            let roof_w = faces.roof.iter().map(|p| p.x).fold(f64::MIN, f64::max)
+                - faces.roof.iter().map(|p| p.x).fold(f64::MAX, f64::min);
+            let roof_h = faces.roof.iter().map(|p| p.y).fold(f64::MIN, f64::max)
+                - faces.roof.iter().map(|p| p.y).fold(f64::MAX, f64::min);
+            if roof_w > 72.0 && roof_h > 26.0 {
+                let at = origin
+                    + point(
+                        px(faces.roof[0].x as f32 + 6.0),
+                        px(faces.roof[0].y as f32 + 4.0),
+                    );
+                paint_text(
+                    window,
+                    cx,
+                    at,
+                    &truncate_to(&tile.label, (roof_w / 7.0) as usize),
+                    12.0,
+                    with_alpha(rgb(0xf8fafc).into(), 0.95 * tile.alpha),
+                );
+                if roof_h > 44.0 {
+                    paint_text(
+                        window,
+                        cx,
+                        at + point(px(0.0), px(17.0)),
+                        &size_text(tile.bytes),
+                        11.0,
+                        with_alpha(rgb(0xe2e8f0).into(), 0.75 * tile.alpha),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn paint_tiles(
+    tiles: &[Tile],
+    mode: MaterialMode,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let origin: Point<Pixels> = bounds.origin;
+    if mode == MaterialMode::ThreeD {
+        paint_tiles_3d(tiles, origin, window, cx);
+        return;
+    }
+    for tile in tiles {
+        if tile.rect.w <= 0.0 || tile.rect.h <= 0.0 {
             continue;
         }
         if tile.selected {
-            let outline = Bounds {
-                origin: origin + point(px(tile.rect.x as f32), px(tile.rect.y as f32)),
-                size: size(px(tile.rect.w as f32), px(tile.rect.h as f32)),
-            };
-            window.paint_quad(fill(outline, rgb(0xf8fafc)).corner_radii(px(4.0)));
+            window.paint_quad(
+                fill(
+                    bounds_of(origin, tile.rect, 0.0),
+                    with_alpha(rgb(0xf8fafc).into(), tile.alpha),
+                )
+                .corner_radii(px(4.0)),
+            );
         }
-        window.paint_quad(fill(rect, tile.color).corner_radii(px(3.0)));
-        if tile.rect.w > 72.0 && tile.rect.h > 34.0 {
-            // shape_line is single-line; paint name and size as two lines.
-            let name: SharedString = tile.label.clone().into();
-            let size_label: SharedString = size_text(tile.bytes).into();
-            for (line_text, dy, font_px) in [(name, 4.0_f32, 13.0_f32), (size_label, 22.0, 11.0)] {
-                let run = TextRun {
-                    len: line_text.len(),
-                    font: window.text_style().font(),
-                    color: rgb(0xf8fafc).into(),
-                    ..Default::default()
-                };
-                let line = window
-                    .text_system()
-                    .shape_line(line_text, px(font_px), &[run], None);
-                let _ = line.paint(
-                    rect.origin + point(px(6.0), px(dy)),
-                    px(font_px + 4.0),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
+        if tile.is_group {
+            paint_frame(tile, mode, origin, window, cx);
+        } else if mode == MaterialMode::Liquid {
+            paint_vessel(tile, origin, window, cx);
+        } else {
+            let body = bounds_of(origin, tile.rect, 1.0);
+            if body.size.width <= px(0.0) || body.size.height <= px(0.0) {
+                continue;
             }
+            window.paint_quad(
+                fill(body, with_alpha(tile.color, tile.alpha)).corner_radii(px(3.0)),
+            );
+            paint_label(tile, origin, window, cx);
         }
     }
 }

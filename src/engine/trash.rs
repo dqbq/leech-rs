@@ -49,6 +49,13 @@ const CHANGED: &str = "Item changed or protected. Rescan before cleanup.";
 /// tool safely (relative, or carrying U+FFFD from a lossy name).
 const UNSAFE_PATH: &str = "Cannot safely move this path to Trash";
 
+/// Upstream's Windows answer to every Trash job: Leech never moves
+/// files there, the user reviews the folder in Explorer. Surfaced
+/// once — by [`can_trash`]/[`trash_block_reason`] in the UI and by
+/// the move path as a whole — never as a per-item backend failure.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const WINDOWS_REVIEW: &str = "Use File Explorer to review this folder.";
+
 /// Whether a folder name is protected from manual cleanup. Ported
 /// exactly from upstream `protected_folder`; the caller lowercases the
 /// name first, as upstream's `personal_name` and scan both do.
@@ -69,7 +76,9 @@ pub fn protected_folder(name: &str) -> bool {
 /// hidden (`.`) component, no `//`, and no protected component; the
 /// standard home folders themselves are never personal cleanup
 /// targets. Manual cleanup never makes a folder a suggested cleanup
-/// candidate.
+/// candidate. Only the Unix manual-selection path calls this (its
+/// rules are Unix path rules), hence the allowance elsewhere.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn personal_name(path: &Path, home: &Path) -> bool {
     let home_text = home.to_string_lossy();
     let path_text = path.to_string_lossy();
@@ -105,14 +114,24 @@ pub fn personal_name(path: &Path, home: &Path) -> bool {
 
 /// Whether the scan may offer to move `item` to the Trash. The caller
 /// additionally checks that the item matches the current filters
-/// (upstream `matched`).
+/// (upstream `matched`). On Windows nothing may move — upstream
+/// answers every Trash job with [`WINDOWS_REVIEW`] — so this is
+/// always false there and the block reason carries the instruction.
 pub fn can_trash(item: &Item, root: &Path) -> bool {
-    item.path != root
-        && !item.inspect_only
-        && item.kind.drains()
-        && !item.contains_managed
-        && !item.incomplete
-        && item.bytes > 0
+    #[cfg(windows)]
+    {
+        let _ = (item, root);
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        item.path != root
+            && !item.inspect_only
+            && item.kind.drains()
+            && !item.contains_managed
+            && !item.incomplete
+            && item.bytes > 0
+    }
 }
 
 /// Why `item` cannot move to the Trash, for display beside it, or
@@ -120,6 +139,8 @@ pub fn can_trash(item: &Item, root: &Path) -> bool {
 pub fn trash_block_reason(item: &Item, root: &Path) -> Option<&'static str> {
     if can_trash(item, root) {
         None
+    } else if cfg!(windows) {
+        Some(WINDOWS_REVIEW)
     } else if item.inspect_only {
         Some("Managed · review only")
     } else if item.kind == Kind::Tree {
@@ -275,14 +296,13 @@ fn folder_tree_clean(node: &Node) -> bool {
 }
 
 /// Capture a large file's identity at selection time, verifying it is
-/// still the file the scan measured. Upstream records the identity
-/// during the scan (`file_ids`); this crate's [`FileNode`] does not
-/// carry one yet, so eligibility stats the file now and requires a
-/// regular file with exactly one link whose allocated size and
-/// modification second still match the scan. A swap between scan and
-/// click that preserves both would slip through — recording the
-/// identity in the scan is the fix, and this API does not change when
-/// it lands.
+/// still the file the scan measured. The scan records the identity
+/// (upstream `file_ids`, here [`FileNode::identity`]); when it did,
+/// the live entry must still be that exact device/inode/mtime, a
+/// regular file with exactly one link. A [`FileNode`] without a
+/// recorded identity (zero device or inode) falls back to requiring
+/// the allocated size and modification second to still match the
+/// scan, and the live identity is captured for revalidation.
 #[cfg(unix)]
 fn capture_file_identity(file: &FileNode) -> Result<EntryId, &'static str> {
     use std::os::unix::fs::MetadataExt;
@@ -298,12 +318,19 @@ fn capture_file_identity(file: &FileNode) -> Result<EntryId, &'static str> {
     {
         return Err(CHANGED);
     }
-    Ok(EntryId {
+    let live = EntryId {
         device: meta.dev(),
         ino: meta.ino(),
         seconds: u64::try_from(meta.mtime()).unwrap_or(0),
         nanos: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
-    })
+    };
+    // A recorded scan identity must match exactly; a swap between
+    // scan and click that preserves size and mtime second but not
+    // inode or nanoseconds is refused here, not at move time.
+    if file.identity.device != 0 && file.identity.ino != 0 && file.identity != live {
+        return Err(CHANGED);
+    }
+    Ok(live)
 }
 
 #[cfg(not(unix))]
@@ -348,7 +375,12 @@ pub fn manual_trash_eligibility(
     focus: &Path,
     home: &Path,
 ) -> Result<ManualItem, &'static str> {
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = (node, ancestors, root, focus, home);
+        Err(WINDOWS_REVIEW)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (node, ancestors, root, focus, home);
         Err("Manual cleanup is not supported on this platform")
@@ -423,6 +455,11 @@ pub fn revalidate(
     home: &Path,
     extra_roots: &[PathBuf],
 ) -> Result<(), String> {
+    // Windows moves nothing; say so once, upstream's way, instead of
+    // reporting the item as changed.
+    if cfg!(windows) {
+        return Err(WINDOWS_REVIEW.to_string());
+    }
     if !can_trash(item, root) {
         return Err(CHANGED.to_string());
     }
@@ -460,7 +497,12 @@ pub fn revalidate_manual(
     home: &Path,
     extra_roots: &[PathBuf],
 ) -> Result<(), String> {
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = (item, home, extra_roots);
+        Err(WINDOWS_REVIEW.to_string())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (item, home, extra_roots);
         Err("Trash is not supported on this platform".to_string())
@@ -725,7 +767,12 @@ fn check_identity(meta: &fs::Metadata, identity: EntryId) -> Result<(), String> 
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = (meta, identity);
+        Err(WINDOWS_REVIEW.to_string())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (meta, identity);
         Err("Trash is not supported on this platform".to_string())
@@ -836,7 +883,14 @@ fn move_validated(
 ) -> Vec<MoveOutcome> {
     for (_, _, checked) in &entries {
         if let Err(reason) = checked {
-            let problem = format!("Selection changed. Review the paths again. {reason}");
+            // The Windows review instruction is the whole answer,
+            // not a changed-selection failure; pass it through as-is
+            // for every outcome and never call the backend.
+            let problem = if cfg!(windows) && reason.as_str() == WINDOWS_REVIEW {
+                reason.clone()
+            } else {
+                format!("Selection changed. Review the paths again. {reason}")
+            };
             return entries
                 .into_iter()
                 .map(|(path, bytes, _)| MoveOutcome {
@@ -956,6 +1010,8 @@ mod tests {
         }
     }
 
+    // Unix path rules; Windows never reaches personal_name.
+    #[cfg(unix)]
     #[test]
     fn personal_name_standard_and_protected_folders() {
         let home = Path::new("/home/tester");
@@ -997,6 +1053,8 @@ mod tests {
         ));
     }
 
+    // Unix path rules; Windows never reaches personal_name.
+    #[cfg(unix)]
     #[test]
     fn personal_name_hidden_outside_and_malformed() {
         let home = Path::new("/home/tester");
@@ -1018,6 +1076,7 @@ mod tests {
         assert!(!personal_name(Path::new("/home/tester/pr\nj"), home));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn can_trash_matrix() {
         let root = Path::new("/scan");
@@ -1052,6 +1111,7 @@ mod tests {
         assert!(!can_trash(&it, root), "the scan root itself");
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn trash_block_reason_names_the_blocker() {
         let root = Path::new("/scan");
@@ -1201,6 +1261,7 @@ mod tests {
 
     /// A project folder node as the scan would report it, with a
     /// recorded identity. Tests mutate one field at a time.
+    #[cfg(unix)]
     fn node(path: &str, bytes: u64) -> Node {
         let path = PathBuf::from(path);
         Node {
@@ -1239,6 +1300,7 @@ mod tests {
 
     /// Eligibility for a folder under `~/Downloads`, scanned from
     /// there with the map focused there.
+    #[cfg(unix)]
     fn eligible_folder(folder: &Node) -> Result<ManualItem, &'static str> {
         let downloads = node("/home/tester/Downloads", 10_000);
         manual_trash_eligibility(
@@ -1466,6 +1528,7 @@ mod tests {
             path: big.clone(),
             bytes: allocated_of(&big),
             modified: u64::try_from(meta.mtime()).unwrap(),
+            identity: identity_of(&big),
         };
         assert!(file.bytes >= MANUAL_BIG_FILE_BYTES);
         let item = manual_trash_eligibility(
@@ -1550,6 +1613,26 @@ mod tests {
             "symlink"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_never_trashes_and_says_review_in_explorer() {
+        let root = Path::new("C:\\scan");
+        let it = item(PathBuf::from("C:\\scan\\app\\node_modules"));
+        assert!(!can_trash(&it, root));
+        assert_eq!(trash_block_reason(&it, root), Some(WINDOWS_REVIEW));
+        assert_eq!(
+            revalidate(&it, root, Path::new("C:\\Users\\u"), &[]),
+            Err(WINDOWS_REVIEW.to_string())
+        );
+        // The move path surfaces the instruction once per outcome
+        // and never calls the backend.
+        let backend = FakeBackend::new(Vec::new());
+        let outcomes = move_selection(&[&it], root, Path::new("C:\\Users\\u"), &[], &backend);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].result, Err(WINDOWS_REVIEW.to_string()));
+        assert!(backend.calls.borrow().is_empty());
     }
 
     #[test]

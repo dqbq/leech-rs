@@ -437,6 +437,15 @@ pub fn review_tree_online(path: &Path, runner: &dyn GitRunner, gh: &dyn GhRunner
     review_tree_inner(path, runner, Some(gh))
 }
 
+/// Whether an absolute gitdir names a linked worktree's private dir
+/// (`<repo>/.git/worktrees/<name>`). `git rev-parse
+/// --absolute-git-dir` prints backslashes on Windows, so separators
+/// are normalized before the `/worktrees/` check — without this every
+/// Windows worktree reviewed as "not a worktree".
+fn is_worktree_gitdir(dir: &str) -> bool {
+    dir.replace('\\', "/").contains("/worktrees/")
+}
+
 /// Shared body of [`review_tree`] and [`review_tree_online`];
 /// `gh = None` is upstream `online = false`.
 fn review_tree_inner(path: &Path, runner: &dyn GitRunner, gh: Option<&dyn GhRunner>) -> Review {
@@ -445,7 +454,7 @@ fn review_tree_inner(path: &Path, runner: &dyn GitRunner, gh: Option<&dyn GhRunn
         return r;
     };
     let gitdir = Path::new(&dir);
-    if !dir.contains("/worktrees/") || !gitdir.join("commondir").exists() {
+    if !is_worktree_gitdir(&dir) || !gitdir.join("commondir").exists() {
         return r;
     }
     let Some(head) = runner.git(path, &["rev-parse", "--verify", "HEAD"]) else {
@@ -704,6 +713,17 @@ mod tests {
         );
         fake.set("rev-list --count @{upstream}..HEAD", Some("0"));
         fake
+    }
+
+    #[test]
+    fn worktree_gitdir_accepts_windows_separators() {
+        assert!(is_worktree_gitdir("/repo/.git/worktrees/wt"));
+        // `git rev-parse --absolute-git-dir` on Windows.
+        assert!(is_worktree_gitdir("C:\\repo\\.git\\worktrees\\wt"));
+        assert!(is_worktree_gitdir("C:/repo/.git\\worktrees/wt"));
+        assert!(!is_worktree_gitdir("C:\\repo\\.git"));
+        assert!(!is_worktree_gitdir("/repo/.git/modules/sub"));
+        assert!(!is_worktree_gitdir("/repo/worktrees"));
     }
 
     #[test]

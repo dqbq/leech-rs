@@ -1,8 +1,9 @@
 //! Parallel directory scan producing a sized tree, ported in spirit from
 //! upstream `scan.blood` / `disk.blood`.
 //!
-//! Semantics kept from upstream (Linux):
-//! - sizes are allocated blocks (`st_blocks * 512`), not logical lengths;
+//! Semantics kept from upstream:
+//! - sizes are allocated blocks (`st_blocks * 512`) on Unix, logical
+//!   file lengths on Windows (upstream's `--time` disclaimer there);
 //! - mounted subdirectories are skipped and mark their ancestors
 //!   incomplete: a different device than the root, or a `statx`
 //!   `STATX_ATTR_MOUNT_ROOT` attribute, which also catches same-device
@@ -13,7 +14,11 @@
 //!   and mark ancestors incomplete;
 //! - folders are classified as bloat by [`super::classify`]; descendants
 //!   of a bloat folder are "inside" it and never become separate items;
-//! - a git checkout is never bloat, and neither is a bare repository.
+//! - a git checkout is never bloat, and neither is a bare repository;
+//! - on Windows, reparse points, offline items and cloud placeholders
+//!   that would need a recall are skipped (upstream `win_skip`), as
+//!   are `$Recycle.Bin` and `System Volume Information`; a skipped
+//!   entry marks its parent incomplete, never counts as a file.
 
 use std::collections::HashSet;
 use std::fs;
@@ -30,6 +35,8 @@ use super::classify::{
 };
 #[cfg(target_os = "linux")]
 use super::classify::{linux_cleanup, linux_cleanup_start, linux_extra_roots};
+#[cfg(windows)]
+use super::classify::windows_project_root;
 use super::worktrees::linked_gitdir;
 
 #[derive(Debug, Clone)]
@@ -38,6 +45,11 @@ pub struct FileNode {
     pub path: PathBuf,
     pub bytes: u64,
     pub modified: u64,
+    /// Identity of this file at scan time (upstream `file_ids`), for
+    /// manual-cleanup revalidation. Recorded on Unix from the same
+    /// metadata the size came from; the default (zero) identity
+    /// elsewhere, which never revalidates.
+    pub identity: EntryId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +227,12 @@ fn entry_id(path: &Path) -> EntryId {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return EntryId::default();
     };
+    entry_id_of(&meta)
+}
+
+/// The identity a metadata record carries: device, inode and
+/// modification time on Unix, the never-matching default elsewhere.
+fn entry_id_of(meta: &fs::Metadata) -> EntryId {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -230,6 +248,26 @@ fn entry_id(path: &Path) -> EntryId {
         let _ = meta;
         EntryId::default()
     }
+}
+
+/// Upstream `win_skip`: skip reparse points (symlinks, junctions,
+/// mount points), offline items and cloud placeholders that require
+/// a recall (`FILE_ATTRIBUTE_OFFLINE`, `RECALL_ON_OPEN`,
+/// `RECALL_ON_DATA_ACCESS`, `REPARSE_POINT`). Following any of them
+/// would double-count, leave the volume, or download the file.
+/// Compiled on other platforms only for its test, hence the cfg.
+#[cfg(any(windows, test))]
+fn win_skip(attrs: u32) -> bool {
+    attrs & 0x0044_1400 != 0
+}
+
+/// Upstream `win_skip_name`: volume folders a Windows scan omits
+/// without enumerating their contents, matched ASCII
+/// case-insensitively at any depth, as upstream does.
+#[cfg(any(windows, test))]
+fn win_skip_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("$Recycle.Bin")
+        || name.eq_ignore_ascii_case("System Volume Information")
 }
 
 fn modified_secs(meta: &fs::Metadata) -> u64 {
@@ -352,6 +390,12 @@ pub fn scan_with(root: &Path, cancel: Arc<AtomicBool>, progress: Option<Progress
         extra_roots,
     };
     let root_str = root.to_string_lossy();
+    // Upstream judges the root by every component on Windows
+    // (`windows_project_root`); elsewhere a hidden or Library
+    // component anywhere in the path makes it a system root.
+    #[cfg(windows)]
+    let root_project = windows_project_root(root);
+    #[cfg(not(windows))]
     let root_project = !root_str.contains("/.") && !root_str.contains("/Library");
     let name = root
         .file_name()
@@ -564,6 +608,20 @@ fn scan_dir(
         node.incomplete = true;
         return node;
     }
+    // A reparse/offline folder itself is never enumerated (upstream
+    // `list_windows` checks the folder before listing it): denied,
+    // so the parent — or the `--time` private count — says so.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && win_skip(meta.file_attributes())
+        {
+            node.denied = true;
+            node.incomplete = true;
+            return node;
+        }
+    }
 
     let entries: Vec<fs::DirEntry> = match fs::read_dir(path) {
         Ok(read) => read.filter_map(|e| e.ok()).collect(),
@@ -640,6 +698,26 @@ fn scan_dir(
     for entry in &entries {
         let entry_name = entry.file_name().to_string_lossy().into_owned();
         let entry_path = entry.path();
+        // Windows: reparse/offline/recall entries and the volume
+        // system folders are omitted entirely — not counted, not
+        // recursed into — and the parent is marked incomplete so
+        // its total never claims to be the whole folder. Attributes
+        // come from the entry's own metadata (no link followed).
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            match entry.metadata() {
+                Ok(meta) if win_skip(meta.file_attributes()) || win_skip_name(&entry_name) => {
+                    node.incomplete = true;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    node.incomplete = true;
+                    continue;
+                }
+            }
+        }
         let file_type = match entry.file_type() {
             Ok(t) => t,
             Err(_) => continue,
@@ -676,6 +754,7 @@ fn scan_dir(
             path: entry_path,
             bytes,
             modified,
+            identity: entry_id_of(&meta),
         });
     }
 
@@ -831,7 +910,17 @@ mod tests {
     use std::io::Write;
 
     fn fixture(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("leech-rs-test-{}-{tag}", std::process::id()));
+        // On Windows %TEMP% sits under AppData, which
+        // `windows_project_root` rightly treats as a system tree:
+        // fixtures there would classify nothing as bloat. Build
+        // them under the working directory instead.
+        #[cfg(windows)]
+        let base = std::env::current_dir()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("target");
+        #[cfg(not(windows))]
+        let base = std::env::temp_dir();
+        let dir = base.join(format!("leech-rs-test-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -907,6 +996,44 @@ mod tests {
         // included; its target's bytes are not counted again.
         assert_eq!(disk.files, 2);
         assert!(disk.root.bytes < 100_000, "bytes {}", disk.root.bytes);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_skip_rules() {
+        // Reparse point, offline, recall-on-open, recall-on-data-access.
+        for attrs in [0x400u32, 0x1000, 0x0004_0000, 0x0040_0000] {
+            assert!(win_skip(attrs), "{attrs:#x}");
+            assert!(win_skip(attrs | 0x10), "directory bit too: {attrs:#x}");
+        }
+        // Ordinary file, directory, hidden, system, archive: scanned.
+        for attrs in [0u32, 0x10, 0x02, 0x04, 0x20, 0x16] {
+            assert!(!win_skip(attrs), "{attrs:#x}");
+        }
+        for name in [
+            "$Recycle.Bin",
+            "$recycle.bin",
+            "$RECYCLE.BIN",
+            "System Volume Information",
+            "system volume information",
+        ] {
+            assert!(win_skip_name(name), "{name}");
+        }
+        for name in ["Recycle.Bin", "$Recycle.Bin2", "System Volume", "proj"] {
+            assert!(!win_skip_name(name), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loose_files_carry_scan_identity() {
+        let root = fixture("identity");
+        write_file(&root.join("big.bin"), 50_000);
+        let disk = scan(&root);
+        let file = &disk.root.loose[0];
+        assert_ne!(file.identity.device, 0);
+        assert_ne!(file.identity.ino, 0);
+        assert_eq!(file.identity.seconds, file.modified);
         let _ = fs::remove_dir_all(&root);
     }
 

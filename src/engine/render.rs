@@ -7,13 +7,20 @@
 //! runs first and is played back with the arrival times of its batches.
 //!
 //! Deviations in this port, stated plainly:
-//! - No liquid shader, no text, no window chrome: the frame is the flat
-//!   treemap alone, filling the whole frame. Tiles use the GPUI view's
-//!   palette (see `ui::folder_color` / `ui::file_color`), with bloat
-//!   shaded per [`Kind`] and neutral folders shaded by a name hash so
-//!   neighbouring tiles stay apart; the UI paints both flat.
-//! - No scripted actions: the default, `flow` and `intro` modes all
-//!   render the same map. `MODE` is parsed and accepted, then ignored.
+//! - No text, no window chrome: the frame is the treemap alone,
+//!   filling the whole frame. The default material is flat: tiles
+//!   use the GPUI view's palette (see `ui::folder_color` /
+//!   `ui::file_color`), with bloat shaded per [`Kind`] and neutral
+//!   folders shaded by a name hash so neighbouring tiles stay
+//!   apart; the UI paints both flat.
+//! - `MODE` selects the material through [`parse_render_mode`]:
+//!   `liquid` (and upstream's scripted `flow` / `intro`, whose
+//!   actions are not ported) paints the nested frame layout with
+//!   glass gradients, wavy liquid surfaces and skin strips from
+//!   [`super::material`]; `3d` paints the detail layout as
+//!   projected, extruded slabs. Both are CPU approximations of
+//!   the shader material, not pixel-identical to it. The flat
+//!   default is byte-identical to before MODE existed.
 //! - Scan playback is approximated, not replayed batch by batch. The
 //!   scan runs once, timed; each frame's growth progress is
 //!   `frame_time * SPEED / scan_seconds` (see [`playback_progress`]),
@@ -29,6 +36,12 @@ use std::cmp::Reverse;
 use std::path::PathBuf;
 
 use super::classify::Kind;
+use super::frames::{FrameCell, FrameOptions, layout_frames};
+use super::material::{
+    DEFAULT_TURN, GLASS_TINT, MaterialMode, Point, Rgba, Vessel, air_glow, dry_tint,
+    extrude_polygon, face_shade, glass_stops, layer_projection, liquid_color, liquid_reach,
+    point_in_polygon, sample_gradient, skin_color, skin_glow, stir_wave_y, wall_factor,
+};
 use super::scan::Disk;
 use super::treemap::{Rect, squarify};
 
@@ -168,6 +181,100 @@ pub fn render_at(disk: &Disk, spec: FrameSpec, progress: f64) -> Frame {
 /// inside the requested FROM..TO range.
 pub fn cell_count(disk: &Disk, spec: FrameSpec) -> usize {
     layout_cells(disk, spec).len()
+}
+
+/// Parse the `--render` MODE argument into a material. Unknown
+/// words fall back to flat, as the renderer did when MODE was
+/// accepted and ignored.
+pub fn parse_render_mode(arg: &str) -> MaterialMode {
+    MaterialMode::parse_mode_arg(arg).unwrap_or_default()
+}
+
+/// The map at growth `progress` in the given material. Flat is
+/// exactly [`render_at`]; liquid and 3D paint the nested frame
+/// layout (detail layout for 3D) with the same staggered growth,
+/// so the final frame is the finished material map.
+pub fn render_at_mode(disk: &Disk, spec: FrameSpec, progress: f64, mode: MaterialMode) -> Frame {
+    if mode == MaterialMode::Flat {
+        return render_at(disk, spec, progress);
+    }
+    let mut pixels = BACKGROUND
+        .as_slice()
+        .repeat(spec.width as usize * spec.height as usize);
+    if spec.width == 0 || spec.height == 0 {
+        return Frame { pixels, cells: 0 };
+    }
+    let progress = if progress.is_nan() {
+        0.0
+    } else {
+        progress.clamp(0.0, 1.0)
+    };
+    let cells = layout_frame_cells(disk, spec, mode == MaterialMode::ThreeD);
+    let count = cells.len();
+    // Points per pixel inverse: layout is in logical points, the
+    // frame is LOGICAL_WIDTH points wide however wide it is.
+    let scale = spec.width as f64 / LOGICAL_WIDTH;
+    for (rank, cell) in cells.iter().enumerate() {
+        let Some(grown) = grown_rect(cell.rect, rank, count, progress) else {
+            continue;
+        };
+        match mode {
+            MaterialMode::Liquid => paint_liquid(&mut pixels, spec, scale, cell, grown),
+            MaterialMode::ThreeD => paint_3d(&mut pixels, spec, scale, cell, grown),
+            MaterialMode::Flat => unreachable!("flat returns above"),
+        }
+    }
+    Frame {
+        pixels,
+        cells: count,
+    }
+}
+
+/// How many cells the finished map in `mode` is laid out from,
+/// without rasterizing. See [`cell_count`].
+pub fn cell_count_mode(disk: &Disk, spec: FrameSpec, mode: MaterialMode) -> usize {
+    match mode {
+        MaterialMode::Flat => cell_count(disk, spec),
+        MaterialMode::Liquid => layout_frame_cells(disk, spec, false).len(),
+        MaterialMode::ThreeD => layout_frame_cells(disk, spec, true).len(),
+    }
+}
+
+/// Nested frame layout over the logical frame area.
+fn layout_frame_cells(disk: &Disk, spec: FrameSpec, detail: bool) -> Vec<FrameCell> {
+    if spec.width == 0 || spec.height == 0 {
+        return Vec::new();
+    }
+    let logical_height = spec.height as f64 * LOGICAL_WIDTH / spec.width as f64;
+    let area = Rect::new(0.0, 0.0, LOGICAL_WIDTH, logical_height);
+    let options = if detail {
+        FrameOptions::detail()
+    } else {
+        FrameOptions::default()
+    };
+    layout_frames(&disk.root, area, options)
+}
+
+/// A cell rect at growth `progress`, staggered by rank like the
+/// flat renderer; `None` before the tile starts growing.
+fn grown_rect(rect: Rect, rank: usize, count: usize, progress: f64) -> Option<Rect> {
+    let delay = if count > 1 {
+        STAGGER * rank as f64 / (count - 1) as f64
+    } else {
+        0.0
+    };
+    let t = ((progress - delay) / (1.0 - STAGGER)).clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return None;
+    }
+    let eased = t * t * (3.0 - 2.0 * t);
+    let scale = eased.sqrt();
+    Some(Rect::new(
+        rect.x + rect.w * (1.0 - scale) / 2.0,
+        rect.y + rect.h * (1.0 - scale) / 2.0,
+        rect.w * scale,
+        rect.h * scale,
+    ))
 }
 
 /// Growth progress for `frame` on the 60 fps clock, approximating the
@@ -310,6 +417,142 @@ fn hash01(name: &str) -> f64 {
     (hash % 1000) as f64 / 999.0
 }
 
+/// Stir of the rendered surface: a settled frame still shows a
+/// gentle wave, as the shader's resting swell does.
+const RENDER_STIR: f64 = 0.5;
+
+/// Paint one liquid/glass cell: glass gradient for dry tiles, and
+/// for a vessel a wavy surface with a bright skin strip on its
+/// far edge and depth-graded liquid below. Frames paint darker
+/// glass with a lighter head band; their children paint over.
+fn paint_liquid(pixels: &mut [u8], spec: FrameSpec, scale: f64, cell: &FrameCell, rect: Rect) {
+    let inset = if cell.is_group { 0.0 } else { 0.5 };
+    let x0 = ((rect.x + inset) * scale).round().clamp(0.0, spec.width as f64) as u32;
+    let y0 = ((rect.y + inset) * scale).round().clamp(0.0, spec.height as f64) as u32;
+    let x1 = ((rect.x + rect.w - inset) * scale)
+        .round()
+        .clamp(0.0, spec.width as f64) as u32;
+    let y1 = ((rect.y + rect.h - inset) * scale)
+        .round()
+        .clamp(0.0, spec.height as f64) as u32;
+    if x0 >= spec.width || y0 >= spec.height || x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let tint = if cell.is_dir || cell.is_rest {
+        GLASS_TINT
+    } else {
+        dry_tint(&cell.name)
+    };
+    let stops = glass_stops(tint);
+    let glass_factor = if cell.is_group { 0.55 } else { 1.0 };
+    // Groups are frames, not vessels: no liquid of their own.
+    let level = if cell.is_group { 0.0 } else { cell.level() };
+    let vessel = Vessel::with_level(rect.w, rect.h, level);
+    let wet = level > 0.0015;
+    let reach = liquid_reach(rect.h as f32);
+    let small = rect.w.min(rect.h) as f32;
+    // Per-column surface: front edge with the wave, back edge a
+    // lip above it; per-column wall darkening at the glass.
+    let columns: Vec<(f64, f64, f32)> = (x0..x1)
+        .map(|x| {
+            let local_x = (x as f64 + 0.5) / scale - rect.x;
+            let front = vessel.surface_y + stir_wave_y(local_x, rect.w, RENDER_STIR);
+            let back = (front - vessel.lip).max(0.0);
+            let inset_x = local_x.min(rect.w - local_x).max(0.0) as f32;
+            (front, back, wall_factor(inset_x, small))
+        })
+        .collect();
+    let stride = spec.width as usize * 4;
+    for y in y0..y1 {
+        let local_y = (y as f64 + 0.5) / scale - rect.y;
+        let t = if rect.h > 0.0 {
+            (local_y / rect.h) as f32
+        } else {
+            0.0
+        };
+        let mut glass = sample_gradient(&stops, t).scaled(glass_factor);
+        if cell.head && local_y < cell.head_height {
+            glass = glass.plus(Rgba::rgb(0.020, 0.016, 0.016));
+        }
+        let sunk = (local_y - vessel.surface_y) as f32;
+        let liquid = liquid_color(sunk, reach).plus(skin_glow(sunk));
+        let row = y as usize * stride;
+        for (index, x) in (x0..x1).enumerate() {
+            let (front, back, wall) = columns[index];
+            let color = if !wet {
+                glass
+            } else if local_y < back {
+                glass.plus(air_glow((back - local_y) as f32, small))
+            } else if local_y < front {
+                let across = ((local_y - back) / (front - back).max(0.5)) as f32;
+                skin_color(across)
+            } else {
+                liquid.scaled(wall)
+            };
+            let at = row + x as usize * 4;
+            pixels[at..at + 4].copy_from_slice(&color.to_bgra());
+        }
+    }
+}
+
+/// Paint one 3D cell: its rect projected through the layer's
+/// affine transform and extruded into a slab, sides shaded below
+/// the roof. Frames are shallow slabs; leaves stand taller.
+fn paint_3d(pixels: &mut [u8], spec: FrameSpec, scale: f64, cell: &FrameCell, rect: Rect) {
+    let logical_height = spec.height as f64 * LOGICAL_WIDTH / spec.width as f64;
+    let map = Rect::new(0.0, 0.0, LOGICAL_WIDTH, logical_height);
+    let projection = layer_projection(map, 0, 1, 1.0, DEFAULT_TURN);
+    let corners = projection.project_rect(map, rect);
+    let depth = (rect.w.min(rect.h) * 0.10).clamp(1.5, 13.0)
+        * if cell.is_group { 0.4 } else { 1.0 };
+    let faces = extrude_polygon(corners, depth, DEFAULT_TURN);
+    let base = if !cell.is_group && cell.level() > 0.0015 {
+        liquid_color(rect.h as f32 * 0.3, liquid_reach(rect.h as f32))
+    } else {
+        let tint = if cell.is_dir || cell.is_rest {
+            GLASS_TINT
+        } else {
+            dry_tint(&cell.name)
+        };
+        let factor = if cell.is_group { 0.55 } else { 1.0 };
+        sample_gradient(&glass_stops(tint), 0.4).scaled(factor)
+    };
+    for (kind, polygon) in faces.paint_order() {
+        let color = base.scaled(face_shade(kind)).to_bgra();
+        fill_polygon(pixels, spec, scale, &polygon, color);
+    }
+}
+
+/// Fill a polygon given in logical points, clipped to the frame.
+/// Pixel centres decide coverage; deterministic by construction.
+fn fill_polygon(pixels: &mut [u8], spec: FrameSpec, scale: f64, polygon: &[Point], color: [u8; 4]) {
+    let min_x = polygon.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let max_x = polygon
+        .iter()
+        .map(|p| p.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = polygon.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    let max_y = polygon
+        .iter()
+        .map(|p| p.y)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let x0 = (min_x * scale).floor().clamp(0.0, spec.width as f64) as u32;
+    let y0 = (min_y * scale).floor().clamp(0.0, spec.height as f64) as u32;
+    let x1 = (max_x * scale).ceil().clamp(0.0, spec.width as f64) as u32;
+    let y1 = (max_y * scale).ceil().clamp(0.0, spec.height as f64) as u32;
+    let stride = spec.width as usize * 4;
+    for y in y0..y1 {
+        let py = (y as f64 + 0.5) / scale;
+        for x in x0..x1 {
+            let px = (x as f64 + 0.5) / scale;
+            if point_in_polygon(polygon, px, py) {
+                let at = y as usize * stride + x as usize * 4;
+                pixels[at..at + 4].copy_from_slice(&color);
+            }
+        }
+    }
+}
+
 /// Fill `rect` inset by `inset` pixels on every side, clipped to the
 /// frame. Edges round to the nearest pixel; a positive rect always
 /// paints at least one pixel.
@@ -384,6 +627,7 @@ mod tests {
             path: PathBuf::from("/fixture").join(name),
             bytes,
             modified: 0,
+            identity: EntryId::default(),
         }
     }
 
@@ -508,6 +752,64 @@ mod tests {
             render_frame(&fixture(), 320, 200)
         );
         assert_eq!(render_at(&fixture(), spec, f64::NAN).pixels, start.pixels);
+    }
+
+    #[test]
+    fn render_mode_parses_mode_arg() {
+        assert_eq!(parse_render_mode(""), MaterialMode::Flat);
+        assert_eq!(parse_render_mode("flat"), MaterialMode::Flat);
+        assert_eq!(parse_render_mode("liquid"), MaterialMode::Liquid);
+        assert_eq!(parse_render_mode("flow"), MaterialMode::Liquid);
+        assert_eq!(parse_render_mode("intro"), MaterialMode::Liquid);
+        assert_eq!(parse_render_mode("3d"), MaterialMode::ThreeD);
+        assert_eq!(parse_render_mode("bogus"), MaterialMode::Flat);
+        // Flat through the mode entry point is the pinned frame.
+        let spec = FrameSpec::new(320, 200);
+        assert_eq!(
+            render_at_mode(&fixture(), spec, 1.0, MaterialMode::Flat).pixels,
+            render_frame(&fixture(), 320, 200)
+        );
+        assert_eq!(cell_count_mode(&fixture(), spec, MaterialMode::Flat), 5);
+    }
+
+    #[test]
+    fn liquid_and_3d_frames_are_full_and_differ_from_flat() {
+        let spec = FrameSpec::new(320, 200);
+        let flat = render_frame(&fixture(), 320, 200);
+        for mode in [MaterialMode::Liquid, MaterialMode::ThreeD] {
+            let frame = render_at_mode(&fixture(), spec, 1.0, mode);
+            assert_eq!(frame.pixels.len(), 320 * 200 * 4, "{mode:?}");
+            assert!(frame.cells > 0, "{mode:?}");
+            assert_eq!(frame.cells, cell_count_mode(&fixture(), spec, mode));
+            let colors: HashSet<&[u8; 4]> = frame.pixels.as_chunks::<4>().0.iter().collect();
+            assert!(colors.len() > 5, "{mode:?} only {} colours", colors.len());
+            assert!(frame.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+            assert_ne!(frame.pixels, flat, "{mode:?} matches flat");
+            // Deterministic: same disk, same bytes.
+            assert_eq!(render_at_mode(&fixture(), spec, 1.0, mode).pixels, frame.pixels);
+            // Growth starts from the bare background in every mode.
+            let start = render_at_mode(&fixture(), spec, 0.0, mode);
+            assert!(
+                start
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| *px == BACKGROUND),
+                "{mode:?} start is not background"
+            );
+        }
+        // The bloat vessel reads red in liquid mode: the liquid
+        // gradient's fresh skin is strongly red over dark glass.
+        let liquid = render_at_mode(&fixture(), spec, 1.0, MaterialMode::Liquid);
+        let red = liquid
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[2] > 100 && u16::from(px[2]) > u16::from(px[1]) * 3)
+            .count();
+        assert!(red > 100, "only {red} red liquid pixels");
     }
 
     #[test]

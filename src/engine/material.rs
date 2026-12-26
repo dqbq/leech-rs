@@ -1,0 +1,871 @@
+//! Liquid/glass material math and the 3D cutaway projection,
+//! ported from upstream `liquid.blood` (the vessel shader),
+//! `look.blood` (halo strength) and `flow.blood` (the affine
+//! layer projection). Plain numbers only: no GPUI types, so the UI
+//! and the CPU rasterizer share one source of constants.
+//!
+//! Colours are linear-light [`Rgba`] floats, matching the shader.
+//! [`Rgba::from_hex`] decodes an sRGB `0xRRGGBB` tint to linear and
+//! [`Rgba::to_bgra`] encodes back with the sRGB transfer curve;
+//! that round trip is the documented approximation — the shader's
+//! tonemapping and dithering are not reproduced, so a converted
+//! colour is close to, not pixel-identical with, the GPU material.
+
+use std::f64::consts::PI;
+
+use super::treemap::Rect;
+
+/// Which material a tile is painted with. Upstream picks liquid
+/// when the platform shader is available and flat otherwise; the
+/// 3D cutaway is a separate view over the same layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MaterialMode {
+    #[default]
+    Flat,
+    Liquid,
+    ThreeD,
+}
+
+impl MaterialMode {
+    /// Parse a `--render` MODE argument. `flow` and `intro` are
+    /// upstream's scripted visits, which render through the liquid
+    /// shader, so they select [`MaterialMode::Liquid`]; the
+    /// scripted actions themselves are not ported. Unknown words
+    /// return `None` so the caller can fall back to flat.
+    pub fn parse_mode_arg(arg: &str) -> Option<Self> {
+        match arg {
+            "" | "flat" => Some(Self::Flat),
+            "liquid" | "flow" | "intro" => Some(Self::Liquid),
+            "3d" | "three-d" | "threed" => Some(Self::ThreeD),
+            _ => None,
+        }
+    }
+}
+
+/// A linear-light colour. Channels may exceed 1.0 before encoding
+/// (the shader adds glow on top of the base colour).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rgba {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Rgba {
+    pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub const fn rgb(r: f32, g: f32, b: f32) -> Self {
+        Self::new(r, g, b, 1.0)
+    }
+
+    /// Decode an sRGB `0xRRGGBB` tint to linear light.
+    pub fn from_hex(hex: u32) -> Self {
+        let channel = |shift: u32| srgb_to_linear(((hex >> shift) & 0xff) as f32 / 255.0);
+        Self::rgb(channel(16), channel(8), channel(0))
+    }
+
+    /// Encode to an opaque BGRA pixel, clamping each channel.
+    /// Alpha is written as 255: frames are opaque.
+    pub fn to_bgra(self) -> [u8; 4] {
+        [
+            linear_to_srgb_u8(self.b),
+            linear_to_srgb_u8(self.g),
+            linear_to_srgb_u8(self.r),
+            255,
+        ]
+    }
+
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        Self::new(
+            self.r + (other.r - self.r) * t,
+            self.g + (other.g - self.g) * t,
+            self.b + (other.b - self.b) * t,
+            self.a + (other.a - self.a) * t,
+        )
+    }
+
+    /// Multiply the colour channels (not alpha) by `factor`.
+    pub fn scaled(self, factor: f32) -> Self {
+        Self::new(self.r * factor, self.g * factor, self.b * factor, self.a)
+    }
+
+    /// Add another colour's channels (glow is additive upstream).
+    pub fn plus(self, other: Self) -> Self {
+        Self::new(
+            self.r + other.r,
+            self.g + other.g,
+            self.b + other.b,
+            self.a,
+        )
+    }
+}
+
+fn srgb_to_linear(value: f32) -> f32 {
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_u8(value: f32) -> u8 {
+    let value = value.clamp(0.0, 1.0);
+    let encoded = if value <= 0.003_130_8 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Smoothstep between `edge0` and `edge1`, as in the shader.
+pub fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
+    if edge1 <= edge0 {
+        return if value >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Default dry glass tint (`GLASS` upstream).
+pub const GLASS_TINT: u32 = 0x392e35;
+
+/// Dry tile tint by file extension (`file_tint` upstream). Colour
+/// is only a display hint; it never decides cleanup eligibility.
+/// Folders and unknown extensions get [`GLASS_TINT`].
+pub fn dry_tint(name: &str) -> u32 {
+    let Some(dot) = name.rfind('.') else {
+        return GLASS_TINT;
+    };
+    if dot == 0 || dot + 1 == name.len() {
+        return GLASS_TINT;
+    }
+    let ext = name[dot + 1..].to_ascii_lowercase();
+    match ext.as_str() {
+        "mov" | "mp4" | "m4v" | "mkv" | "avi" | "webm" => 0x45223b,
+        "jpg" | "jpeg" | "heic" | "png" | "gif" | "webp" | "svg" | "raw" | "dng" | "tif"
+        | "tiff" | "psd" => 0x583039,
+        "mp3" | "m4a" | "wav" | "flac" | "ogg" | "aac" | "aiff" => 0x403353,
+        "zip" | "tar" | "gz" | "xz" | "bz2" | "zst" | "7z" | "rar" | "dmg" | "iso" => 0x5e4432,
+        "pdf" | "txt" | "md" | "rtf" | "doc" | "docx" | "pages" | "xlsx" | "pptx" => 0x514042,
+        _ => GLASS_TINT,
+    }
+}
+
+/// One stop of a vertical gradient; `at` is 0 at the top, 1 at
+/// the bottom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GradientStop {
+    pub at: f32,
+    pub color: Rgba,
+}
+
+/// Glass gradient stops derived from a dry tint: light catches the
+/// top of the vessel and the bottom falls off into shadow. The
+/// shader builds this from noise and rim terms; three stops are
+/// the CPU/UI approximation of the same falloff.
+pub fn glass_stops(tint: u32) -> [GradientStop; 3] {
+    let base = Rgba::from_hex(tint);
+    [
+        GradientStop {
+            at: 0.0,
+            color: base.scaled(1.9).plus(Rgba::rgb(0.012, 0.009, 0.010)),
+        },
+        GradientStop {
+            at: 0.55,
+            color: base.scaled(1.15),
+        },
+        GradientStop {
+            at: 1.0,
+            color: base.scaled(0.45),
+        },
+    ]
+}
+
+/// Sample a gradient at `t` in `0.0..=1.0` (clamped), linearly
+/// between neighbouring stops. An empty slice is transparent
+/// black; a single stop is constant.
+pub fn sample_gradient(stops: &[GradientStop], t: f32) -> Rgba {
+    let Some(first) = stops.first() else {
+        return Rgba::new(0.0, 0.0, 0.0, 0.0);
+    };
+    let t = t.clamp(0.0, 1.0);
+    if t <= first.at {
+        return first.color;
+    }
+    for pair in stops.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if t <= b.at {
+            let span = (b.at - a.at).max(f32::EPSILON);
+            return a.color.lerp(b.color, (t - a.at) / span);
+        }
+    }
+    stops[stops.len() - 1].color
+}
+
+/// The gap between the surface of a full vessel and its lid, so
+/// the surface always shows (`air` upstream). Short vessels have
+/// none and fill to the brim.
+pub fn air_gap(height: f64) -> f64 {
+    if height < 30.0 {
+        0.0
+    } else {
+        (height * 0.10).min(24.0)
+    }
+}
+
+/// How far the far edge of the surface sits above the front edge,
+/// before the shader clamps it to the room available (`lip`).
+pub fn lip_offset(width: f64) -> f64 {
+    (width * 0.018 + 2.2).clamp(1.0, 7.0)
+}
+
+/// Bloat share of a cell: how full its vessel is.
+pub fn level_of(bloat_bytes: u64, bytes: u64) -> f64 {
+    if bytes == 0 {
+        0.0
+    } else {
+        (bloat_bytes as f64 / bytes as f64).clamp(0.0, 1.0)
+    }
+}
+
+/// Vessel geometry for one tile, in points relative to its rect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Vessel {
+    /// Bloat share, `0.0..=1.0`.
+    pub level: f64,
+    /// Lid gap at full level (see [`air_gap`]).
+    pub air: f64,
+    /// Far-edge surface offset (see [`lip_offset`]).
+    pub lip: f64,
+    /// Surface distance from the tile top at rest. A brim-full
+    /// short vessel reports 0; the shader pushes it off-tile.
+    pub surface_y: f64,
+    /// Liquid depth below the surface.
+    pub depth: f64,
+    /// Full to the brim: level near 1 with no air gap.
+    pub brim: bool,
+}
+
+impl Vessel {
+    pub fn new(width: f64, height: f64, bloat_bytes: u64, bytes: u64) -> Self {
+        Self::with_level(width, height, level_of(bloat_bytes, bytes))
+    }
+
+    pub fn with_level(width: f64, height: f64, level: f64) -> Self {
+        let level = if level.is_nan() {
+            0.0
+        } else {
+            level.clamp(0.0, 1.0)
+        };
+        let air = air_gap(height);
+        let brim = level > 0.985 && air == 0.0;
+        let surface_y = if brim {
+            0.0
+        } else {
+            (height * (1.0 - level)).max(air).min(height.max(0.0))
+        };
+        Self {
+            level,
+            air,
+            lip: lip_offset(width),
+            surface_y,
+            depth: (height - surface_y).max(0.0),
+            brim,
+        }
+    }
+
+    /// Depth the wave physics sees: at least a point, so rates
+    /// stay finite in an empty vessel (`depth_now` upstream).
+    pub fn wave_depth(&self, height: f64) -> f64 {
+        (height * self.level - self.air).max(1.0)
+    }
+}
+
+/// Amplitudes of the three stir waves, in points (`swell`).
+pub const WAVE_AMPLITUDES: [f64; 3] = [2.1, 1.3, 0.6];
+
+/// Surface displacement at `x` points from the left edge of a
+/// vessel `width` wide, from the three standing modes
+/// `cos(n * pi * x / width)` with amplitudes `amps` (the cell's
+/// wave state). Positive is below the rest surface. The result is
+/// bounded by the sum of the absolute amplitudes.
+pub fn wave_y(x: f64, width: f64, amps: [f64; 3]) -> f64 {
+    if width <= 0.0 {
+        return 0.0;
+    }
+    amps.iter()
+        .enumerate()
+        .map(|(n, amp)| amp * (((n + 1) as f64) * PI * x / width).cos())
+        .sum()
+}
+
+/// Stirred surface displacement with the shader's fixed
+/// amplitudes, scaled by `stir` in `0.0..=1.0`. Bounded by
+/// `4.0 * stir` points.
+pub fn stir_wave_y(x: f64, width: f64, stir: f64) -> f64 {
+    let stir = stir.clamp(0.0, 1.0);
+    wave_y(
+        x,
+        width,
+        [
+            WAVE_AMPLITUDES[0] * stir,
+            WAVE_AMPLITUDES[1] * stir,
+            WAVE_AMPLITUDES[2] * stir,
+        ],
+    )
+}
+
+/// Liquid colours by depth, linear light (`fresh` / `rich` /
+/// `deep` in the vessel shader).
+pub const LIQUID_FRESH: Rgba = Rgba::rgb(0.86, 0.018, 0.030);
+pub const LIQUID_RICH: Rgba = Rgba::rgb(0.42, 0.0040, 0.014);
+pub const LIQUID_DEEP: Rgba = Rgba::rgb(0.050, 0.0009, 0.0042);
+
+/// How far down the depth gradient reaches in a vessel `height`
+/// points tall (`reach` in the shader).
+pub fn liquid_reach(height: f32) -> f32 {
+    (height * 0.9).clamp(40.0, 420.0)
+}
+
+/// Liquid colour `sunk` points below the surface, over a gradient
+/// reaching `reach` points. Fresh at the skin, deep at the floor.
+pub fn liquid_color(sunk: f32, reach: f32) -> Rgba {
+    let reach = reach.max(1.0);
+    let sunk = sunk.max(0.0);
+    LIQUID_FRESH
+        .lerp(LIQUID_RICH, smoothstep(0.0, reach * 0.42, sunk))
+        .lerp(LIQUID_DEEP, smoothstep(reach * 0.22, reach, sunk))
+}
+
+/// The bright skin on the far surface band: `across` runs 0 at the
+/// back edge to 1 at the front edge (`skin` in the shader).
+pub fn skin_color(across: f32) -> Rgba {
+    Rgba::rgb(0.36, 0.016, 0.020).lerp(Rgba::rgb(1.0, 0.215, 0.150), across)
+}
+
+/// Glow just below the surface, added to the liquid colour:
+/// a tight term plus a broader one (`exp(-sunk / 2.2)` and
+/// `exp(-sunk / 9)` at rest; the shader widens the second with
+/// surface detail).
+pub fn skin_glow(sunk: f32) -> Rgba {
+    let sunk = sunk.max(0.0);
+    Rgba::rgb(0.62, 0.080, 0.055)
+        .scaled((-sunk / 2.2).exp())
+        .plus(Rgba::rgb(0.20, 0.012, 0.010).scaled((-sunk / 9.0).exp()))
+}
+
+/// Glow the surface throws into the air above it, `over` points
+/// above the back edge in a vessel whose smaller side is `small`.
+pub fn air_glow(over: f32, small: f32) -> Rgba {
+    let falloff = (-over.max(0.0) / (7.0 + small.max(0.0) * 0.05)).exp();
+    Rgba::rgb(0.110, 0.0060, 0.0072).scaled(falloff)
+}
+
+/// How much the liquid darkens against the glass wall, `inset`
+/// points from the edge of a vessel whose smaller side is `small`
+/// (`wall` in the shader: thick in the middle, thin at the glass).
+/// Returns the multiplier to apply, `0.565..=1.0`.
+pub fn wall_factor(inset: f32, small: f32) -> f32 {
+    let wall = (-inset.max(0.0) / (3.0 + small.max(0.0) * 0.045)).exp();
+    1.0 - 0.58 * wall * 0.75
+}
+
+/// Vein/highlight falloff with distance from a lit vein or touch
+/// point, in points. The shader's touch light decays as
+/// `exp(-dist * 0.016)`; vein webs use the same exponential shape
+/// at a tighter scale, exposed through `rate`.
+pub fn vein_falloff(distance: f32, rate: f32) -> f32 {
+    (-distance.max(0.0) * rate.max(0.0)).exp()
+}
+
+/// How far a halo reaches around its vessel, in points (`REACH`).
+pub const HALO_REACH: f64 = 34.0;
+
+/// Halo strength for a vessel (`look.blood`): fades with the
+/// layer alpha and the cell's fade-in, grows with level and with
+/// the smaller side up to 90 points.
+pub fn halo_strength(alpha: f64, seen: f64, level: f64, width: f64, height: f64) -> f64 {
+    let size = (width.min(height) / 90.0).clamp(0.0, 1.0);
+    0.48 * alpha.clamp(0.0, 1.0)
+        * seen.clamp(0.0, 1.0)
+        * (0.25 + 0.75 * level.clamp(0.0, 1.0))
+        * (0.30 + 0.70 * size)
+}
+
+/// Default 3D turn (`Flow.turn` upstream), clamped to
+/// `-0.5..=0.5` wherever it is used.
+pub const DEFAULT_TURN: f64 = 0.37;
+
+pub fn clamp_turn(turn: f64) -> f64 {
+    if turn.is_nan() {
+        DEFAULT_TURN
+    } else {
+        turn.clamp(-0.5, 0.5)
+    }
+}
+
+/// A 2D point in points.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Point {
+    pub fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
+/// One layer's affine projection in the 3D cutaway (`Plane`
+/// upstream): the layer's flat map is carried onto `at`, sheared
+/// by `skew`/`slope` and raised by `lift`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Projection {
+    pub at: Rect,
+    pub skew: f64,
+    pub slope: f64,
+    pub lift: f64,
+}
+
+impl Projection {
+    /// The identity projection onto `at`: no shear, no lift.
+    pub fn flat(at: Rect) -> Self {
+        Self {
+            at,
+            skew: 0.0,
+            slope: 0.0,
+            lift: 0.0,
+        }
+    }
+
+    /// Project a point given in flat-map coordinates (`full` is
+    /// the flat map rect the layout was computed in).
+    pub fn project(&self, full: Rect, x: f64, y: f64) -> Point {
+        let dx = ((x - full.x) / full.w.max(1.0) - 0.5) * self.at.w;
+        let dy = ((y - full.y) / full.h.max(1.0) - 0.5) * self.at.h;
+        Point::new(
+            self.at.x + self.at.w * 0.5 + dx + dy * self.skew,
+            self.at.y + self.at.h * 0.5 + dy - dx * self.slope - self.lift,
+        )
+    }
+
+    /// Inverse of [`Projection::project`]: a screen point back to
+    /// flat-map coordinates, for hit testing. The transform is
+    /// affine, so invert it once per layer, not per cell.
+    pub fn unproject(&self, full: Rect, x: f64, y: f64) -> Point {
+        let dx = x - self.at.x - self.at.w * 0.5;
+        let dy = y - self.at.y - self.at.h * 0.5 + self.lift;
+        let det = 1.0 + self.skew * self.slope;
+        Point::new(
+            full.x + (0.5 + (dx - self.skew * dy) / det / self.at.w.max(1.0)) * full.w,
+            full.y + (0.5 + (dy + self.slope * dx) / det / self.at.h.max(1.0)) * full.h,
+        )
+    }
+
+    /// Project a flat-map rect's corners, in order: top-left,
+    /// top-right, bottom-right, bottom-left.
+    pub fn project_rect(&self, full: Rect, rect: Rect) -> [Point; 4] {
+        [
+            self.project(full, rect.x, rect.y),
+            self.project(full, rect.x + rect.w, rect.y),
+            self.project(full, rect.x + rect.w, rect.y + rect.h),
+            self.project(full, rect.x, rect.y + rect.h),
+        ]
+    }
+}
+
+/// Where layer `layer` of `layers` sits when fully spread, over a
+/// map of `map` points (`App.plane` upstream): a gutter on the
+/// left, each layer a slot of the height, tiles 81% of the width
+/// and 49% of the slot. Layer 0 is the bottom layer.
+pub fn layer_target(map: Rect, layer: usize, layers: usize) -> Rect {
+    let layers = layers.max(1) as f64;
+    let slot = (map.h - 44.0) / layers;
+    let gutter = if map.w > 720.0 { 125.0 } else { 82.0 };
+    let tw = (map.w - gutter) * 0.81;
+    let th = slot * 0.49;
+    let x = map.x + gutter + (map.w - gutter - tw) * 0.5;
+    let y = map.y + map.h - 16.0 - slot * (layer as f64 + 0.5) - th * 0.5;
+    Rect::new(x, y, tw, th)
+}
+
+/// The projection for one layer at spread `spread` in `0.0..=1.0`
+/// (eased with smoothstep) and `turn` in `-0.5..=0.5`. At spread
+/// 0 this is the flat map; projected edges interpolate, not
+/// angles, so a tall map does not overshoot halfway through.
+pub fn layer_projection(
+    map: Rect,
+    layer: usize,
+    layers: usize,
+    spread: f64,
+    turn: f64,
+) -> Projection {
+    let spread = if spread.is_nan() {
+        0.0
+    } else {
+        spread.clamp(0.0, 1.0)
+    };
+    let k = spread * spread * (3.0 - 2.0 * spread);
+    let target = layer_target(map, layer, layers);
+    let at = Rect::new(
+        map.x + (target.x - map.x) * k,
+        map.y + (target.y - map.y) * k,
+        map.w + (target.w - map.w) * k,
+        map.h + (target.h - map.h) * k,
+    );
+    let slot = (map.h - 44.0) / layers.max(1) as f64;
+    let turn = clamp_turn(turn);
+    Projection {
+        at,
+        skew: k * turn * target.w * 0.43 / at.h.max(1.0),
+        slope: k * turn * target.h * 1.48 / at.w.max(1.0),
+        lift: k * 13.0_f64.min(slot * 0.07),
+    }
+}
+
+/// Which face of an extruded tile a polygon is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaceKind {
+    Roof,
+    /// The side facing the viewer vertically (top or bottom edge).
+    SideA,
+    /// The side facing the viewer horizontally (left or right).
+    SideB,
+}
+
+/// Shading multiplier per face: the roof catches the light, the
+/// sides fall off. Always roof > side A > side B.
+pub fn face_shade(face: FaceKind) -> f32 {
+    match face {
+        FaceKind::Roof => 1.0,
+        FaceKind::SideA => 0.72,
+        FaceKind::SideB => 0.52,
+    }
+}
+
+/// An extruded tile: the roof polygon plus the two visible side
+/// polygons, each four points in order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxFaces {
+    pub roof: [Point; 4],
+    pub side_a: [Point; 4],
+    pub side_b: [Point; 4],
+}
+
+impl BoxFaces {
+    /// Faces in paint order: sides first, roof last.
+    pub fn paint_order(&self) -> [(FaceKind, [Point; 4]); 3] {
+        [
+            (FaceKind::SideB, self.side_b),
+            (FaceKind::SideA, self.side_a),
+            (FaceKind::Roof, self.roof),
+        ]
+    }
+
+    /// The face under a point, roof first: a point on the roof is
+    /// the tile, sides only catch what the roof misses.
+    pub fn hit(&self, x: f64, y: f64) -> Option<FaceKind> {
+        if point_in_polygon(&self.roof, x, y) {
+            Some(FaceKind::Roof)
+        } else if point_in_polygon(&self.side_a, x, y) {
+            Some(FaceKind::SideA)
+        } else if point_in_polygon(&self.side_b, x, y) {
+            Some(FaceKind::SideB)
+        } else {
+            None
+        }
+    }
+}
+
+/// Extrude `rect` by `depth` points under `turn`: the roof shifts
+/// up by the depth and sideways with the turn, and the two sides
+/// facing the viewer connect roof to base. Depth 0 collapses the
+/// sides onto the roof edges.
+pub fn extruded_faces(rect: Rect, depth: f64, turn: f64) -> BoxFaces {
+    extrude_polygon(
+        [
+            Point::new(rect.x, rect.y),
+            Point::new(rect.x + rect.w, rect.y),
+            Point::new(rect.x + rect.w, rect.y + rect.h),
+            Point::new(rect.x, rect.y + rect.h),
+        ],
+        depth,
+        turn,
+    )
+}
+
+/// Extrude a four-corner base (top-left, top-right, bottom-right,
+/// bottom-left — a projected rect keeps its shear this way) by
+/// `depth` points under `turn`. See [`extruded_faces`].
+pub fn extrude_polygon(base: [Point; 4], depth: f64, turn: f64) -> BoxFaces {
+    let depth = depth.max(0.0);
+    let turn = clamp_turn(turn);
+    let offset = Point::new(depth * turn * 1.4, -depth);
+    let roof = base.map(|p| Point::new(p.x + offset.x, p.y + offset.y));
+    // Roof above the base: the bottom edge's side shows. Roof
+    // shifted right: the left edge's side shows, and vice versa.
+    let side_a = [base[3], base[2], roof[2], roof[3]];
+    let side_b = if offset.x >= 0.0 {
+        [base[0], base[3], roof[3], roof[0]]
+    } else {
+        [base[1], base[2], roof[2], roof[1]]
+    };
+    BoxFaces {
+        roof,
+        side_a,
+        side_b,
+    }
+}
+
+/// Point-in-polygon by ray casting; points on an edge count as
+/// inside, so neighbouring tiles share borders without gaps.
+pub fn point_in_polygon(polygon: &[Point], x: f64, y: f64) -> bool {
+    if polygon.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = polygon.len() - 1;
+    for i in 0..polygon.len() {
+        let (a, b) = (polygon[i], polygon[j]);
+        if on_segment(a, b, x, y) {
+            return true;
+        }
+        if (a.y > y) != (b.y > y) {
+            let cross_x = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y);
+            if x < cross_x {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn on_segment(a: Point, b: Point, x: f64, y: f64) -> bool {
+    let cross = (x - a.x) * (b.y - a.y) - (y - a.y) * (b.x - a.x);
+    let length = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+    cross.abs() <= 1e-9 * length.max(1.0)
+        && x >= a.x.min(b.x) - 1e-9
+        && x <= a.x.max(b.x) + 1e-9
+        && y >= a.y.min(b.y) - 1e-9
+        && y <= a.y.max(b.y) + 1e-9
+}
+
+/// Front-most extruded tile under a point: boxes later in the
+/// list paint over earlier ones, so hit order is the inverse of
+/// paint order.
+pub fn hit_test_boxes(boxes: &[BoxFaces], x: f64, y: f64) -> Option<(usize, FaceKind)> {
+    boxes
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, faces)| faces.hit(x, y).map(|face| (index, face)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_arg_parsing() {
+        assert_eq!(MaterialMode::parse_mode_arg(""), Some(MaterialMode::Flat));
+        assert_eq!(
+            MaterialMode::parse_mode_arg("flat"),
+            Some(MaterialMode::Flat)
+        );
+        assert_eq!(
+            MaterialMode::parse_mode_arg("liquid"),
+            Some(MaterialMode::Liquid)
+        );
+        assert_eq!(
+            MaterialMode::parse_mode_arg("flow"),
+            Some(MaterialMode::Liquid)
+        );
+        assert_eq!(
+            MaterialMode::parse_mode_arg("intro"),
+            Some(MaterialMode::Liquid)
+        );
+        assert_eq!(
+            MaterialMode::parse_mode_arg("3d"),
+            Some(MaterialMode::ThreeD)
+        );
+        assert_eq!(MaterialMode::parse_mode_arg("bogus"), None);
+    }
+
+    #[test]
+    fn hex_round_trips_through_linear() {
+        for hex in [0x392e35, 0x45223b, 0xb91c1c, 0xffffff, 0x000000] {
+            let bgra = Rgba::from_hex(hex).to_bgra();
+            let back = (u32::from(bgra[2]) << 16) | (u32::from(bgra[1]) << 8) | u32::from(bgra[0]);
+            for shift in [16, 8, 0] {
+                let want = ((hex >> shift) & 0xff) as i32;
+                let got = ((back >> shift) & 0xff) as i32;
+                assert!((want - got).abs() <= 1, "{hex:#x} -> {back:#x}");
+            }
+            assert_eq!(bgra[3], 255);
+        }
+    }
+
+    #[test]
+    fn dry_tints_follow_extensions() {
+        assert_eq!(dry_tint("movie.MP4"), 0x45223b);
+        assert_eq!(dry_tint("photo.jpg"), 0x583039);
+        assert_eq!(dry_tint("song.flac"), 0x403353);
+        assert_eq!(dry_tint("backup.tar.gz"), 0x5e4432);
+        assert_eq!(dry_tint("notes.md"), 0x514042);
+        assert_eq!(dry_tint("binary"), GLASS_TINT);
+        assert_eq!(dry_tint(".hidden"), GLASS_TINT);
+        assert_eq!(dry_tint("trailing."), GLASS_TINT);
+    }
+
+    #[test]
+    fn glass_gradient_darkens_downwards() {
+        let stops = glass_stops(GLASS_TINT);
+        let top = sample_gradient(&stops, 0.0);
+        let mid = sample_gradient(&stops, 0.55);
+        let bottom = sample_gradient(&stops, 1.0);
+        assert!(top.r > mid.r && mid.r > bottom.r);
+        assert_eq!(sample_gradient(&stops, -1.0), top);
+        assert_eq!(sample_gradient(&stops, 2.0), bottom);
+        assert_eq!(sample_gradient(&[], 0.5).a, 0.0);
+    }
+
+    #[test]
+    fn vessel_level_air_and_lip_clamps() {
+        assert_eq!(air_gap(29.0), 0.0);
+        assert_eq!(air_gap(100.0), 10.0);
+        assert_eq!(air_gap(1000.0), 24.0);
+        assert_eq!(lip_offset(0.0), 2.2);
+        assert_eq!(lip_offset(10_000.0), 7.0);
+        assert!((lip_offset(100.0) - 4.0).abs() < 1e-9);
+
+        let half = Vessel::new(200.0, 100.0, 50, 100);
+        assert_eq!(half.level, 0.5);
+        assert_eq!(half.surface_y, 50.0);
+        assert_eq!(half.depth, 50.0);
+        assert!(!half.brim);
+        // Full tall vessel keeps its air gap; full short is brim.
+        let full = Vessel::new(200.0, 100.0, 100, 100);
+        assert_eq!(full.surface_y, 10.0);
+        let brim = Vessel::new(200.0, 20.0, 100, 100);
+        assert!(brim.brim);
+        assert_eq!(brim.surface_y, 0.0);
+        assert_eq!(Vessel::new(200.0, 100.0, 0, 0).level, 0.0);
+        assert_eq!(level_of(150, 100), 1.0);
+    }
+
+    #[test]
+    fn wave_is_bounded_by_amplitudes() {
+        for step in 0..=100 {
+            let x = step as f64 * 2.0;
+            assert!(stir_wave_y(x, 200.0, 1.0).abs() <= 4.0 + 1e-9);
+            assert!(stir_wave_y(x, 200.0, 0.5).abs() <= 2.0 + 1e-9);
+        }
+        assert_eq!(stir_wave_y(10.0, 200.0, 0.0), 0.0);
+        assert_eq!(wave_y(10.0, 0.0, WAVE_AMPLITUDES), 0.0);
+        // At the left wall every mode peaks together.
+        assert!((wave_y(0.0, 200.0, WAVE_AMPLITUDES) - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn liquid_darkens_with_depth() {
+        let reach = liquid_reach(200.0);
+        assert_eq!(reach, 180.0);
+        assert_eq!(liquid_reach(10.0), 40.0);
+        assert_eq!(liquid_reach(10_000.0), 420.0);
+        let skin = liquid_color(0.0, reach);
+        let middle = liquid_color(reach * 0.5, reach);
+        let floor = liquid_color(reach, reach);
+        assert!(skin.r > middle.r && middle.r > floor.r);
+        assert!((floor.r - LIQUID_DEEP.r).abs() < 0.01);
+        assert!(skin_glow(0.0).r > skin_glow(20.0).r);
+        assert!(air_glow(0.0, 100.0).r > air_glow(50.0, 100.0).r);
+        assert!(wall_factor(0.0, 100.0) < wall_factor(50.0, 100.0));
+        assert_eq!(vein_falloff(0.0, 0.016), 1.0);
+        assert!(vein_falloff(100.0, 0.016) < 0.25);
+    }
+
+    #[test]
+    fn halo_strength_scales_and_clamps() {
+        let full = halo_strength(1.0, 1.0, 1.0, 200.0, 200.0);
+        assert!((full - 0.48).abs() < 1e-9);
+        assert!(halo_strength(1.0, 1.0, 0.0, 200.0, 200.0) < full);
+        assert!(halo_strength(1.0, 1.0, 1.0, 20.0, 20.0) < full);
+        assert_eq!(halo_strength(0.0, 1.0, 1.0, 200.0, 200.0), 0.0);
+        assert_eq!(halo_strength(2.0, 2.0, 2.0, 200.0, 200.0), full);
+    }
+
+    #[test]
+    fn projection_at_zero_spread_and_turn_is_identity() {
+        let map = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let flat = layer_projection(map, 0, 3, 0.0, DEFAULT_TURN);
+        assert_eq!(flat.at, map);
+        assert_eq!(flat.skew, 0.0);
+        assert_eq!(flat.slope, 0.0);
+        assert_eq!(flat.lift, 0.0);
+        let p = flat.project(map, 300.0, 200.0);
+        assert!((p.x - 300.0).abs() < 1e-9 && (p.y - 200.0).abs() < 1e-9);
+        // Turn 0 at full spread: no shear, only the layer slot.
+        let straight = layer_projection(map, 1, 3, 1.0, 0.0);
+        assert_eq!(straight.skew, 0.0);
+        assert_eq!(straight.slope, 0.0);
+        assert!(straight.lift > 0.0);
+        // Project/unproject round-trips under shear.
+        let turned = layer_projection(map, 2, 3, 1.0, DEFAULT_TURN);
+        let screen = turned.project(map, 700.0, 450.0);
+        let back = turned.unproject(map, screen.x, screen.y);
+        assert!((back.x - 700.0).abs() < 1e-6, "{back:?}");
+        assert!((back.y - 450.0).abs() < 1e-6, "{back:?}");
+        assert_eq!(clamp_turn(2.0), 0.5);
+        assert_eq!(clamp_turn(-2.0), -0.5);
+    }
+
+    #[test]
+    fn extruded_faces_are_non_degenerate_and_shaded() {
+        let faces = extruded_faces(Rect::new(10.0, 20.0, 100.0, 60.0), 12.0, DEFAULT_TURN);
+        let area = |poly: [Point; 4]| {
+            let mut sum = 0.0;
+            for i in 0..4 {
+                let (a, b) = (poly[i], poly[(i + 1) % 4]);
+                sum += a.x * b.y - b.x * a.y;
+            }
+            (sum / 2.0).abs()
+        };
+        assert!((area(faces.roof) - 6000.0).abs() < 1e-9);
+        assert!(area(faces.side_a) > 0.0);
+        assert!(area(faces.side_b) > 0.0);
+        assert!(face_shade(FaceKind::Roof) > face_shade(FaceKind::SideA));
+        assert!(face_shade(FaceKind::SideA) > face_shade(FaceKind::SideB));
+        // Roof is lifted above the base rect.
+        assert!(faces.roof[0].y < 20.0);
+    }
+
+    #[test]
+    fn hit_testing_inside_outside_and_order() {
+        let back = extruded_faces(Rect::new(0.0, 0.0, 100.0, 100.0), 10.0, 0.37);
+        let front = extruded_faces(Rect::new(50.0, 50.0, 100.0, 100.0), 10.0, 0.37);
+        // Inside the front roof (shifted up by the depth).
+        assert_eq!(
+            hit_test_boxes(&[back, front], 100.0, 90.0),
+            Some((1, FaceKind::Roof))
+        );
+        // Only inside the back roof.
+        assert_eq!(
+            hit_test_boxes(&[back, front], 20.0, 20.0),
+            Some((0, FaceKind::Roof))
+        );
+        // Outside everything.
+        assert_eq!(hit_test_boxes(&[back, front], 500.0, 500.0), None);
+        // The exposed bottom side catches points below the roof.
+        let side = back.hit(50.0, 97.0);
+        assert_eq!(side, Some(FaceKind::SideA));
+        assert!(point_in_polygon(&back.roof, back.roof[0].x, back.roof[0].y));
+        assert!(!point_in_polygon(&back.roof, -10.0, -10.0));
+    }
+}

@@ -282,9 +282,118 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  windows:
+    name: Windows x64 (single-file exe)
+    needs: meta
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      ASSET: leech-rs-${{ needs.meta.outputs.version }}-windows-x64.exe
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      # Same shared-key as CI (release reuses CI's warm cache, like
+      # Linux) and the same save-if reasoning as the Linux job: this
+      # workflow never runs for pull requests, so there is no
+      # untrusted cache poisoning, and a tag ref is not main.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: windows
+          cache-on-failure: "true"
+          save-if: "true"
+      - name: Build release
+        run: cargo build --locked --release
+      # Single-file asset, unsigned (no code-signing certificate;
+      # the release notes say so and name the SmartScreen path).
+      # Not stripped: the MSVC build's PDB is a separate file that
+      # is simply not shipped.
+      - name: Package single-file asset
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\leech-rs.exe "dist\$env:ASSET"
+          Get-Item "dist\$env:ASSET" | Format-List Name, Length
+      # Smoke the exact asset being shipped, same fixture shape as
+      # CI: --help, the --time header with the Windows logical-sizes
+      # disclaimer, and whole BGRA frames from --render.
+      # Start-Process redirection captures stdout/stderr/exit code;
+      # the fixture path under RUNNER_TEMP contains no spaces.
+      - name: Smoke dist asset (--help, --time fixture, --render frames)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $PWD "dist\$env:ASSET"
+          function Invoke-Leech {
+            param([string[]]$LeechArgs, [string]$Out, [string]$Err)
+            $proc = Start-Process -FilePath $exe -ArgumentList $LeechArgs `
+              -NoNewWindow -Wait -PassThru `
+              -RedirectStandardOutput $Out -RedirectStandardError $Err
+            return $proc.ExitCode
+          }
+          function Assert-Contains {
+            param([string]$Path, [string]$Needle)
+            $text = Get-Content -Raw $Path
+            if (-not $text.Contains($Needle)) {
+              throw "expected '$Needle' in $Path, got:`n$text"
+            }
+          }
+          $sample = Join-Path $env:RUNNER_TEMP 'leech-release-smoke'
+          New-Item -ItemType Directory -Force `
+            "$sample\app\node_modules\pkg", "$sample\proj\target" | Out-Null
+          [IO.File]::WriteAllText("$sample\app\package.json", '{}')
+          [IO.File]::WriteAllBytes("$sample\app\node_modules\pkg\bundle.js", [byte[]]::new(2000000))
+          [IO.File]::WriteAllText("$sample\proj\Cargo.toml", '[package]')
+          [IO.File]::WriteAllBytes("$sample\proj\target\build", [byte[]]::new(65536))
+
+          $code = Invoke-Leech @('--help') "$env:RUNNER_TEMP\help.txt" "$env:RUNNER_TEMP\help.err"
+          if ($code -ne 0) { throw "--help exited $code" }
+          Assert-Contains "$env:RUNNER_TEMP\help.txt" 'Usage: leech-rs'
+
+          $code = Invoke-Leech @($sample, '--time') "$env:RUNNER_TEMP\time.txt" "$env:RUNNER_TEMP\time.err"
+          if ($code -ne 0) { throw "--time exited $code" }
+          $time = Get-Content -Raw "$env:RUNNER_TEMP\time.txt"
+          Write-Host $time
+          if ($time -notmatch '(?m)^[0-9]+ files, [0-9]+ nodes, 0 private,') {
+            throw "--time header missing"
+          }
+          Assert-Contains "$env:RUNNER_TEMP\time.txt" 'Sizes are logical file lengths, not estimates of space freed.'
+          Assert-Contains "$env:RUNNER_TEMP\time.txt" 'node_modules'
+          Assert-Contains "$env:RUNNER_TEMP\time.txt" 'Rust builds'
+
+          $frames = "$env:RUNNER_TEMP\frames.bgra"
+          $code = Invoke-Leech @($sample, '--render', '0', '0.05') $frames "$env:RUNNER_TEMP\render.err"
+          if ($code -ne 0) { throw "--render exited $code" }
+          $bytes = (Get-Item $frames).Length
+          $frame = 2880 * 1800 * 4
+          if ($bytes -le 0 -or ($bytes % $frame) -ne 0) {
+            throw "--render wrote $bytes bytes, not a whole number of $frame-byte frames"
+          }
+          Remove-Item $frames
+      - name: Report asset size and hash
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $asset = Get-Item "dist\$env:ASSET"
+          $sha = (Get-FileHash $asset.FullName -Algorithm SHA256).Hash.ToLower()
+          @(
+            "| Asset | Bytes | SHA-256 |"
+            "| --- | ---: | --- |"
+            "| $env:ASSET | $($asset.Length) | \`$sha\` |"
+          ) | Add-Content $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ env.ASSET }}
+          path: dist/${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 30
+
   publish:
     name: Publish GitHub release
-    needs: [meta, linux, macos]
+    needs: [meta, linux, macos, windows]
     # Tag pushes only. A manual dispatch is always a dry run, even if
     # it is dispatched from a tag ref.
     if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -310,7 +419,8 @@ jobs:
           for asset in \
             "leech-rs-$VERSION-linux-x86_64" \
             "leech-rs-$VERSION-linux-arm64" \
-            "leech-rs-$VERSION-macos-arm64.zip"; do
+            "leech-rs-$VERSION-macos-arm64.zip" \
+            "leech-rs-$VERSION-windows-x64.exe"; do
             test -s "dist/$asset" || { echo "missing or empty: $asset" >&2; exit 1; }
           done
           (cd dist && sha256sum leech-rs-* > SHA256SUMS)
@@ -379,6 +489,16 @@ jobs:
             echo "  block the first launch: right-click the app and choose"
             echo "  Open, or run"
             echo "  \`xattr -dr com.apple.quarantine /Applications/Leech.app\`."
+            echo "- **Windows x64**: single-file executable, no installer."
+            echo "  Requires Windows 10 or 11 on x64 and the Microsoft"
+            echo "  Visual C++ runtime (the x64 Visual C++ 2015-2022"
+            echo "  Redistributable, present on most machines). The exe"
+            echo "  is **not** code-signed, so SmartScreen will warn on"
+            echo "  first launch: choose More info, then Run anyway."
+            echo "  Sizes on Windows are logical file lengths, not"
+            echo "  estimates of space freed, and Leech does not delete"
+            echo "  or move files on Windows: cleanup candidates are"
+            echo "  review-only there, to check in File Explorer."
             echo ""
             echo "Check each path before you move it to Trash: cleanup"
             echo "candidates are identified by name and can contain files"
