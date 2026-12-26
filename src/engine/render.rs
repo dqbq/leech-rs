@@ -1908,12 +1908,12 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
             && (anchor.x - cx).abs() < chip_w * 0.5 + 15.0
             && (anchor.y - cy).abs() < chip_h * 0.5 + 8.0
         {
-                if wide {
-                    chip_x = if anchor.x <= cx {
-                        cx + 22.0
-                    } else {
-                        cx - chip_w - 22.0
-                    };
+            if wide {
+                chip_x = if anchor.x <= cx {
+                    cx + 22.0
+                } else {
+                    cx - chip_w - 22.0
+                };
             } else if is_branch {
                 cy += chip_h * 0.5 + 12.0;
             }
