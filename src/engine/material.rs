@@ -768,8 +768,8 @@ pub fn marble_vein(seed: u64, x: f32, y: f32, scale: f32) -> f32 {
         .abs();
     let (bx, by) = turned(vx, vy);
     let branch = (value_noise(seed ^ 0x51_7c_c1_b7, bx * 2.78, by * 2.78) - 0.46).abs();
-    let web = (-trunk * 34.0).exp()
-        + 0.47 * (-branch * 52.0).exp() * (1.0 - 3.8 * trunk).clamp(0.0, 1.0);
+    let web =
+        (-trunk * 34.0).exp() + 0.47 * (-branch * 52.0).exp() * (1.0 - 3.8 * trunk).clamp(0.0, 1.0);
     // Soft caustic haze around the trunk keeps crests from
     // reading as hard contour lines.
     let glow = 0.20 * (-trunk * 8.0).exp();
