@@ -484,7 +484,7 @@ pub fn meter_fractions(total: u64, free: u64, cleanup: u64) -> (f64, f64) {
 /// since the stored scan (upstream note: "Free space dropped by
 /// 10 GB or more. Rescan?").
 pub fn free_dropped(summary_free: u64, free: u64) -> bool {
-    summary_free >= free.saturating_add(RESCAN_DROP_BYTES)
+    summary_free.saturating_sub(free) >= RESCAN_DROP_BYTES
 }
 
 #[cfg(test)]
