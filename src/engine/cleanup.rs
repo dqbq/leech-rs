@@ -161,7 +161,7 @@ mod tests {
         ]
     }
 
-    fn paths(items: &[&Item]) -> Vec<&str> {
+    fn paths<'a>(items: &[&'a Item]) -> Vec<&'a str> {
         items
             .iter()
             .map(|item| item.path.to_str().unwrap_or_default())

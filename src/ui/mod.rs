@@ -140,7 +140,7 @@ impl LeechView {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
         self.scan_gen += 1;
-        let gen = self.scan_gen;
+        let generation = self.scan_gen;
         self.scanning = true;
         self.hover = None;
 
@@ -173,7 +173,7 @@ impl LeechView {
                 continue;
             }
             let alive = this.update(cx, |this, cx| {
-                if this.scan_gen == gen {
+                if this.scan_gen == generation {
                     if let Some(disk) = snapshot {
                         this.disk = Some(Arc::new(disk));
                     }
