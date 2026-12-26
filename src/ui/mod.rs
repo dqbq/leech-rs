@@ -881,7 +881,6 @@ impl LeechView {
                             _ => Err(crate::engine::updates::ErrorKind::Upgrade),
                         };
                         updater.complete_install(result);
-                    }
                     // Direct: no Sparkle provider in this port;
                     // stays Installing (panel says keep Leech open).
                 }
