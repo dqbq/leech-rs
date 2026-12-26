@@ -28,9 +28,9 @@ mod ui;
 mod volumes;
 
 use std::io::Write;
+use std::path::PathBuf;
 #[cfg(any(windows, test))]
 use std::path::{Component, Path};
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 

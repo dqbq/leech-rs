@@ -427,8 +427,12 @@ const RENDER_STIR: f64 = 0.5;
 /// glass with a lighter head band; their children paint over.
 fn paint_liquid(pixels: &mut [u8], spec: FrameSpec, scale: f64, cell: &FrameCell, rect: Rect) {
     let inset = if cell.is_group { 0.0 } else { 0.5 };
-    let x0 = ((rect.x + inset) * scale).round().clamp(0.0, spec.width as f64) as u32;
-    let y0 = ((rect.y + inset) * scale).round().clamp(0.0, spec.height as f64) as u32;
+    let x0 = ((rect.x + inset) * scale)
+        .round()
+        .clamp(0.0, spec.width as f64) as u32;
+    let y0 = ((rect.y + inset) * scale)
+        .round()
+        .clamp(0.0, spec.height as f64) as u32;
     let x1 = ((rect.x + rect.w - inset) * scale)
         .round()
         .clamp(0.0, spec.width as f64) as u32;
@@ -503,8 +507,8 @@ fn paint_3d(pixels: &mut [u8], spec: FrameSpec, scale: f64, cell: &FrameCell, re
     let map = Rect::new(0.0, 0.0, LOGICAL_WIDTH, logical_height);
     let projection = layer_projection(map, 0, 1, 1.0, DEFAULT_TURN);
     let corners = projection.project_rect(map, rect);
-    let depth = (rect.w.min(rect.h) * 0.10).clamp(1.5, 13.0)
-        * if cell.is_group { 0.4 } else { 1.0 };
+    let depth =
+        (rect.w.min(rect.h) * 0.10).clamp(1.5, 13.0) * if cell.is_group { 0.4 } else { 1.0 };
     let faces = extrude_polygon(corners, depth, DEFAULT_TURN);
     let base = if !cell.is_group && cell.level() > 0.0015 {
         liquid_color(rect.h as f32 * 0.3, liquid_reach(rect.h as f32))
@@ -783,10 +787,20 @@ mod tests {
             assert_eq!(frame.cells, cell_count_mode(&fixture(), spec, mode));
             let colors: HashSet<&[u8; 4]> = frame.pixels.as_chunks::<4>().0.iter().collect();
             assert!(colors.len() > 5, "{mode:?} only {} colours", colors.len());
-            assert!(frame.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+            assert!(
+                frame
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| px[3] == 255)
+            );
             assert_ne!(frame.pixels, flat, "{mode:?} matches flat");
             // Deterministic: same disk, same bytes.
-            assert_eq!(render_at_mode(&fixture(), spec, 1.0, mode).pixels, frame.pixels);
+            assert_eq!(
+                render_at_mode(&fixture(), spec, 1.0, mode).pixels,
+                frame.pixels
+            );
             // Growth starts from the bare background in every mode.
             let start = render_at_mode(&fixture(), spec, 0.0, mode);
             assert!(

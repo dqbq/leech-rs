@@ -663,7 +663,9 @@ mod tests {
         // Every component votes: a project folder under AppData is not
         // a project root, the drive prefix does not vote.
         assert!(windows_project_root(Path::new("Users/me/proj")));
-        assert!(!windows_project_root(Path::new("Users/me/AppData/Local/proj")));
+        assert!(!windows_project_root(Path::new(
+            "Users/me/AppData/Local/proj"
+        )));
         assert!(!windows_project_root(Path::new("Windows/System32")));
     }
 

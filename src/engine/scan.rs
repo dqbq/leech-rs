@@ -29,14 +29,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::cargo::configured_target;
+#[cfg(windows)]
+use super::classify::windows_project_root;
 use super::classify::{
     Cleanup, KINDS, Kind, MARK_BARE, MARK_CACHE_TAG, MARK_CARGO, MARK_GIT, classify,
     holds_projects, mark_of,
 };
 #[cfg(target_os = "linux")]
 use super::classify::{linux_cleanup, linux_cleanup_start, linux_extra_roots};
-#[cfg(windows)]
-use super::classify::windows_project_root;
 use super::worktrees::linked_gitdir;
 
 #[derive(Debug, Clone)]
@@ -731,6 +731,7 @@ fn scan_dir(
             Ok(m) => m,
             Err(_) => continue,
         };
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut bytes = allocated(&meta);
         node.files += 1; // upstream counts every non-directory entry
         if file_type.is_file() {

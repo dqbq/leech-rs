@@ -127,7 +127,12 @@ impl FrameCell {
     /// The title band rect, when the frame has a head.
     pub fn head_rect(&self) -> Option<Rect> {
         if self.head && self.head_height > 0.0 {
-            Some(Rect::new(self.rect.x, self.rect.y, self.rect.w, self.head_height))
+            Some(Rect::new(
+                self.rect.x,
+                self.rect.y,
+                self.rect.w,
+                self.head_height,
+            ))
         } else {
             None
         }
@@ -343,7 +348,11 @@ fn fill(
         } else {
             20.0
         };
-        cell.head_height = if cell.head && !options.detail { head } else { 0.0 };
+        cell.head_height = if cell.head && !options.detail {
+            head
+        } else {
+            0.0
+        };
         let room = Rect::new(
             rect.x + side - 1.0,
             rect.y + head - 1.0,
@@ -455,7 +464,6 @@ mod tests {
             vec![],
         )
     }
-
 
     fn layout(root: &Node, w: f64, h: f64) -> Vec<FrameCell> {
         layout_frames(root, Rect::new(0.0, 0.0, w, h), FrameOptions::default())

@@ -1124,10 +1124,7 @@ mod tests {
     #[test]
     fn windows_cache_path_resolution() {
         assert_eq!(
-            windows_cache_path_from(
-                Some("C:\\Users\\u\\AppData\\Local"),
-                Some("C:\\Users\\u")
-            ),
+            windows_cache_path_from(Some("C:\\Users\\u\\AppData\\Local"), Some("C:\\Users\\u")),
             Some(
                 PathBuf::from("C:\\Users\\u\\AppData\\Local")
                     .join("leech-rs")

@@ -95,12 +95,7 @@ impl Rgba {
 
     /// Add another colour's channels (glow is additive upstream).
     pub fn plus(self, other: Self) -> Self {
-        Self::new(
-            self.r + other.r,
-            self.g + other.g,
-            self.b + other.b,
-            self.a,
-        )
+        Self::new(self.r + other.r, self.g + other.g, self.b + other.b, self.a)
     }
 }
 

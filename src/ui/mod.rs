@@ -1050,9 +1050,10 @@ impl LeechView {
                 );
             }
             if tile.level > 0.0 || tile.kind.is_some() {
-                let liquid = self.liquid_motion.entry(path).or_insert_with(|| {
-                    LiquidMotion::new(tile.rect.w, tile.rect.h, tile.level)
-                });
+                let liquid = self
+                    .liquid_motion
+                    .entry(path)
+                    .or_insert_with(|| LiquidMotion::new(tile.rect.w, tile.rect.h, tile.level));
                 liquid.goal = tile.level;
                 liquid.width = tile.rect.w.max(1.0);
                 liquid.height = tile.rect.h.max(1.0);
@@ -1073,8 +1074,7 @@ impl LeechView {
         let x = f32::from(event_position.x) as f64;
         let y = f32::from(event_position.y) as f64 - self.map_offset_y();
         if self.paint_mode() == MaterialMode::ThreeD {
-            let boxes: Vec<BoxFaces> =
-                self.tiles.iter().filter_map(|tile| tile.faces).collect();
+            let boxes: Vec<BoxFaces> = self.tiles.iter().filter_map(|tile| tile.faces).collect();
             if boxes.len() == self.tiles.len() && !boxes.is_empty() {
                 return hit_test_boxes(&boxes, x, y)
                     .map(|(index, _face)| self.tiles[index].clone());
@@ -1866,30 +1866,24 @@ impl Render for LeechView {
                                     this.on_right_click(event, cx);
                                 }),
                             )
-                            .on_drop(cx.listener(
-                                |this, paths: &ExternalPaths, _window, cx| {
-                                    this.drop_paths(paths, cx);
-                                },
-                            ))
-                            .drag_over::<ExternalPaths>(
-                                move |style, _paths, _window, cx| {
-                                    let weak = drop_weak.clone();
-                                    weak.update(cx, |this, cx| {
-                                        if !this.drop_hover {
-                                            this.drop_hover = true;
-                                            cx.notify();
-                                        }
-                                    })
-                                    .ok();
-                                    style.bg(rgb(0x1e3a5f))
-                                },
-                            )
-                            .on_file_drop_exit(cx.listener(
-                                |this, _event, _window, cx| {
-                                    this.drop_hover = false;
-                                    cx.notify();
-                                },
-                            ))
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                                this.drop_paths(paths, cx);
+                            }))
+                            .drag_over::<ExternalPaths>(move |style, _paths, _window, cx| {
+                                let weak = drop_weak.clone();
+                                weak.update(cx, |this, cx| {
+                                    if !this.drop_hover {
+                                        this.drop_hover = true;
+                                        cx.notify();
+                                    }
+                                })
+                                .ok();
+                                style.bg(rgb(0x1e3a5f))
+                            })
+                            .on_file_drop_exit(cx.listener(|this, _event, _window, cx| {
+                                this.drop_hover = false;
+                                cx.notify();
+                            }))
                             .child(
                                 canvas(
                                     |_bounds, _window, _cx| {},
@@ -1917,9 +1911,10 @@ impl Render for LeechView {
                 let reviewing = self.view == View::Review;
                 let mut results: Vec<&crate::engine::scan::Item> = match &disk {
                     Some(disk) if reviewing => self.selection.selected_items(&disk.items),
-                    Some(disk) => self
-                        .filter
-                        .matched_items(&disk.items, &scope, &disk.root.path, now),
+                    Some(disk) => {
+                        self.filter
+                            .matched_items(&disk.items, &scope, &disk.root.path, now)
+                    }
                     None => Vec::new(),
                 };
                 if !reviewing {
@@ -2333,13 +2328,15 @@ impl Render for LeechView {
                             },
                             false,
                         )
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            if cfg!(target_os = "macos") {
-                                this.set_root(PathBuf::from("/"), cx);
-                            } else if let Some(home) = crate::platform::home_dir() {
-                                this.set_root(home, cx);
-                            }
-                        })),
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                if cfg!(target_os = "macos") {
+                                    this.set_root(PathBuf::from("/"), cx);
+                                } else if let Some(home) = crate::platform::home_dir() {
+                                    this.set_root(home, cx);
+                                }
+                            },
+                        )),
                     )
                     .child(
                         button("open-folder", "Open…".to_string(), false).on_click(cx.listener(
@@ -2358,15 +2355,15 @@ impl Render for LeechView {
                             },
                             self.show_volumes,
                         )
-                        .on_click(
-                            cx.listener(|this, _event, _window, cx| {
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
                                 this.show_volumes = !this.show_volumes;
                                 if this.show_volumes {
                                     this.volumes = list_volumes();
                                 }
                                 cx.notify();
-                            }),
-                        ),
+                            },
+                        )),
                     )
                     .child(
                         button(
@@ -2594,11 +2591,7 @@ fn gradient(top: Hsla, bottom: Hsla) -> Background {
 
 fn bounds_of(origin: Point<Pixels>, rect: Rect, inset: f64) -> Bounds<Pixels> {
     Bounds {
-        origin: origin
-            + point(
-                px((rect.x + inset) as f32),
-                px((rect.y + inset) as f32),
-            ),
+        origin: origin + point(px((rect.x + inset) as f32), px((rect.y + inset) as f32)),
         size: size(
             px((rect.w - 2.0 * inset).max(0.0) as f32),
             px((rect.h - 2.0 * inset).max(0.0) as f32),
@@ -2831,8 +2824,7 @@ fn paint_vessel(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mu
                 };
                 MatPoint::new(
                     rect.x + x,
-                    (rect.y + vessel.surface_y + wave)
-                        .clamp(rect.y + 1.0, rect.y + rect.h - 1.0),
+                    (rect.y + vessel.surface_y + wave).clamp(rect.y + 1.0, rect.y + rect.h - 1.0),
                 )
             })
             .collect();

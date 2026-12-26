@@ -186,8 +186,8 @@ impl LiquidMotion {
         for n in 0..3 {
             // A wave with speed v and rate r gets v / r points
             // high; higher than this it would break.
-            let most = self.rate2(n, depth).sqrt() * (self.height * 0.09).min(22.0)
-                / (n + 1) as f64;
+            let most =
+                self.rate2(n, depth).sqrt() * (self.height * 0.09).min(22.0) / (n + 1) as f64;
             let push = self.push[n] + force * (self.k(n) * x).cos() / (n + 1) as f64;
             self.push[n] = push.clamp(-most, most);
         }

@@ -88,7 +88,7 @@ impl Filter {
         root: &Path,
         now: u64,
         ignore_categories: bool,
-    ) {
+    ) -> bool {
         if (item.kind == Kind::Tree) != self.trees {
             return false;
         }
