@@ -646,6 +646,7 @@ fn view_disk(disk: &Disk, focus: &Node) -> Disk {
 /// Paints visit frames, caching the full-window shot between frames
 /// that share a focus, cutaway state and disk totals (the tape
 /// snapshots change the totals as the scan grows).
+#[derive(Default)]
 pub struct VisitPainter {
     base: Option<(BaseKey, Vec<u8>)>,
 }
@@ -659,12 +660,6 @@ struct BaseKey {
     focus_bytes: u64,
     items: usize,
     denied: u64,
-}
-
-impl Default for VisitPainter {
-    fn default() -> Self {
-        VisitPainter { base: None }
-    }
 }
 
 impl VisitPainter {

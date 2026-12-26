@@ -42,7 +42,7 @@ use super::cargo::{
     win_case_flags,
 };
 use super::classify::{
-    Cleanup, KINDS, Kind, MARK_BARE, MARK_CACHE_TAG, MARK_CARGO, MARK_GIT, classify,
+    Cleanup, KINDS, Kind, MARK_BARE, MARK_CACHE_TAG, MARK_GIT, classify,
     holds_projects, mark_of,
 };
 #[cfg(windows)]

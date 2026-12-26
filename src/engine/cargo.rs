@@ -149,6 +149,7 @@ pub fn win_cargo_alias_marks(aliases: u16, cargo_file: bool, case_flags: Option<
 /// regular file the scan counted: a directory, a skipped reparse or
 /// offline entry, a special file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))] // Windows inventory constructs these
 pub enum ConfigEntry {
     Absent,
     File(u64),
@@ -179,6 +180,7 @@ pub fn config_choice(legacy: ConfigEntry, modern: ConfigEntry) -> Option<&'stati
 /// (modern additionally proving `config` absent at read time), and
 /// the declared path is returned for comparison with inventoried
 /// items, never opened.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn configured_target_exact(
     project: &Path,
     cargo_dir: &Path,
@@ -213,6 +215,7 @@ pub fn configured_target_exact(
 /// [`configured_target_exact`] with its own inventory, so a config
 /// created after the scan can never rename an item.
 #[cfg_attr(not(windows), allow(dead_code))]
+#[allow(dead_code)] // pure rule, scan uses exact inventory
 pub fn configured_target(project: &Path) -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
@@ -240,6 +243,7 @@ pub fn configured_target(project: &Path) -> Option<PathBuf> {
 /// (including a reparse/offline entry the scan would skip) as
 /// [`ConfigEntry::Other`].
 #[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn inventoried_entry(entry: &std::fs::DirEntry) -> ConfigEntry {
     use std::os::windows::fs::MetadataExt;
     match entry.metadata() {
@@ -254,6 +258,7 @@ fn inventoried_entry(entry: &std::fs::DirEntry) -> ConfigEntry {
 /// `win_cache_tag`): the exact `CACHEDIR.TAG` in `folder`, read
 /// through the handle walk, must start with the fixed 43-byte
 /// header. Windows-only; elsewhere `false`, so no promotion happens.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn win_cache_tag_exact(folder: &Path) -> bool {
     #[cfg(not(windows))]
     {
@@ -274,6 +279,7 @@ pub fn win_cache_tag_exact(folder: &Path) -> bool {
 /// case-insensitive, `Some(nonzero)` proves it case-sensitive, and
 /// `None` is a failed query, which keeps exact-name behavior.
 /// Windows-only; elsewhere always `None`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn win_case_flags(path: &Path) -> Option<u32> {
     #[cfg(not(windows))]
     {

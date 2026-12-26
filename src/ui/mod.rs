@@ -859,10 +859,10 @@ impl LeechView {
                 // Available. In Installing state, run the upgrade
                 // argv the snapshot authorizes.
                 let snapshot = updater.snapshot();
-                if snapshot.status == UpdateState::Installing {
-                    if let (Some(kind), crate::engine::updates::Installation::Homebrew(_)) =
+                if snapshot.status == UpdateState::Installing
+                    && let (Some(kind), crate::engine::updates::Installation::Homebrew(_)) =
                         (snapshot.homebrew_kind, snapshot.installation)
-                    {
+                {
                         let token = match kind {
                             crate::engine::updates::HomebrewKind::Formula => {
                                 crate::engine::updates::FORMULA
