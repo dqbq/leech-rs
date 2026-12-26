@@ -226,7 +226,10 @@ pub fn check(source: &dyn ReleaseSource, current: &str, now_unix: u64) -> Update
         },
         None => UpdateStatus::Unknown,
     };
-    UpdateCheck { status, checked_at_unix: now_unix }
+    UpdateCheck {
+        status,
+        checked_at_unix: now_unix,
+    }
 }
 
 /// [`check`] against [`CURRENT_VERSION`] at the current time: the call the
@@ -237,7 +240,10 @@ pub fn check_latest(source: &dyn ReleaseSource) -> UpdateCheck {
 
 /// Current time as Unix seconds, `0` if the clock is before the epoch.
 pub fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Panel text for `status` running version `current`, with upstream's
@@ -271,8 +277,7 @@ pub fn panel(status: &UpdateStatus, current: &str) -> UpdatePanel {
         },
         UpdateStatus::Unknown => UpdatePanel {
             heading: "Update check unavailable".to_owned(),
-            detail: "Leech could not reach GitHub. Check your connection and try again."
-                .to_owned(),
+            detail: "Leech could not reach GitHub. Check your connection and try again.".to_owned(),
             ..UpdatePanel::default()
         },
     }
@@ -403,8 +408,7 @@ fn cmp_version(a: &Version, b: &Version) -> Ordering {
 /// a hand-fed or future payload must not announce one).
 pub fn parse_release_json(json: &str) -> Option<Release> {
     let fields = top_level_fields(json)?;
-    if field_bool(&fields, "draft") == Some(true)
-        || field_bool(&fields, "prerelease") == Some(true)
+    if field_bool(&fields, "draft") == Some(true) || field_bool(&fields, "prerelease") == Some(true)
     {
         return None;
     }
@@ -428,7 +432,9 @@ pub fn parse_release_json(json: &str) -> Option<Release> {
         name: field_str(&fields, "name").unwrap_or_default().to_owned(),
         notes: field_str(&fields, "body").unwrap_or_default().to_owned(),
         url,
-        published_at: field_str(&fields, "published_at").unwrap_or_default().to_owned(),
+        published_at: field_str(&fields, "published_at")
+            .unwrap_or_default()
+            .to_owned(),
     })
 }
 
@@ -461,7 +467,10 @@ fn field_bool(fields: &[(String, Field)], key: &str) -> Option<bool> {
 /// surrounding whitespace). Duplicate keys keep the first occurrence for
 /// the `field_*` lookups above.
 fn top_level_fields(json: &str) -> Option<Vec<(String, Field)>> {
-    let mut scanner = Scanner { bytes: json.as_bytes(), pos: 0 };
+    let mut scanner = Scanner {
+        bytes: json.as_bytes(),
+        pos: 0,
+    };
     scanner.skip_ws();
     scanner.expect(b'{')?;
     let mut fields = Vec::new();
@@ -579,7 +588,10 @@ impl Scanner<'_> {
             b'n' => self.literal("null").map(|()| Field::Other),
             b'-' | b'0'..=b'9' => {
                 let start = self.pos;
-                while matches!(self.peek(), Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')) {
+                while matches!(
+                    self.peek(),
+                    Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                ) {
                     self.pos += 1;
                 }
                 let token = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
@@ -629,9 +641,8 @@ impl Scanner<'_> {
                                 };
                                 match low {
                                     Some(low) if (0xDC00..0xE000).contains(&low) => {
-                                        let scalar = 0x10000
-                                            + ((unit - 0xD800) << 10)
-                                            + (low - 0xDC00);
+                                        let scalar =
+                                            0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
                                         char::from_u32(scalar).unwrap_or('\u{FFFD}')
                                     }
                                     _ => {
@@ -747,7 +758,9 @@ pub fn load_cache(path: &Path) -> UpdateCache {
         .unwrap_or(0);
     UpdateCache {
         last_check_unix,
-        last_seen_version: field_str(&fields, "last_seen_version").unwrap_or_default().to_owned(),
+        last_seen_version: field_str(&fields, "last_seen_version")
+            .unwrap_or_default()
+            .to_owned(),
     }
 }
 
@@ -770,7 +783,9 @@ pub fn save_cache(path: &Path, cache: &UpdateCache) {
 
 /// [`load_cache`] at [`cache_path`], default cache when there is no path.
 pub fn load_default_cache() -> UpdateCache {
-    cache_path().map(|path| load_cache(&path)).unwrap_or_default()
+    cache_path()
+        .map(|path| load_cache(&path))
+        .unwrap_or_default()
 }
 
 /// [`save_cache`] at [`cache_path`], silently skipped when there is no path.
@@ -871,7 +886,12 @@ mod tests {
         ];
         for pair in chain.windows(2) {
             assert!(version_newer(pair[1], pair[0]), "{} > {}", pair[1], pair[0]);
-            assert!(!version_newer(pair[0], pair[1]), "{} !> {}", pair[0], pair[1]);
+            assert!(
+                !version_newer(pair[0], pair[1]),
+                "{} !> {}",
+                pair[0],
+                pair[1]
+            );
         }
     }
 
@@ -953,7 +973,11 @@ mod tests {
 
     #[test]
     fn check_with_fake_source() {
-        let available = check(&FakeSource(Some(release_json("v0.2.0"))), "0.1.0", 1_700_000_000);
+        let available = check(
+            &FakeSource(Some(release_json("v0.2.0"))),
+            "0.1.0",
+            1_700_000_000,
+        );
         assert_eq!(available.checked_at_unix, 1_700_000_000);
         match &available.status {
             UpdateStatus::Available(release) => assert_eq!(release.version, "0.2.0"),
@@ -969,7 +993,11 @@ mod tests {
         // Offline and garbage both land on Unknown, silently.
         let offline = check(&FakeSource(None), "0.1.0", 42);
         assert_eq!(offline.status, UpdateStatus::Unknown);
-        let garbage = check(&FakeSource(Some("<html>nope</html>".to_owned())), "0.1.0", 42);
+        let garbage = check(
+            &FakeSource(Some("<html>nope</html>".to_owned())),
+            "0.1.0",
+            42,
+        );
         assert_eq!(garbage.status, UpdateStatus::Unknown);
     }
 
@@ -1012,8 +1040,8 @@ mod tests {
         );
 
         // Empty notes fall back to upstream's placeholder.
-        let bare = parse_release_json(r#"{"tag_name":"v0.2.0","body":"  "}"#)
-            .expect("fixture parses");
+        let bare =
+            parse_release_json(r#"{"tag_name":"v0.2.0","body":"  "}"#).expect("fixture parses");
         assert_eq!(
             panel(&UpdateStatus::Available(bare), "0.1.0").notes,
             "No release notes."
@@ -1089,7 +1117,11 @@ mod tests {
     #[test]
     fn record_and_notify_once() {
         let mut cache = UpdateCache::default();
-        let result = check(&FakeSource(Some(release_json("v0.2.0"))), "0.1.0", 1_700_000_000);
+        let result = check(
+            &FakeSource(Some(release_json("v0.2.0"))),
+            "0.1.0",
+            1_700_000_000,
+        );
         let UpdateStatus::Available(release) = &result.status else {
             panic!("expected Available, got {:?}", result.status);
         };

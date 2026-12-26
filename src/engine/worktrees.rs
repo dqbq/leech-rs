@@ -556,8 +556,7 @@ fn review_tree_inner(path: &Path, runner: &dyn GitRunner, gh: Option<&dyn GhRunn
                                 r.remote = "At a GitHub branch tip · live".to_owned();
                             }
                         }
-                        let query =
-                            ".[] | [.head.sha, (if .merged_at then \"merged\" else .state end), .number] | @tsv";
+                        let query = ".[] | [.head.sha, (if .merged_at then \"merged\" else .state end), .number] | @tsv";
                         r.pr = match github_at(gh, &slug, &head, "pulls", query) {
                             Some(rows) => pr_status(&rows, &head),
                             None => "GitHub unavailable · check gh".to_owned(),
@@ -664,8 +663,7 @@ mod tests {
         }
     }
 
-    const BRANCHES_ARGS: &str =
-        "api --hostname github.com repos/octo/hello/commits/abc123/branches-where-head --jq .[].name";
+    const BRANCHES_ARGS: &str = "api --hostname github.com repos/octo/hello/commits/abc123/branches-where-head --jq .[].name";
     const PULLS_ARGS: &str = "api --hostname github.com repos/octo/hello/commits/abc123/pulls --jq .[] | [.head.sha, (if .merged_at then \"merged\" else .state end), .number] | @tsv";
 
     /// [`clean_fake`] plus a github.com `origin` and an unchanged HEAD,
@@ -1043,25 +1041,16 @@ mod tests {
     fn pr_status_precedence_and_exact_head() {
         // No rows at all vs rows with no exact-head match.
         assert_eq!(pr_status("", "abc123"), "No PR for this commit");
-        assert_eq!(
-            pr_status("def456\tmerged\t7", "abc123"),
-            "No exact PR head"
-        );
+        assert_eq!(pr_status("def456\tmerged\t7", "abc123"), "No exact PR head");
         // Malformed rows are skipped, not matched.
         assert_eq!(pr_status("abc123 merged 7", "abc123"), "No exact PR head");
-        assert_eq!(
-            pr_status("abc123\tmerged", "abc123"),
-            "No exact PR head"
-        );
+        assert_eq!(pr_status("abc123\tmerged", "abc123"), "No exact PR head");
         assert_eq!(
             pr_status("abc123\tmerged\t7\textra", "abc123"),
             "No exact PR head"
         );
         // An unrecognized state is not evidence either way.
-        assert_eq!(
-            pr_status("abc123\tdraft\t7", "abc123"),
-            "No exact PR head"
-        );
+        assert_eq!(pr_status("abc123\tdraft\t7", "abc123"), "No exact PR head");
         // Closed alone, merged alone.
         assert_eq!(pr_status("abc123\tclosed\t7", "abc123"), "Closed PR #7");
         assert_eq!(pr_status("abc123\tmerged\t7", "abc123"), "Merged PR #7");

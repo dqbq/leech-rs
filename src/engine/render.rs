@@ -117,7 +117,9 @@ pub fn render_frame(disk: &Disk, width: u32, height: u32) -> Vec<u8> {
 /// staggered by rank, so intermediate frames are deterministic too.
 pub fn render_at(disk: &Disk, spec: FrameSpec, progress: f64) -> Frame {
     let cells = layout_cells(disk, spec);
-    let mut pixels = BACKGROUND.as_slice().repeat(spec.width as usize * spec.height as usize);
+    let mut pixels = BACKGROUND
+        .as_slice()
+        .repeat(spec.width as usize * spec.height as usize);
     if spec.width == 0 || spec.height == 0 {
         return Frame { pixels, cells: 0 };
     }
@@ -153,7 +155,10 @@ pub fn render_at(disk: &Disk, spec: FrameSpec, progress: f64) -> Frame {
         );
         fill_rect(&mut pixels, spec, grown, inset, cell.color);
     }
-    Frame { pixels, cells: count }
+    Frame {
+        pixels,
+        cells: count,
+    }
 }
 
 /// How many cells the finished map at `spec` is laid out from, without
@@ -464,14 +469,24 @@ mod tests {
         let frame = render_at(&empty, FrameSpec::new(64, 40), 1.0);
         assert_eq!(frame.cells, 0);
         assert_eq!(frame.pixels.len(), 64 * 40 * 4);
-        assert!(frame.pixels.chunks_exact(4).all(|px| px == BACKGROUND.as_slice()));
+        assert!(
+            frame
+                .pixels
+                .chunks_exact(4)
+                .all(|px| px == BACKGROUND.as_slice())
+        );
     }
 
     #[test]
     fn growth_progress_starts_empty_and_ends_at_the_finished_map() {
         let spec = FrameSpec::new(320, 200);
         let start = render_at(&fixture(), spec, 0.0);
-        assert!(start.pixels.chunks_exact(4).all(|px| px == BACKGROUND.as_slice()));
+        assert!(
+            start
+                .pixels
+                .chunks_exact(4)
+                .all(|px| px == BACKGROUND.as_slice())
+        );
         let middle = render_at(&fixture(), spec, 0.5);
         assert_ne!(middle.pixels, start.pixels);
         assert_ne!(middle.pixels, render_frame(&fixture(), 320, 200));

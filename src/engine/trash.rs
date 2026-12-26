@@ -35,11 +35,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+use super::classify::{Cleanup, linux_cleanup_start};
 use super::classify::{Kind, MARK_GIT};
 #[cfg(unix)]
 use super::classify::{MARK_BARE, MARK_CACHE_TAG, classify, holds_projects, mark_of};
-#[cfg(target_os = "linux")]
-use super::classify::{Cleanup, linux_cleanup_start};
 use super::scan::{EntryId, FileNode, Item, Node};
 
 /// Upstream's refusal when an item no longer matches the scan.
@@ -652,8 +652,15 @@ fn same_folder(path: &Path, bytes: u64, files: u64) -> bool {
         own_marks &= !MARK_CACHE_TAG;
         if !is_root
             && (own_marks & MARK_BARE == MARK_BARE
-                || classify(&name, &parent_name, &grand_name, own_marks, beside_marks, true)
-                    .is_some()
+                || classify(
+                    &name,
+                    &parent_name,
+                    &grand_name,
+                    own_marks,
+                    beside_marks,
+                    true,
+                )
+                .is_some()
                 || !holds_projects(&name, own_marks, true))
         {
             return false;
@@ -1586,8 +1593,8 @@ mod tests {
         fs::create_dir_all(archive.join("inner")).unwrap();
         fs::write(archive.join("a.mov"), vec![1u8; 10_000]).unwrap();
         fs::write(archive.join("inner/b.mov"), vec![2u8; 20_000]).unwrap();
-        let bytes = allocated_of(&archive.join("a.mov"))
-            + allocated_of(&archive.join("inner/b.mov"));
+        let bytes =
+            allocated_of(&archive.join("a.mov")) + allocated_of(&archive.join("inner/b.mov"));
         let item = ManualItem {
             path: archive.clone(),
             bytes,
@@ -1732,7 +1739,12 @@ mod tests {
         let backend = FakeBackend::new(Vec::new());
         let outcomes = move_manual_selection(&[first, inner], &home, &[], &backend);
         assert!(outcomes.iter().all(|outcome| outcome.result.is_err()));
-        let reason = outcomes[0].result.as_ref().err().cloned().unwrap_or_default();
+        let reason = outcomes[0]
+            .result
+            .as_ref()
+            .err()
+            .cloned()
+            .unwrap_or_default();
         assert!(
             reason.contains("Select the folder or its contents."),
             "{reason}"

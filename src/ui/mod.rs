@@ -26,12 +26,12 @@ use crate::engine::trash::{
     ManualItem, ManualNode, can_trash, manual_selection_conflicts, manual_trash_eligibility,
     move_manual_selection, move_selection, trash_block_reason,
 };
-use crate::engine::updates::{
-    CURRENT_VERSION, SystemReleaseSource, UpdatePanel, UpdateStatus, check_latest, load_default_cache,
-    now_unix as update_now_unix, panel as update_panel, record_check, save_default_cache,
-    should_check,
-};
 use crate::engine::treemap::{Rect, squarify};
+use crate::engine::updates::{
+    CURRENT_VERSION, SystemReleaseSource, UpdatePanel, UpdateStatus, check_latest,
+    load_default_cache, now_unix as update_now_unix, panel as update_panel, record_check,
+    save_default_cache, should_check,
+};
 use crate::engine::worktrees::{Review, SystemGh, SystemGit, review_tree_online};
 use crate::volumes::{Space, Volume, list_volumes, space_of, validate_mount};
 
@@ -372,7 +372,9 @@ impl LeechView {
         let check_path = path.clone();
         cx.spawn(async move |this, cx| {
             let review = cx
-                .background_spawn(async move { review_tree_online(&check_path, &SystemGit, &SystemGh) })
+                .background_spawn(
+                    async move { review_tree_online(&check_path, &SystemGit, &SystemGh) },
+                )
                 .await;
             this.update(cx, |this, cx| {
                 this.checking = false;
@@ -428,8 +430,8 @@ impl LeechView {
             .last()
             .map(|node| node.path.clone())
             .unwrap_or_else(|| disk.root.path.clone());
-        let home = crate::platform::home_dir()
-            .unwrap_or_else(|| PathBuf::from("/nonexistent-home"));
+        let home =
+            crate::platform::home_dir().unwrap_or_else(|| PathBuf::from("/nonexistent-home"));
         let current = self.current(&disk);
         let result = match &tile.target {
             TileTarget::Dir(_) => find_node(&disk.root, &path).map(|node| {
@@ -663,9 +665,7 @@ impl LeechView {
             .zip(rects)
             .map(|((label, bytes, color, target, hover), rect)| {
                 let selected = match &target {
-                    TileTarget::Dir(path) => {
-                        self.manual.iter().any(|item| &item.path == path)
-                    }
+                    TileTarget::Dir(path) => self.manual.iter().any(|item| &item.path == path),
                     TileTarget::File(_, path, _, _) => {
                         self.manual.iter().any(|item| &item.path == path)
                     }
@@ -674,9 +674,9 @@ impl LeechView {
                 Tile {
                     selected,
                     rect,
-                label,
-                bytes,
-                color,
+                    label,
+                    bytes,
+                    color,
                     target,
                     hover,
                 }
@@ -1775,9 +1775,11 @@ impl Render for LeechView {
                             },
                             self.update.is_some(),
                         )
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.check_updates(true, cx);
-                        })),
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.check_updates(true, cx);
+                            },
+                        )),
                     )
                     .child(
                         button(
@@ -1864,16 +1866,18 @@ impl Render for LeechView {
                             },
                         ))
                     }))
-                    .child(button("menu-open", "Open".to_string(), false).on_click(
-                        cx.listener(move |this, _event, _window, cx| {
-                            this.menu = None;
-                            let path = open.clone();
-                            std::thread::spawn(move || {
-                                crate::platform::open_path(&path);
-                            });
-                            cx.notify();
-                        }),
-                    ))
+                    .child(
+                        button("menu-open", "Open".to_string(), false).on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.menu = None;
+                                let path = open.clone();
+                                std::thread::spawn(move || {
+                                    crate::platform::open_path(&path);
+                                });
+                                cx.notify();
+                            },
+                        )),
+                    )
                     .child(button("menu-reveal", "Reveal".to_string(), false).on_click(
                         cx.listener(move |this, _event, _window, cx| {
                             this.menu = None;
@@ -1884,15 +1888,17 @@ impl Render for LeechView {
                             cx.notify();
                         }),
                     ))
-                    .child(button("menu-copy", "Copy Path".to_string(), false).on_click(
-                        cx.listener(move |this, _event, _window, cx| {
-                            this.menu = None;
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                copy.to_string_lossy().into_owned(),
-                            ));
-                            cx.notify();
-                        }),
-                    ))
+                    .child(
+                        button("menu-copy", "Copy Path".to_string(), false).on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.menu = None;
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy.to_string_lossy().into_owned(),
+                                ));
+                                cx.notify();
+                            },
+                        )),
+                    )
                     .into_any_element()
             }))
             .child(
