@@ -2273,14 +2273,14 @@ fn render_shot_updates() -> (u32, u32, Vec<u8>) {
         Face::Sans,
         "You have Leech 0.2.1. Homebrew will update this copy of Leech.",
         13.0,
-        406.0,
+        346.0,
     )
     .iter()
     .enumerate()
     {
         t(
             &mut canvas,
-            22.0,
+            82.0,
             58.0 + i as f64 * 18.0,
             13.0,
             0.88,
@@ -2315,7 +2315,7 @@ fn render_shot_updates() -> (u32, u32, Vec<u8>) {
     // Buttons: View on GitHub / Install Update (red) / Close.
     let by = 336.0;
     for (x, w, label, red) in [
-        (22.0, 165.0, "View on GitHub ↗", false),
+        (22.0, 165.0, "View on GitHub", false),
         (195.0, 148.0, "Install Update", true),
         (351.0, 77.0, "Close", false),
     ] {
@@ -2410,16 +2410,7 @@ fn render_shot_menu(disk: &Disk) -> (u32, u32, Vec<u8>) {
         Face::Sans,
         "Used of total",
     );
-    draw_text(
-        &mut canvas,
-        36.0,
-        292.0,
-        26.0,
-        hex_col(0xff5366),
-        1.0,
-        Face::SansSemiBold,
-        "●",
-    );
+    canvas.fill_rounded_rect(Rect::new(36.0, 300.0, 18.0, 18.0), 9.0, hex_col(0xff5366), 1.0);
     draw_text(
         &mut canvas,
         72.0,
@@ -2502,7 +2493,7 @@ fn render_shot_menu(disk: &Disk) -> (u32, u32, Vec<u8>) {
         bone,
         1.0,
         Face::SansSemiBold,
-        "Review in Leech ↗",
+        "Review in Leech",
     );
     canvas.stroke_rounded_rect(Rect::new(36.0, 616.0, 28.0, 28.0), 6.0, bone, 0.7);
     draw_text(

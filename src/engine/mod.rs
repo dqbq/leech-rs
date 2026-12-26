@@ -23,6 +23,11 @@ pub mod render;
 pub mod scan;
 pub mod trash;
 pub mod treemap;
+// Scripted `--render` visit: `main::render_scan` drives it; parts of
+// the surface (one-off frame painting, action inspection) are for
+// tests and the next wiring wave.
+#[allow(dead_code)]
+pub mod visit;
 // Update state machine: UI wiring lands next wave; surface is
 // fake-runner tested meanwhile.
 #[allow(dead_code)]

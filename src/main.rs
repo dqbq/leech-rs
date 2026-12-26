@@ -9,10 +9,13 @@
 //! directory elsewhere, in a window.
 //! `--time` prints scan statistics without opening a window,
 //! matching the upstream output shape. `--render` writes BGRA
-//! treemap frames to stdout on a 60 fps clock, as upstream does;
-//! MODE is `flat` (the default), `liquid` or `3d` (upstream's
-//! scripted `flow` / `intro` render as liquid). Liquid and 3D are
-//! CPU approximations of the upstream shader material, not
+//! frames to stdout on a 60 fps clock, as upstream does: with no
+//! MODE, `flow`, `intro`, or an unknown word it plays the scripted
+//! visit (scan tape playback, then the script) over the full-window
+//! shot layout at 2x — see `engine::visit` for the exact remaining
+//! painter gap. The explicit material words `flat`, `liquid` and
+//! `3d` keep the treemap-only painter; liquid and 3D there are CPU
+//! approximations of the upstream shader material, not
 //! pixel-identical to it; see `engine::render` for the deviations.
 //!
 //! Windows subsystem decision: this binary deliberately stays a
@@ -41,6 +44,8 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use engine::format::{count_text, size_text};
@@ -48,7 +53,8 @@ use engine::render::{
     FrameSpec, cell_count_mode, encode_png, parse_render_mode, parse_shot_mode, playback_progress,
     render_at_mode, render_shot_mode,
 };
-use engine::scan::{kinds_in_order, scan};
+use engine::scan::{Disk, ProgressFn, kinds_in_order, scan, scan_with};
+use engine::visit::{VisitPainter, VisitScript, VisitState, parse_visit_script, visit_cell_count};
 
 fn main() -> ExitCode {
     // `args_os`, never `args`: a non-Unicode argument (a folder name
@@ -90,14 +96,15 @@ fn main() -> ExitCode {
         println!("--link-app / --unlink-app manage the ~/Applications link.");
         println!("--shot writes a 1440x900 PNG of the full window layout");
         println!("(header, sidebar, marble tiles) without opening a window;");
-        println!("--render writes 2880x1800 BGRA treemap frames to stdout");
-        println!("between FROM and TO seconds on a 60 fps clock, for piping");
-        println!("to ffmpeg. SPEED plays the scan faster than real time,");
-        println!("EVERY writes one frame in every N. MODE is flat (the");
-        println!("default), liquid or 3d; upstream's scripted flow/intro");
-        println!("render as liquid, without the scripted actions. Liquid");
-        println!("and 3d are CPU approximations of the shader material,");
-        println!("not pixel-identical to it.");
+        println!("--render writes 2880x1800 BGRA frames to stdout between");
+        println!("FROM and TO seconds on a 60 fps clock, for piping to");
+        println!("ffmpeg. SPEED plays the scan faster than real time,");
+        println!("EVERY writes one frame in every N. With no MODE, flow,");
+        println!("intro, or an unknown word it plays upstream's scripted");
+        println!("visit over the full-window layout; flat, liquid and 3d");
+        println!("select the treemap material instead. Liquid and 3d are");
+        println!("CPU approximations of the shader material, not");
+        println!("pixel-identical to it.");
         return ExitCode::SUCCESS;
     }
 
@@ -379,14 +386,16 @@ fn normalize_root(path: &Path) -> PathBuf {
 
 /// Upstream `shots.blood`: scan once, then write BGRA frames between
 /// FROM and TO seconds on a 60 fps clock, one in every EVERY frames.
-/// SPEED plays the scan back faster than real time; here that drives
-/// the tiles' growth progress (see `engine::render` for how the
-/// playback is approximated). Exit codes match upstream: 2 for a
-/// missing FROM/TO, 5 when writing a frame fails (broken pipe
-/// included), 0 after the stderr summary.
+/// SPEED plays the scan back faster than real time. No MODE, `flow`,
+/// `intro` and unknown words play the scripted visit
+/// ([`render_visit`]); the explicit material words paint the treemap
+/// alone, where SPEED drives the tiles' growth progress (see
+/// `engine::render` for how that playback is approximated). Exit
+/// codes match upstream: 2 for a missing FROM/TO, 5 when writing a
+/// frame fails (broken pipe included), 0 after the stderr summary.
 fn render_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
     if args.len() < 2 {
-        eprintln!("usage: leech ROOT --render FROM TO [SPEED [EVERY [flat|liquid|3d]]]");
+        eprintln!("usage: leech ROOT --render FROM TO [SPEED [EVERY [flow|intro]]]");
         return ExitCode::from(2);
     }
     // Upstream defaults for unparsable numbers: FROM/TO 0, SPEED and
@@ -403,20 +412,24 @@ fn render_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
         .unwrap_or(1)
         .max(1);
     let mode_arg = args.get(4).map(String::as_str).unwrap_or("");
-    let mode = parse_render_mode(mode_arg);
-    // Honest notices: liquid/3D here are CPU approximations of the
-    // upstream shader, and the scripted visits keep only the
-    // material, not their actions. Unknown words render flat.
+    // Upstream's shape: no MODE, `flow`, `intro` — and any unknown
+    // word, which falls through upstream's mode match — play the
+    // scripted visit. The explicit material words keep the
+    // treemap-only painter below.
     match mode_arg {
-        "" | "flat" => {}
-        "flow" | "intro" => {
-            eprintln!("leech: {mode_arg} scripted actions are not ported, rendering liquid")
+        "" | "flow" | "intro" => {
+            return render_visit(root, from, to, speed, every, parse_visit_script(mode_arg));
         }
+        "flat" => {}
         "liquid" | "3d" | "three-d" | "threed" => {
             eprintln!("leech: {mode_arg} is a CPU approximation of the shader material")
         }
-        other => eprintln!("leech: unknown mode {other}, rendering flat tiles"),
+        other => {
+            eprintln!("leech: unknown mode {other}, running the default scripted visit");
+            return render_visit(root, from, to, speed, every, VisitScript::Default);
+        }
     }
+    let mode = parse_render_mode(mode_arg);
 
     let scan_start = Instant::now();
     let disk = scan(root);
@@ -456,6 +469,124 @@ fn render_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
         last
     };
     let end = scan_end_frame.min(last.saturating_sub(1));
+    eprintln!(
+        "{} cells, slowest frame on the CPU {} µs, scan ended at {} s",
+        cells,
+        busiest.as_micros(),
+        fixed1(end as f64 / 60.0)
+    );
+    ExitCode::SUCCESS
+}
+
+/// The scripted visit (`engine::visit`): scan once while recording
+/// progress snapshots as a playback tape, then step the script on
+/// the 60 fps clock after the tape ends, painting the full-window
+/// shot layout at 2x. Exit codes match upstream `shots.blood`: 5
+/// when writing a frame fails, 0 after the stderr summary. The tape
+/// holds partial disks as top-level folders land (thinned to about
+/// one snapshot per frame of scan time), not upstream's per-batch
+/// arrivals; the script timings and actions are upstream's.
+fn render_visit(
+    root: &std::path::Path,
+    from: f64,
+    to: f64,
+    speed: f64,
+    every: u64,
+    script: VisitScript,
+) -> ExitCode {
+    let tape: Arc<Mutex<Vec<(Duration, Disk)>>> = Arc::new(Mutex::new(Vec::new()));
+    let scan_start = Instant::now();
+    let progress: ProgressFn = {
+        let tape = tape.clone();
+        Arc::new(move |disk: Disk| {
+            let at = scan_start.elapsed();
+            let mut tape = tape.lock().unwrap();
+            if tape
+                .last()
+                .is_some_and(|(last, _)| at.duration_since(*last) < Duration::from_millis(16))
+            {
+                return;
+            }
+            if tape.len() >= 600 {
+                // Keep every other snapshot: the tape stays bounded
+                // however long the scan ran.
+                let mut keep = false;
+                tape.retain(|_| {
+                    keep = !keep;
+                    keep
+                });
+            }
+            tape.push((at, disk));
+        })
+    };
+    let disk = scan_with(root, Arc::new(AtomicBool::new(false)), Some(progress.clone()));
+    let scan_seconds = scan_start.elapsed().as_secs_f64();
+    drop(progress);
+    let tape: Vec<(Duration, Disk)> = match Arc::try_unwrap(tape) {
+        Ok(tape) => tape.into_inner().unwrap_or_default(),
+        Err(tape) => tape.lock().unwrap().clone(),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut state = VisitState::new(&disk, script, now);
+    state.reading = true;
+    let mut painter = VisitPainter::new();
+    let spec = FrameSpec::UPSTREAM;
+    let last = (to * 60.0) as u64;
+    let mut cells = visit_cell_count(&disk, &state);
+    let mut busiest = Duration::ZERO;
+    let mut end: u64 = 0;
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::with_capacity(spec.byte_len(), stdout.lock());
+    for frame in 0..last {
+        let frame_start = Instant::now();
+        // While the tape plays, merge every snapshot due by this
+        // frame's playback time; the frame the tape runs out is the
+        // scan's end, and the script starts on the next frame
+        // (upstream `render` in `shots.blood`).
+        let paint_disk: &Disk = if state.reading {
+            let until = if speed > 0.0 {
+                frame as f64 * speed / 60.0
+            } else {
+                0.0
+            };
+            if speed > 0.0 && until >= scan_seconds {
+                state.reading = false;
+                end = frame;
+                &disk
+            } else {
+                tape.iter()
+                    .rev()
+                    .find(|(at, _)| at.as_secs_f64() <= until)
+                    .or_else(|| tape.first())
+                    .map(|(_, snapshot)| snapshot)
+                    .unwrap_or(&disk)
+            }
+        } else {
+            state.advance_script(&disk, frame - end);
+            &disk
+        };
+        if (frame as f64) < from * 60.0 || frame % every != 0 {
+            // Upstream advances and draws every frame, written or
+            // not; the script state advances here too, only the
+            // rasterizing is skipped for unwritten frames.
+            busiest = busiest.max(frame_start.elapsed());
+            continue;
+        }
+        let rendered = painter.paint(paint_disk, &state, now, scan_seconds);
+        busiest = busiest.max(frame_start.elapsed());
+        cells = rendered.cells;
+        if out.write_all(&rendered.pixels).is_err() {
+            return ExitCode::from(5);
+        }
+    }
+    if out.flush().is_err() {
+        return ExitCode::from(5);
+    }
+    let end = end.min(last.saturating_sub(1));
     eprintln!(
         "{} cells, slowest frame on the CPU {} µs, scan ended at {} s",
         cells,

@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Background, Bounds, ClipboardItem, Context, Div, ElementId, ExternalPaths,
-    FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    FocusHandle, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathBuilder, Pixels, Point, QuitMode, Render, SharedString, Stateful, TextAlign,
     TextRun, Window, WindowBounds, WindowOptions, canvas, div, fill, linear_color_stop,
     linear_gradient, point, px, rgb, size,
@@ -41,6 +42,7 @@ use crate::engine::material::{
     glass_stops, hit_test_boxes, layer_projection, layer_target, liquid_color, liquid_reach,
     marble_vein, seed_of, skin_color, skin_glow, stir_wave_y, vein_path, vein_polyline, wave_y,
 };
+use crate::engine::menu_summary::{clear_summary, save_summary, summary_for_disk};
 use crate::engine::scan::{Disk, Node, ProgressFn, scan_with};
 use crate::engine::trash::{
     ManualItem, ManualNode, can_trash, manual_selection_conflicts, manual_trash_eligibility,
@@ -48,9 +50,10 @@ use crate::engine::trash::{
 };
 use crate::engine::treemap::{Rect, squarify};
 use crate::engine::updates::{
-    CURRENT_VERSION, SystemReleaseSource, UpdatePanel, UpdateStatus, check_latest,
-    load_default_cache, now_unix as update_now_unix, panel as update_panel, record_check,
-    save_default_cache, should_check, should_notify,
+    COMMAND_INSTALL, COMMAND_RESTART, Config as UpdateConfig, Policy as UpdatePolicy,
+    RestartOutcome, Status as UpdateState, SystemReleaseSource, SystemRunner, Updater,
+    load_default_auto_updates, load_default_cache, now_unix as update_now_unix, record_check,
+    run_check, save_default_auto_updates, save_default_cache, should_check, update_panel,
 };
 use crate::engine::worktrees::{Review, SystemGh, SystemGit, review_tree_online};
 use crate::volumes::{Space, Volume, list_volumes, space_of, validate_mount};
@@ -126,6 +129,12 @@ struct Tile {
     /// (`node_modules · today`) for large item tiles.
     hero_title: String,
     hero_detail: String,
+    /// 3D nav-chain layer (0 in flat/liquid and matches-only).
+    layer: usize,
+    /// The tile the next 3D layer descends into (stream anchor).
+    branch: bool,
+    /// Hovered tile: veins lit (upstream hover lighting).
+    lit: bool,
 }
 
 impl Tile {
@@ -163,6 +172,7 @@ pub struct LeechView {
     search_focused: bool,
     inspect: Option<Inspect>,
     hover: Option<String>,
+    hover_path: Option<PathBuf>,
     view: View,
     selection: Selection,
     sort: SortOrder,
@@ -183,9 +193,20 @@ pub struct LeechView {
     manual: Vec<ManualItem>,
     /// Delete pressed once with a manual selection: press again.
     manual_armed: bool,
-    /// Updates panel state; None until first check completes.
-    update: Option<UpdatePanel>,
-    update_checking: bool,
+    /// Update state machine (wave-6 engine); the panel overlay
+    /// renders its snapshot. Shared with fetch/install threads.
+    updater: Arc<Updater>,
+    update_open: bool,
+    /// Automatic-updates opt-in; default OFF until the user
+    /// checks the panel box (persisted by the engine).
+    update_auto: bool,
+    /// Daily throttle gate for the automatic check, read once
+    /// at launch so a deferred automatic install stays armed.
+    update_auto_due: bool,
+    /// A fetch/install thread is running for the updater.
+    update_work: bool,
+    /// Bumped on cancel so a late fetch result is discarded.
+    update_gen: u64,
     /// Right-click context menu: (x, y, path, is_dir).
     menu: Option<(f32, f32, PathBuf, bool)>,
     /// Map material: flat tiles, liquid vessels, 3D cutaway.
@@ -198,9 +219,9 @@ pub struct LeechView {
     /// Empty in matches-only, which keeps the old tile list.
     cells: Vec<FrameCell>,
     /// Per-tile glide/fade state, keyed by path.
-    tile_motion: HashMap<PathBuf, TileMotion>,
-    /// Per-vessel liquid spring state, keyed by path.
-    liquid_motion: HashMap<PathBuf, LiquidMotion>,
+    tile_motion: HashMap<(usize, PathBuf), TileMotion>,
+    /// Per-vessel liquid spring state, keyed by layer + path.
+    liquid_motion: HashMap<(usize, PathBuf), LiquidMotion>,
     /// Last animation frame instant, for `dt`.
     last_frame: Option<Instant>,
     /// A folder drag is hovering the map (drop highlight).
@@ -208,6 +229,16 @@ pub struct LeechView {
     /// 3D footer toggles: detail frames per layer, 1 GB+ files.
     flow_detail: bool,
     flow_large: bool,
+    /// 3D replay clock (upstream Flow.clock): advances unless
+    /// paused, drives the stream; Replay folds and reopens.
+    flow_clock: f64,
+    flow_paused: bool,
+    flow_replay: bool,
+    /// Breadcrumb choice in 3D: single overview layer until
+    /// Trace path resumes the nav chain.
+    flow_overview: bool,
+    /// (name, bytes) per 3D nav-chain layer, for LEVEL labels.
+    layer_roots: Vec<(String, u64)>,
     /// Seconds the last finished scan took (footer "N files in X s").
     scan_seconds: f64,
     /// 3D drag-to-turn in progress.
@@ -271,6 +302,7 @@ impl LeechView {
             search_focused: false,
             inspect: None,
             hover: None,
+            hover_path: None,
             view: View::Map,
             selection: Selection::default(),
             sort: SortOrder::Largest,
@@ -285,8 +317,15 @@ impl LeechView {
             checking: false,
             manual: Vec::new(),
             manual_armed: false,
-            update: None,
-            update_checking: false,
+            updater: Arc::new(Updater::new(UpdateConfig::default())),
+            update_open: false,
+            update_auto: load_default_auto_updates(),
+            update_auto_due: should_check(
+                load_default_cache().last_check_unix,
+                update_now_unix(),
+            ),
+            update_work: false,
+            update_gen: 0,
             menu: None,
             mode: MaterialMode::Liquid,
             spread: SpreadMotion::default(),
@@ -298,12 +337,19 @@ impl LeechView {
             drop_hover: false,
             flow_detail: true,
             flow_large: false,
+            flow_clock: 0.0,
+            flow_paused: false,
+            flow_replay: false,
+            flow_overview: false,
+            layer_roots: Vec::new(),
             scan_seconds: 0.0,
             turn_drag: None,
             focus_handle: cx.focus_handle(),
         };
         view.start_scan(cx);
-        view.check_updates(false, cx);
+        // Automatic check only when opted in (default OFF) and
+        // the daily throttle allows; poll starts it if due.
+        view.poll_updates(cx);
         view
     }
 
@@ -321,7 +367,9 @@ impl LeechView {
         let scan_started = Instant::now();
         let slot: Arc<Mutex<Option<Disk>>> = Arc::new(Mutex::new(None));
         let done = Arc::new(AtomicBool::new(false));
-        let root = self.root_path.clone();
+        // Display root stays as chosen ("/" = This Mac); the
+        // scan itself walks the real root (data volume on macOS).
+        let root = crate::platform::real_root(&self.root_path);
         let thread_slot = slot.clone();
         let thread_done = done.clone();
         std::thread::spawn(move || {
@@ -358,7 +406,23 @@ impl LeechView {
                             this.scan_seconds = scan_started.elapsed().as_secs_f64();
                             if let Some(disk) = &this.disk {
                                 this.selection.retain_existing(&disk.items);
+                                // Menu-bar summary: only a finished
+                                // This Mac scan replaces the estimate
+                                // (engine gates scope + support dir).
+                                if !disk.cancelled
+                                    && let Some(home) = crate::platform::home_dir()
+                                    && let Some(summary) = summary_for_disk(
+                                        disk,
+                                        space_of(&disk.root.path).free,
+                                        now_secs(),
+                                    )
+                                {
+                                    let _ = save_summary(&home, &summary);
+                                }
                             }
+                            // Busy may have deferred an automatic
+                            // install; re-poll now the scan ended.
+                            this.poll_updates(cx);
                         }
                         cx.notify();
                     }
@@ -395,6 +459,10 @@ impl LeechView {
         self.liquid_motion.clear();
         self.drop_hover = false;
         self.turn_drag = None;
+        self.hover_path = None;
+        self.flow_overview = false;
+        self.flow_replay = false;
+        self.layer_roots.clear();
         self.start_scan(cx);
         cx.notify();
     }
@@ -411,9 +479,13 @@ impl LeechView {
     }
 
     fn enter_path(&mut self, path: &Path) {
-        if let Ok(relative) = path.strip_prefix(&self.root_path) {
+        // Disk paths live under the real root (data volume for
+        // This Mac); the stack keeps those paths so current()
+        // matches children, while root_path stays the display root.
+        let scan_root = crate::platform::real_root(&self.root_path);
+        if let Ok(relative) = path.strip_prefix(&scan_root) {
             let mut stack = Vec::new();
-            let mut at = self.root_path.clone();
+            let mut at = scan_root;
             for part in relative.components() {
                 at.push(part);
                 stack.push(at.clone());
@@ -492,6 +564,12 @@ impl LeechView {
                 } else {
                     format!("{} moved · {failed} failed.", size_text(moved))
                 });
+                if moved > 0
+                    && let Some(home) = crate::platform::home_dir()
+                {
+                    // The stored estimate must not outlive cleanup.
+                    clear_summary(&home);
+                }
                 this.selection.clear();
                 this.view = View::Map;
                 this.space = space_of(&this.root_path);
@@ -679,6 +757,11 @@ impl LeechView {
                 } else {
                     format!("{} moved · {failed} failed.", size_text(moved))
                 });
+                if moved > 0
+                    && let Some(home) = crate::platform::home_dir()
+                {
+                    clear_summary(&home);
+                }
                 this.space = space_of(&this.root_path);
                 this.start_scan(cx);
                 cx.notify();
@@ -689,51 +772,261 @@ impl LeechView {
         cx.notify();
     }
 
-    /// Check for updates (throttled to once a day unless forced by
-    /// the header button). Offline failure is a quiet panel, never
-    /// a blocker. Runs off the window thread.
-    fn check_updates(&mut self, force: bool, cx: &mut Context<Self>) {
-        if self.update_checking {
+    /// Whether work that defers automatic install/restart is
+    /// running (upstream Policy.busy).
+    fn update_busy(&self) -> bool {
+        self.scanning || self.busy || self.checking
+    }
+
+    /// Advance the updater policy and drive any work it starts:
+    /// an automatic check (opt-in + daily throttle) or a deferred
+    /// automatic install once idle. Manual actions call the same
+    /// spawn helpers directly.
+    fn poll_updates(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.updater.poll(UpdatePolicy {
+            automatic: self.update_auto && self.update_auto_due,
+            busy: self.update_busy(),
+        });
+        match snapshot.status {
+            UpdateState::Checking => self.spawn_update_check(cx),
+            UpdateState::Installing => self.spawn_update_install(cx),
+            _ => {}
+        }
+    }
+
+    /// Fetch the latest release off-thread into the updater.
+    /// Cancellation is real: `cancel_update` bumps the generation
+    /// and cancels the state machine, so a late result is
+    /// discarded instead of completing the check.
+    fn spawn_update_check(&mut self, cx: &mut Context<Self>) {
+        if self.update_work {
             return;
         }
-        if !force {
-            let cache = load_default_cache();
-            if !should_check(cache.last_check_unix, update_now_unix()) {
-                return;
-            }
-        }
-        self.update_checking = true;
-        self.update = Some(update_panel(&UpdateStatus::Checking, CURRENT_VERSION));
+        self.update_work = true;
+        let generation = self.update_gen;
+        let updater = self.updater.clone();
         cx.spawn(async move |this, cx| {
-            let (check, notify) = cx
+            let snapshot = cx
                 .background_spawn(async move {
-                    let result = check_latest(&SystemReleaseSource);
-                    let mut cache = load_default_cache();
-                    let notify = match &result.status {
-                        UpdateStatus::Available(release) => {
-                            should_notify(&cache, release, CURRENT_VERSION)
-                        }
-                        _ => true,
-                    };
-                    record_check(&mut cache, &result);
-                    save_default_cache(&cache);
-                    (result, notify)
+                    let exe = std::env::current_exe().unwrap_or_default();
+                    run_check(&updater, &SystemReleaseSource, &SystemRunner, &exe)
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.update_checking = false;
-                // An automatic check only banners a version not seen
-                // before; the forced button always shows the panel.
-                this.update = if force || notify {
-                    Some(update_panel(&check.status, CURRENT_VERSION))
-                } else {
-                    None
-                };
+                this.update_work = false;
+                if generation == this.update_gen {
+                    // Persist the daily throttle + seen version.
+                    let mut cache = load_default_cache();
+                    record_check(
+                        &mut cache,
+                        &crate::engine::updates::UpdateCheck {
+                            status: match snapshot.status {
+                                UpdateState::Available => snapshot
+                                    .release
+                                    .clone()
+                                    .map(crate::engine::updates::UpdateStatus::Available)
+                                    .unwrap_or(crate::engine::updates::UpdateStatus::Unknown),
+                                UpdateState::Current => {
+                                    crate::engine::updates::UpdateStatus::Current
+                                }
+                                _ => crate::engine::updates::UpdateStatus::Unknown,
+                            },
+                            checked_at_unix: update_now_unix(),
+                        },
+                    );
+                    save_default_cache(&cache);
+                    this.poll_updates(cx);
+                }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Run the provider install off-thread (Homebrew upgrade;
+    /// a Direct copy starts Installing and waits for its
+    /// provider, which this port does not have yet).
+    fn spawn_update_install(&mut self, cx: &mut Context<Self>) {
+        if self.update_work {
+            return;
+        }
+        self.update_work = true;
+        let updater = self.updater.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_spawn(async move {
+                // install() already ran via poll/manual action;
+                // install_with re-checks and refuses if not
+                // installable, so drive completion directly for
+                // the Homebrew argv through the engine helper by
+                // re-entering install_with only when still
+                // Available. In Installing state, run the upgrade
+                // argv the snapshot authorizes.
+                let snapshot = updater.snapshot();
+                if snapshot.status == UpdateState::Installing {
+                    if let (Some(kind), crate::engine::updates::Installation::Homebrew(_)) =
+                        (snapshot.homebrew_kind, snapshot.installation)
+                    {
+                        let token = match kind {
+                            crate::engine::updates::HomebrewKind::Formula => {
+                                crate::engine::updates::FORMULA
+                            }
+                            crate::engine::updates::HomebrewKind::Cask => {
+                                crate::engine::updates::CASK
+                            }
+                        };
+                        let argv = crate::engine::updates::brew_upgrade_argv(kind, token);
+                        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                        let result = match crate::engine::updates::CommandRunner::run(
+                            &SystemRunner,
+                            &refs,
+                        ) {
+                            Ok(output) if output.success() => Ok(()),
+                            _ => Err(crate::engine::updates::ErrorKind::Upgrade),
+                        };
+                        updater.complete_install(result);
+                    }
+                    // Direct: no Sparkle provider in this port;
+                    // stays Installing (panel says keep Leech open).
+                }
+            })
+            .await;
+            this.update(cx, |this, cx| {
+                this.update_work = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Open the updates panel; start a manual check unless a
+    /// result is already waiting (available/installing/restart).
+    fn open_updates(&mut self, cx: &mut Context<Self>) {
+        self.update_open = true;
+        match self.updater.snapshot().status {
+            UpdateState::Available
+            | UpdateState::Installing
+            | UpdateState::RestartRequired
+            | UpdateState::Restarting
+            | UpdateState::Checking => {}
+            _ => {
+                if self.updater.check() {
+                    self.spawn_update_check(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Cancel an in-flight check (refused while installing, by
+    /// the engine). The fetch thread's result is discarded via
+    /// the generation bump.
+    fn cancel_update(&mut self, cx: &mut Context<Self>) {
+        if self.updater.cancel() {
+            self.update_gen += 1;
+        }
+        cx.notify();
+    }
+
+    /// Panel primary action: Install or Restart, busy-gated by
+    /// the engine (install refused, restart vetoed while busy).
+    fn update_primary(&mut self, cx: &mut Context<Self>) {
+        let busy = self.update_busy();
+        let snapshot = self.updater.snapshot();
+        let panel = update_panel(&snapshot, busy);
+        if panel.command == COMMAND_INSTALL {
+            if self.updater.install(busy) {
+                self.spawn_update_install(cx);
+            }
+        } else if panel.command == COMMAND_RESTART {
+            match self.updater.restart(busy) {
+                RestartOutcome::Homebrew(request) => {
+                    // Relaunch the (upgraded) executable, then
+                    // settle the single-use quit request.
+                    let relaunched = std::env::current_exe()
+                        .ok()
+                        .and_then(|exe| {
+                            std::process::Command::new(exe)
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn()
+                                .ok()
+                        })
+                        .is_some();
+                    if request.finish_with(true, relaunched) {
+                        cx.quit();
+                    } else {
+                        self.note =
+                            Some("Leech could not restart. Reopen it manually.".to_string());
+                    }
+                }
+                RestartOutcome::Direct => {
+                    // No provider quit event in this port;
+                    // relaunch directly like Homebrew.
+                    if let Ok(exe) = std::env::current_exe()
+                        && std::process::Command::new(exe).spawn().is_ok()
+                    {
+                        cx.quit();
+                    }
+                }
+                RestartOutcome::Vetoed => {
+                    self.note = Some(
+                        "Finish the scan, worktree check or cleanup before restarting."
+                            .to_string(),
+                    );
+                }
+                RestartOutcome::NotReady | RestartOutcome::Failed(_) => {}
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opt-in checkbox: persist, tell the state machine (opting
+    /// out cancels a pending automatic check / deferred install),
+    /// and poll so opting in can start a due check.
+    fn set_update_auto(&mut self, automatic: bool, cx: &mut Context<Self>) {
+        self.update_auto = automatic;
+        if automatic {
+            self.update_auto_due = true;
+        }
+        save_default_auto_updates(automatic);
+        self.updater.set_automatic(automatic);
+        self.poll_updates(cx);
+        cx.notify();
+    }
+
+    /// Show in Menu Bar (macOS): opting in creates the support
+    /// directory the summary save is gated on, then spawns this
+    /// executable as the menu-bar helper.
+    fn show_in_menu_bar(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "macos"))]
+        {
+            cx.notify();
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(home) = crate::platform::home_dir() {
+            let _ = crate::engine::menu_summary::prepare_support_dir(&home);
+        }
+        let spawned = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                std::process::Command::new(exe)
+                    .arg("--menu-bar")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .ok()
+            })
+            .is_some();
+        self.note = Some(if spawned {
+            "Menu bar helper started.".to_string()
+        } else {
+            "Could not start the menu bar helper.".to_string()
+        });
         cx.notify();
     }
 
@@ -750,6 +1043,8 @@ impl LeechView {
     fn set_mode(&mut self, mode: MaterialMode, cx: &mut Context<Self>) {
         self.mode = mode;
         self.spread.open = mode == MaterialMode::ThreeD;
+        self.flow_overview = false;
+        self.flow_replay = false;
         self.turn_drag = None;
         cx.notify();
     }
@@ -805,22 +1100,49 @@ impl LeechView {
             }
         }
         moving |= self.spread.advance(dt);
+        // Replay clock: folds the cutaway, then reopens it with
+        // the clock reset (upstream step_flow). Paused freezes
+        // the clock and the stream with it.
+        if self.mode == MaterialMode::ThreeD || self.flow_replay {
+            if !self.flow_paused {
+                self.flow_clock += dt;
+                moving = true;
+            }
+            if self.flow_replay && self.spread.spread <= 0.0 {
+                self.flow_replay = false;
+                self.spread.open = true;
+                self.flow_clock = 0.0;
+                moving = true;
+            }
+        }
         moving
+    }
+
+    /// Replay path / Trace path (upstream Msg.Replay): leaving
+    /// overview resumes the chain, then fold + reopen.
+    fn replay_flow(&mut self, cx: &mut Context<Self>) {
+        self.flow_overview = false;
+        self.flow_replay = true;
+        self.flow_paused = false;
+        self.spread.open = false;
+        cx.notify();
     }
 
     fn build_tiles(&mut self, area: Rect) {
         self.tiles.clear();
         self.cells.clear();
+        self.layer_roots.clear();
         let Some(disk) = self.disk.clone() else {
             return;
         };
         let node = self.current(&disk);
         let scope = node.path.clone();
-        let now = now_secs();
         if self.matches_only && self.filter.active() {
             // Matches-only weights direct children by matched
             // bytes; the frame layout has no such weighting, so
             // this keeps the old flat tile list in every material.
+            self.layer_roots
+                .push((node.name.clone(), node.bytes));
             self.build_tiles_matched(&disk, node, area);
             let detail = self.paint_mode() == MaterialMode::ThreeD;
             self.apply_motion(area, detail);
@@ -829,38 +1151,109 @@ impl LeechView {
             }
             return;
         }
-        let detail = self.paint_mode() == MaterialMode::ThreeD && self.flow_detail;
-        let options = if detail {
+        let three_d = self.paint_mode() == MaterialMode::ThreeD;
+        let options = if three_d && self.flow_detail {
             FrameOptions::detail()
         } else {
             FrameOptions::default()
         };
-        let cells = layout_frames(node, area, options);
-        // Filter dimming: a cell stays lit when a matched item is
-        // inside it or it sits inside a matched item (detail mode
-        // expands cleanup items, so their contents stay lit).
-        let matched: Vec<PathBuf> = if self.filter.active() {
-            self.filter
-                .matched_items(&disk.items, &scope, &disk.root.path, now)
+        // Nav-chain layers (upstream restack): layer 0 is the
+        // shown folder; each next layer is the branch folder the
+        // stream descends into, up to three. Flat/liquid and
+        // overview keep the single shown-folder layer.
+        let mut node_path = scope;
+        for layer in 0..3 {
+            let Some(layer_node) = find_node(&disk.root, &node_path) else {
+                break;
+            };
+            let root_name = if layer_node.path == disk.root.path
+                && cfg!(target_os = "macos")
+                && self.root_path == Path::new("/")
+            {
+                "This Mac".to_string()
+            } else if layer_node.name.is_empty() {
+                crate::platform::usual_path(&layer_node.path)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                layer_node.name.clone()
+            };
+            self.layer_roots.push((root_name, layer_node.bytes));
+            let cells = layout_frames(layer_node, area, options);
+            let dim = self.cell_dimming(&disk, &layer_node.path, &cells);
+            let mut tiles = self.tiles_from_cells(&disk, &cells, dim, layer);
+            // Branch: first depth-0 real cell (largest), as
+            // upstream chooses; the stream anchors on it.
+            let branch = cells
                 .iter()
-                .map(|item| item.path.clone())
-                .collect()
+                .find(|cell| cell.depth == 0 && !cell.is_rest)
+                .map(|cell| (cell.path.clone(), cell.is_dir, cell.is_item));
+            if let Some((branch_path, _, _)) = &branch {
+                for tile in &mut tiles {
+                    tile.branch = tile.depth == 0 && tile.path() == Some(branch_path.as_path());
+                }
+            }
+            self.tiles.extend(tiles);
+            if layer == 0 && !three_d {
+                self.cells = cells;
+            }
+            if !three_d || self.flow_overview {
+                break;
+            }
+            match branch {
+                Some((branch_path, true, false)) if branch_path != node_path => {
+                    node_path = branch_path;
+                }
+                _ => break,
+            }
+        }
+        self.apply_motion(area, three_d);
+        if three_d {
+            self.extrude_tiles(area);
         } else {
-            Vec::new()
-        };
-        let mut matched_sorted = matched;
+            // Hit testing reads the cells, so keep their rects at
+            // the gliding display position, not layout rest.
+            for (cell, tile) in self.cells.iter_mut().zip(&self.tiles) {
+                cell.rect = tile.rect;
+            }
+        }
+    }
+
+    /// Filter dimming per cell: a cell stays lit when a matched
+    /// item is inside it or it sits inside a matched item.
+    fn cell_dimming(&self, disk: &Disk, scope: &Path, cells: &[FrameCell]) -> Vec<bool> {
+        if !self.filter.active() {
+            return vec![false; cells.len()];
+        }
+        let now = now_secs();
+        let mut matched_sorted: Vec<PathBuf> = self
+            .filter
+            .matched_items(&disk.items, scope, &disk.root.path, now)
+            .iter()
+            .map(|item| item.path.clone())
+            .collect();
         matched_sorted.sort();
         let matched_set: HashSet<&Path> =
             matched_sorted.iter().map(|path| path.as_path()).collect();
-        let dim: Vec<bool> = cells
+        cells
             .iter()
             .map(|cell| {
-                self.filter.active()
-                    && !cell.is_rest
-                    && !cell_has_match(&cell.path, &matched_sorted, &matched_set)
+                !cell.is_rest && !cell_has_match(&cell.path, &matched_sorted, &matched_set)
             })
-            .collect();
-        self.tiles = cells
+            .collect()
+    }
+
+    /// Tiles for one layer's frame cells. Selected means manual
+    /// or bulk-selected (the review inside-band shows both).
+    fn tiles_from_cells(
+        &self,
+        disk: &Disk,
+        cells: &[FrameCell],
+        dim: Vec<bool>,
+        layer: usize,
+    ) -> Vec<Tile> {
+        let now = now_secs();
+        cells
             .iter()
             .zip(dim)
             .map(|(cell, dim)| {
@@ -915,7 +1308,8 @@ impl LeechView {
                 };
                 Tile {
                     selected: !cell.is_rest
-                        && self.manual.iter().any(|item| item.path == cell.path),
+                        && (self.manual.iter().any(|item| item.path == cell.path)
+                            || self.selection.contains(&cell.path)),
                     rect: cell.rect,
                     label: cell.title.clone(),
                     bytes: cell.bytes,
@@ -925,7 +1319,11 @@ impl LeechView {
                     hover: if cell.is_rest {
                         format!("small files  ·  {}", size_text(cell.bytes))
                     } else {
-                        format!("{}  ·  {}", cell.path.display(), size_text(cell.bytes))
+                        format!(
+                            "{}  ·  {}",
+                            crate::platform::usual_path(&cell.path).display(),
+                            size_text(cell.bytes)
+                        )
                     },
                     depth: cell.depth,
                     is_group: cell.is_group,
@@ -949,37 +1347,30 @@ impl LeechView {
                     is_item: cell.is_item,
                     hero_title,
                     hero_detail,
+                    layer,
+                    branch: false,
+                    lit: self.hover_path.as_deref() == Some(cell.path.as_path()),
                 }
             })
-            .collect();
-        if self.paint_mode() == MaterialMode::ThreeD {
-            self.extrude_tiles(area);
-        }
-        self.cells = cells;
-        self.apply_motion(area, detail);
-        // Hit testing reads the cells, so keep their rects at the
-        // gliding display position, not the layout rest position.
-        for (cell, tile) in self.cells.iter_mut().zip(&self.tiles) {
-            cell.rect = tile.rect;
-        }
+            .collect()
     }
 
     /// Project tiles into the 3D cutaway: one layer per frame
     /// depth, root parts at the bottom, deeper cells spread above
     /// them. Bloat slabs extrude taller than dry ones.
     fn extrude_tiles(&mut self, area: Rect) {
-        // Three slabs like the reference cutaway: deeper detail
-        // frames ride the top slab instead of adding layers.
+        // Nav-chain layers: each layer is one folder's map,
+        // descending through its branch tile (upstream restack).
         let layers = self
             .tiles
             .iter()
-            .map(|tile| (tile.depth as usize).min(2) + 1)
+            .map(|tile| tile.layer + 1)
             .max()
             .unwrap_or(1);
         let ease = self.spread.ease();
         let turn = self.turn;
         for tile in &mut self.tiles {
-            let layer = (tile.depth as usize).min(2);
+            let layer = tile.layer;
             let projection = layer_projection(area, layer, layers, ease, turn);
             let base = projection.project_rect(area, tile.rect);
             let depth = (4.0 + 16.0 * tile.level) * ease;
@@ -1058,9 +1449,15 @@ impl LeechView {
             .zip(rects)
             .map(|((label, bytes, hex, target, hover, level, kind), rect)| {
                 let selected = match &target {
-                    TileTarget::Dir(path) => self.manual.iter().any(|item| &item.path == path),
-                    TileTarget::File(_, path, _, _) => {
+                    TileTarget::Dir(path) | TileTarget::File(_, path, _, _) => {
                         self.manual.iter().any(|item| &item.path == path)
+                            || self.selection.contains(path)
+                    }
+                    TileTarget::Rest => false,
+                };
+                let lit = match &target {
+                    TileTarget::Dir(path) | TileTarget::File(_, path, _, _) => {
+                        self.hover_path.as_deref() == Some(path.as_path())
                     }
                     TileTarget::Rest => false,
                 };
@@ -1094,6 +1491,9 @@ impl LeechView {
                     hero_detail: kind
                         .map(|kind| kind.label().to_string())
                         .unwrap_or_default(),
+                    layer: 0,
+                    branch: false,
+                    lit,
                 }
             })
             .collect();
@@ -1107,12 +1507,12 @@ impl LeechView {
     /// the motion, so rects stay at rest and only fade/level
     /// apply. State for tiles no longer shown is dropped.
     fn apply_motion(&mut self, area: Rect, detail: bool) {
-        let mut live: HashSet<PathBuf> = HashSet::new();
+        let mut live: HashSet<(usize, PathBuf)> = HashSet::new();
         for tile in &mut self.tiles {
             let Some(path) = tile.path().map(|path| path.to_path_buf()) else {
                 continue;
             };
-            live.insert(path.clone());
+            live.insert((tile.layer, path.clone()));
             let rest = Rect::new(
                 tile.rect.x / area.w.max(1.0),
                 tile.rect.y / area.h.max(1.0),
@@ -1121,7 +1521,7 @@ impl LeechView {
             );
             let motion = self
                 .tile_motion
-                .entry(path.clone())
+                .entry((tile.layer, path.clone()))
                 .or_insert_with(|| TileMotion::appearing(rest));
             motion.rest = rest;
             tile.seen = motion.seen;
@@ -1137,7 +1537,7 @@ impl LeechView {
             if tile.level > 0.0 || tile.kind.is_some() {
                 let liquid = self
                     .liquid_motion
-                    .entry(path)
+                    .entry((tile.layer, path))
                     .or_insert_with(|| LiquidMotion::new(tile.rect.w, tile.rect.h, tile.level));
                 liquid.goal = tile.level;
                 liquid.width = tile.rect.w.max(1.0);
@@ -1147,15 +1547,12 @@ impl LeechView {
                 tile.stir = liquid.stir;
             }
         }
-        self.tile_motion.retain(|path, _| live.contains(path));
-        self.liquid_motion.retain(|path, _| live.contains(path));
+        self.tile_motion.retain(|key, _| live.contains(key));
+        self.liquid_motion.retain(|key, _| live.contains(key));
     }
 
     fn map_offset_y(&self) -> f64 {
-        (HEADER_H
-            + TOOLBAR_H
-            + if self.show_volumes { VOLUMES_H } else { 0.0 }
-            + if self.update.is_some() { 40.0 } else { 0.0 }) as f64
+        (HEADER_H + TOOLBAR_H + if self.show_volumes { VOLUMES_H } else { 0.0 }) as f64
     }
 
     fn tile_at(&self, event_position: Point<Pixels>) -> Option<Tile> {
@@ -1222,10 +1619,12 @@ impl LeechView {
     /// Click a tile: inspect a folder/file, enter a folder on
     /// double-click (the deep end of a collapsed chain).
     fn activate_tile(&mut self, tile: Tile, click_count: usize, cx: &mut Context<Self>) {
-        if let Some(path) = tile.path().map(|path| path.to_path_buf())
-            && let Some(liquid) = self.liquid_motion.get_mut(&path)
-        {
-            liquid.splash(tile.rect.w * 0.5, 46.0);
+        if let Some(path) = tile.path().map(|path| path.to_path_buf()) {
+            for ((_, key), liquid) in self.liquid_motion.iter_mut() {
+                if *key == path {
+                    liquid.splash(tile.rect.w * 0.5, 46.0);
+                }
+            }
         }
         let now = now_secs();
         match tile.target {
@@ -1267,9 +1666,12 @@ impl LeechView {
                 return;
             }
         }
-        let hover = self.tile_at(event.position).map(|tile| tile.hover);
-        if hover != self.hover {
+        let tile = self.tile_at(event.position);
+        let hover = tile.as_ref().map(|tile| tile.hover.clone());
+        let hover_path = tile.and_then(|tile| tile.path().map(|path| path.to_path_buf()));
+        if hover != self.hover || hover_path != self.hover_path {
             self.hover = hover;
+            self.hover_path = hover_path;
             cx.notify();
         }
     }
@@ -1434,7 +1836,6 @@ impl Render for LeechView {
                 - HEADER_H
                 - TOOLBAR_H
                 - if self.show_volumes { VOLUMES_H } else { 0.0 }
-                - if self.update.is_some() { 40.0 } else { 0.0 }
                 - FOOTER_H)
                 .max(0.0) as f64,
         );
@@ -1448,6 +1849,8 @@ impl Render for LeechView {
         }
         let paint_mode = self.paint_mode();
         let tiles = self.tiles.clone();
+        let layer_roots = self.layer_roots.clone();
+        let flow_clock = self.flow_clock;
         let disk = self.disk.clone();
         let scope = disk
             .as_ref()
@@ -1491,16 +1894,23 @@ impl Render for LeechView {
             .as_ref()
             .map(|disk| self.selection.total_bytes(&disk.items))
             .unwrap_or(0);
-        let root_name = disk
-            .as_ref()
-            .map(|disk| {
-                if disk.root.name.is_empty() {
-                    disk.root.path.to_string_lossy().into_owned()
-                } else {
-                    disk.root.name.clone()
-                }
-            })
-            .unwrap_or_else(|| self.root_path.to_string_lossy().into_owned());
+        let root_name = if cfg!(target_os = "macos") && self.root_path == Path::new("/") {
+            // Display root is This Mac even though the scan walks
+            // the data volume.
+            "This Mac".to_string()
+        } else {
+            disk.as_ref()
+                .map(|disk| {
+                    if disk.root.name.is_empty() {
+                        crate::platform::usual_path(&disk.root.path)
+                            .to_string_lossy()
+                            .into_owned()
+                    } else {
+                        disk.root.name.clone()
+                    }
+                })
+                .unwrap_or_else(|| self.root_path.to_string_lossy().into_owned())
+        };
         let root_bytes = disk.as_ref().map(|disk| disk.root.bytes).unwrap_or(0);
         let scope_bytes = disk
             .as_ref()
@@ -1545,8 +1955,12 @@ impl Render for LeechView {
                         this.stack.truncate(depth);
                         this.inspect = None;
                         this.hover = None;
+                        this.hover_path = None;
                         this.page = 0;
                         this.view = View::Map;
+                        if this.mode == MaterialMode::ThreeD || this.flow_replay {
+                            this.flow_overview = true;
+                        }
                         cx.notify();
                     }))
                     .child(label)
@@ -1606,16 +2020,6 @@ impl Render for LeechView {
                     .overflow_hidden()
                     .children(crumb_elements),
             )
-            .children((!self.stack.is_empty()).then(|| {
-                button("up", "Up".to_string(), false).on_click(cx.listener(
-                    |this, _event, _window, cx| {
-                        this.stack.pop();
-                        this.inspect = None;
-                        this.hover = None;
-                        cx.notify();
-                    },
-                ))
-            }))
             .child(
                 button(
                     "volumes",
@@ -1626,6 +2030,11 @@ impl Render for LeechView {
                     },
                     self.show_volumes,
                 )
+                .w(px(76.0))
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .justify_center()
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.show_volumes = !this.show_volumes;
                     if this.show_volumes {
@@ -1644,6 +2053,11 @@ impl Render for LeechView {
                     },
                     false,
                 )
+                .w(px(if cfg!(target_os = "macos") { 76.0 } else { 52.0 }))
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .justify_center()
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     if cfg!(target_os = "macos") {
                         this.set_root(PathBuf::from("/"), cx);
@@ -1653,30 +2067,17 @@ impl Render for LeechView {
                 })),
             )
             .child(
-                button("open-folder", "Folder…".to_string(), false).on_click(cx.listener(
-                    |this, _event, _window, cx| {
-                        this.pick_folder(cx);
-                    },
-                )),
-            )
-            .child(
-                button(
-                    "cleanup-toggle",
-                    if in_cleanup {
-                        "Map".to_string()
-                    } else {
-                        "Cleanup".to_string()
-                    },
-                    in_cleanup,
-                )
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.view = if this.view == View::Map {
-                        View::Cleanup
-                    } else {
-                        View::Map
-                    };
-                    cx.notify();
-                })),
+                button("open-folder", "Folder…".to_string(), false)
+                    .w(px(70.0))
+                    .h(px(26.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(cx.listener(
+                        |this, _event, _window, cx| {
+                            this.pick_folder(cx);
+                        },
+                    )),
             )
             .child(
                 button(
@@ -1685,7 +2086,9 @@ impl Render for LeechView {
                     paint_mode != MaterialMode::ThreeD,
                 )
                 .w(px(52.0))
+                .h(px(26.0))
                 .flex()
+                .items_center()
                 .justify_center()
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.set_mode(MaterialMode::Liquid, cx);
@@ -1698,7 +2101,9 @@ impl Render for LeechView {
                     paint_mode == MaterialMode::ThreeD,
                 )
                 .w(px(60.0))
+                .h(px(26.0))
                 .flex()
+                .items_center()
                 .justify_center()
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.set_mode(MaterialMode::ThreeD, cx);
@@ -1715,7 +2120,9 @@ impl Render for LeechView {
                     false,
                 )
                 .w(px(72.0))
+                .h(px(26.0))
                 .flex()
+                .items_center()
                 .justify_center()
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.start_scan(cx);
@@ -1785,17 +2192,19 @@ impl Render for LeechView {
             .child(div().flex_1())
             .child(
                 div()
+                    .w(px(190.0))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1()
-                    .p_1()
-                    .rounded_lg()
+                    .p(px(3.0))
+                    .rounded(px(8.0))
                     .bg(rgb(SOLID_HEX))
                     .child(
                         button("all-files", "All files".to_string(), !self.matches_only)
                             .w(px(80.0))
+                            .h(px(26.0))
                             .flex()
+                            .items_center()
                             .justify_center()
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.matches_only = false;
@@ -1809,7 +2218,9 @@ impl Render for LeechView {
                             self.matches_only,
                         )
                         .w(px(104.0))
+                        .h(px(26.0))
                         .flex()
+                        .items_center()
                         .justify_center()
                         .on_click(cx.listener(
                             |this, _event, _window, cx| {
@@ -1858,55 +2269,189 @@ impl Render for LeechView {
                 .children(buttons)
         });
 
-        let update_banner = self.update.clone().map(|panel| {
-            let update_checking = self.update_checking;
+        // Updates panel overlay (replaces the old banner):
+        // heading/detail/notes from the engine panel, Install or
+        // Restart primary, Cancel while checking, opt-in box.
+        let update_snapshot = self.updater.snapshot();
+        let update_busy = self.update_busy();
+        let update_overlay: Option<AnyElement> = self.update_open.then(|| {
+            let panel = update_panel(&update_snapshot, update_busy);
+            let checking = update_snapshot.status == UpdateState::Checking;
             let url = panel.url.clone();
+            let primary = if panel.command == COMMAND_INSTALL {
+                Some("Install Update")
+            } else if panel.command == COMMAND_RESTART {
+                Some("Restart")
+            } else {
+                None
+            };
+            let show_opt_in = panel.can_opt_in || self.update_auto;
+            let auto = self.update_auto;
             div()
-                .h(px(40.0))
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
                 .flex()
-                .flex_row()
                 .items_center()
-                .gap_3()
-                .px_3()
-                .rounded_lg()
-                .bg(rgb(0x2a0d12))
-                .child(div().text_size(px(13.0)).child(panel.heading.clone()))
+                .justify_center()
+                .bg(with_alpha(rgb(BG_HEX).into(), 0.72))
                 .child(
                     div()
-                        .flex_1()
-                        .text_size(px(12.0))
-                        .text_color(bone(0.8))
-                        .truncate()
-                        .child(panel.detail.clone()),
-                )
-                .children((!url.is_empty()).then(|| {
-                    button("update-open", "View release".to_string(), false).on_click(cx.listener(
-                        move |_this, _event, _window, _cx| {
-                            let url = url.clone();
-                            std::thread::spawn(move || {
-                                crate::platform::open_path(std::path::Path::new(&url));
-                            });
-                        },
-                    ))
-                }))
-                .child(
-                    button(
-                        "update-dismiss",
-                        if update_checking {
-                            "Cancel".to_string()
-                        } else {
-                            "Dismiss".to_string()
-                        },
-                        false,
-                    )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.update = if update_checking {
-                            Some(update_panel(&UpdateStatus::Cancelled, CURRENT_VERSION))
-                        } else {
-                            None
-                        };
-                        cx.notify();
-                    })),
+                        .w(px(450.0))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .p(px(22.0))
+                        .rounded(px(16.0))
+                        .bg(rgb(0x201a1d))
+                        .border_1()
+                        .border_color(rgb(TUBE_BORDER_HEX))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div().w(px(34.0)).h(px(39.0)).child(
+                                        canvas(
+                                            |_bounds, _window, _cx| {},
+                                            move |bounds, _state, window, _cx| {
+                                                paint_drop_logo(bounds, None, window);
+                                            },
+                                        )
+                                        .size_full(),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(19.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(panel.heading.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(bone(0.88))
+                                .child(panel.detail.clone()),
+                        )
+                        .children((!panel.notes.is_empty()).then(|| {
+                            div()
+                                .id("update-notes")
+                                .h(px(155.0))
+                                .overflow_y_scroll()
+                                .p(px(10.0))
+                                .rounded(px(12.0))
+                                .bg(rgb(0x161013))
+                                .text_size(px(13.0))
+                                .text_color(bone(0.9))
+                                .child(panel.notes.clone())
+                                .into_any_element()
+                        }))
+                        .children(show_opt_in.then(|| {
+                            div()
+                                .id("update-auto")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    this.set_update_auto(!auto, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(3.0))
+                                        .border_1()
+                                        .border_color(bone(0.7))
+                                        .bg(rgb(if auto { FRESH_HEX } else { SOLID_HEX }))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(if auto { "✓" } else { "" }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(bone(0.92))
+                                        .child("Automatically install updates when Leech is idle"),
+                                )
+                                .into_any_element()
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .children((!url.is_empty()).then(|| {
+                                    button(
+                                        "update-open",
+                                        "View on GitHub ↗".to_string(),
+                                        false,
+                                    )
+                                    .h(px(34.0))
+                                    .flex()
+                                    .items_center()
+                                    .on_click(cx.listener(
+                                        move |_this, _event, _window, _cx| {
+                                            let url = url.clone();
+                                            std::thread::spawn(move || {
+                                                crate::platform::open_path(
+                                                    std::path::Path::new(&url),
+                                                );
+                                            });
+                                        },
+                                    ))
+                                    .into_any_element()
+                                }))
+                                .children(primary.map(|label| {
+                                    div()
+                                        .id("update-primary")
+                                        .h(px(34.0))
+                                        .px_4()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(8.0))
+                                        .bg(rgb(FRESH_HEX))
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(0xec2a40)))
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.update_primary(cx);
+                                        }))
+                                        .child(label.to_string())
+                                        .into_any_element()
+                                }))
+                                .children(checking.then(|| {
+                                    button("update-cancel", "Cancel".to_string(), false)
+                                        .h(px(34.0))
+                                        .flex()
+                                        .items_center()
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.cancel_update(cx);
+                                        }))
+                                        .into_any_element()
+                                }))
+                                .child(div().flex_1())
+                                .child(
+                                    button("update-close", "Close".to_string(), false)
+                                        .h(px(34.0))
+                                        .flex()
+                                        .items_center()
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.update_open = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
                 )
                 .into_any_element()
         });
@@ -1960,7 +2505,15 @@ impl Render for LeechView {
                 canvas(
                     |_bounds, _window, _cx| {},
                     move |bounds, _state, window, cx| {
-                        paint_tiles(&tiles, paint_mode, bounds, window, cx);
+                        paint_tiles(
+                            &tiles,
+                            &layer_roots,
+                            flow_clock,
+                            paint_mode,
+                            bounds,
+                            window,
+                            cx,
+                        );
                     },
                 )
                 .size_full(),
@@ -1976,16 +2529,15 @@ impl Render for LeechView {
                     .into_any_element()
             }));
 
-        // Footer: hint left, files-in-seconds right; 3D pills wired
-        // to the detail / 1 GB+ toggles (no fake Replay/Pause: the
-        // cutaway has no replay clock to pause).
+        // Footer: hint left, files-in-seconds right; 3D controls
+        // (Replay/Pause/File detail/1 GB+) drive the replay clock.
         let hint = self
             .note
             .clone()
             .or_else(|| self.hover.clone())
             .unwrap_or_else(|| {
                 if paint_mode == MaterialMode::ThreeD {
-                    "Drag to turn  ·  Click to open  ·  Compare sizes within each layer".to_string()
+                    "Drag to turn · Click to select".to_string()
                 } else if self.filter.trees {
                     "Worktree sizes include source files. Review each one.".to_string()
                 } else if self.matches_only {
@@ -2013,27 +2565,77 @@ impl Render for LeechView {
             .flex()
             .flex_row()
             .items_center()
-            .gap_3()
+            .gap(px(10.0))
             .children(
                 (paint_mode == MaterialMode::ThreeD && !in_cleanup).then(|| {
+                    // Upstream foot: Replay/Trace, Pause/Resume,
+                    // File detail, 1 GB+ at fixed widths.
                     div()
                         .flex()
                         .flex_row()
-                        .gap_2()
+                        .gap(px(10.0))
+                        .child(
+                            button(
+                                "flow-replay",
+                                if self.flow_overview {
+                                    "Trace path".to_string()
+                                } else {
+                                    "Replay path".to_string()
+                                },
+                                false,
+                            )
+                            .w(px(86.0))
+                            .h(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.replay_flow(cx);
+                            })),
+                        )
+                        .child(
+                            button(
+                                "flow-pause",
+                                if self.flow_paused {
+                                    "Resume".to_string()
+                                } else {
+                                    "Pause".to_string()
+                                },
+                                self.flow_paused,
+                            )
+                            .w(px(64.0))
+                            .h(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.flow_paused = !this.flow_paused;
+                                cx.notify();
+                            })),
+                        )
                         .child(
                             button("flow-detail", "File detail".to_string(), self.flow_detail)
+                                .w(px(80.0))
+                                .h(px(26.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.flow_detail = !this.flow_detail;
                                     cx.notify();
                                 })),
                         )
                         .child(
-                            button("flow-large", "1 GB+".to_string(), self.flow_large).on_click(
-                                cx.listener(|this, _event, _window, cx| {
+                            button("flow-large", "1 GB+".to_string(), self.flow_large)
+                                .w(px(56.0))
+                                .h(px(26.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.flow_large = !this.flow_large;
                                     cx.notify();
-                                }),
-                            ),
+                                })),
                         )
                         .into_any_element()
                 }),
@@ -2046,18 +2648,33 @@ impl Render for LeechView {
                     .text_color(bone(0.6))
                     .child(hint),
             )
+            .children(cfg!(target_os = "macos").then(|| {
+                button("menu-bar", "Show in Menu Bar".to_string(), false)
+                    .h(px(26.0))
+                    .flex()
+                    .items_center()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.show_in_menu_bar(cx);
+                    }))
+                    .into_any_element()
+            }))
             .child(
                 button(
                     "updates",
-                    if self.update_checking {
+                    if update_snapshot.status == UpdateState::Checking {
                         "Checking…".to_string()
                     } else {
                         "Updates".to_string()
                     },
-                    self.update.is_some(),
+                    self.update_open
+                        || update_snapshot.status == UpdateState::Available
+                        || update_snapshot.status == UpdateState::RestartRequired,
                 )
+                .h(px(26.0))
+                .flex()
+                .items_center()
                 .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.check_updates(true, cx);
+                    this.open_updates(cx);
                 })),
             )
             .child(
@@ -2143,7 +2760,11 @@ impl Render for LeechView {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis_start()
-                        .child(inspect.path.to_string_lossy().into_owned()),
+                        .child(
+                            crate::platform::usual_path(&inspect.path)
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
                 )
                 .child(
                     div()
@@ -2575,7 +3196,7 @@ impl Render for LeechView {
             .map(|(_, bytes, _)| *bytes)
             .unwrap_or(1)
             .max(1);
-        let inner_w = SIDEBAR_W - 40.0;
+        let inner_w = SIDEBAR_W - 44.0; // 296: pad 22 each side
         let category_rows: Vec<AnyElement> = kinds
             .iter()
             .map(|(kind, bytes, count)| {
@@ -2595,7 +3216,7 @@ impl Render for LeechView {
                     .id(("category", kind.index()))
                     .relative()
                     .h(px(29.0))
-                    .rounded_lg()
+                    .rounded(px(7.0))
                     .bg(rgb(SOLID_HEX))
                     .border_1()
                     .border_color(bone(if selected { 0.8 } else { 0.0 }))
@@ -2608,6 +3229,8 @@ impl Render for LeechView {
                         cx.notify();
                     }))
                     .child(
+                        // Liquid bar: depth gradient, bright skin
+                        // strip on the surface, lit leading edge.
                         div()
                             .absolute()
                             .left_0()
@@ -2617,7 +3240,28 @@ impl Render for LeechView {
                             .bg(gradient_h(
                                 with_alpha(rgb(CATEGORY_FROM_HEX).into(), dim),
                                 with_alpha(rgb(CATEGORY_TO_HEX).into(), dim),
-                            )),
+                            ))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .h(px(3.0))
+                                    .w(px(bar_w))
+                                    .bg(gradient_h(
+                                        with_alpha(rgb(0xff8a7a).into(), 0.10 * dim),
+                                        with_alpha(rgb(0xff8a7a).into(), 0.42 * dim),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right_0()
+                                    .top_0()
+                                    .h(px(29.0))
+                                    .w(px(2.0))
+                                    .bg(with_alpha(rgb(0xff4654).into(), 0.85 * dim)),
+                            ),
                     )
                     .child(
                         div()
@@ -2625,8 +3269,8 @@ impl Render for LeechView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_2()
-                            .px_3()
+                            .gap(px(7.0))
+                            .px(px(10.0))
                             .h(px(29.0))
                             .child(
                                 div()
@@ -2765,8 +3409,8 @@ impl Render for LeechView {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .px_5()
-                .py_4()
+                .px(px(22.0))
+                .py(px(18.0))
                 .child(
                     div()
                         .text_size(px(21.0))
@@ -2868,8 +3512,8 @@ impl Render for LeechView {
                 .w(px(SIDEBAR_W))
                 .flex()
                 .flex_col()
-                .px_5()
-                .py_4()
+                .px(px(22.0))
+                .py(px(18.0))
                 .child(
                     div()
                         .flex()
@@ -2918,11 +3562,11 @@ impl Render for LeechView {
                 )
                 .child(
                     div()
-                        .mt_2()
+                        .mt(px(8.0))
                         .h(px(12.0))
                         .flex()
                         .flex_row()
-                        .rounded_full()
+                        .rounded(px(6.0))
                         .bg(rgb(SOLID_HEX))
                         .border_1()
                         .border_color(rgb(TUBE_BORDER_HEX))
@@ -2932,8 +3576,8 @@ impl Render for LeechView {
                 )
                 .child(
                     div()
-                        .mt_2()
-                        .text_size(px(12.0))
+                        .mt(px(7.0))
+                        .text_size(px(12.5))
                         .text_color(bone(0.62))
                         .truncate()
                         .child(tube_caption),
@@ -2949,13 +3593,13 @@ impl Render for LeechView {
                 }))
                 .child(
                     div()
-                        .mt_3()
+                        .mt(px(14.0))
                         .flex()
                         .flex_row()
-                        .gap_1()
+                        .gap(px(5.0))
                         .child(
                             button("source-cleanup", "Cleanup".to_string(), !self.filter.trees)
-                                .flex_1()
+                                .w(px((inner_w - 5.0) * 0.5))
                                 .h(px(28.0))
                                 .flex()
                                 .items_center()
@@ -2981,7 +3625,7 @@ impl Render for LeechView {
                                 ),
                                 self.filter.trees,
                             )
-                            .flex_1()
+                            .w(px((inner_w - 5.0) * 0.5))
                             .h(px(28.0))
                             .flex()
                             .items_center()
@@ -2999,7 +3643,7 @@ impl Render for LeechView {
                 )
                 .child(
                     div()
-                        .mt_3()
+                        .mt(px(10.0))
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(bone(0.82))
@@ -3014,7 +3658,7 @@ impl Render for LeechView {
                 ))
                 .child(
                     div()
-                        .mt_2()
+                        .mt(px(10.0))
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(bone(0.82))
@@ -3029,7 +3673,7 @@ impl Render for LeechView {
                 ))
                 .children((!self.filter.trees).then(|| {
                     div()
-                        .mt_3()
+                        .mt(px(10.0))
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -3309,7 +3953,6 @@ impl Render for LeechView {
             .child(header)
             .child(toolbar)
             .children(volumes_row)
-            .children(update_banner)
             .child(if in_cleanup {
                 cleanup_list
             } else {
@@ -3322,7 +3965,18 @@ impl Render for LeechView {
             .size_full()
             .flex()
             .flex_row()
-            .font_family(SANS_FAMILY)
+            // Root font carries the Bengali fallback so folder
+            // names in Bengali shape instead of .notdef; serif
+            // overrides keep the fallback chain.
+            .font(Font {
+                family: SANS_FAMILY.into(),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::from_fonts(vec![
+                    crate::fonts::BENGALI_FAMILY.to_string(),
+                ])),
+                weight: FontWeight::default(),
+                style: FontStyle::default(),
+            })
             .bg(rgb(BG_HEX))
             .text_color(rgb(BONE_HEX))
             .track_focus(&self.focus_handle)
@@ -3391,6 +4045,7 @@ impl Render for LeechView {
                     )
                     .into_any_element()
             }))
+            .children(update_overlay)
     }
 }
 
@@ -3408,9 +4063,19 @@ fn segmented(
         .enumerate()
         .map(|(index, label)| {
             let active = index == selected;
+            // Upstream widths: (296-6)/5 each, size "100 MB"
+            // +12 and the rest -3 so the label fits.
+            let cell_w = (296.0 - 6.0) / 5.0
+                + if !is_size {
+                    0.0
+                } else if index == 2 {
+                    12.0
+                } else {
+                    -3.0
+                };
             div()
                 .id((id, index))
-                .flex_1()
+                .w(px(cell_w))
                 .h(px(25.0))
                 .flex()
                 .items_center()
@@ -3442,11 +4107,11 @@ fn segmented(
         })
         .collect();
     div()
-        .mt_1()
+        .mt(px(5.0))
         .flex()
         .flex_row()
-        .p_1()
-        .rounded_lg()
+        .p(px(3.0))
+        .rounded(px(9.0))
         .bg(rgb(SOLID_HEX))
         .children(cells)
 }
@@ -3543,15 +4208,45 @@ fn paint_text_styled(
     serif: bool,
     semibold: bool,
 ) {
+    paint_text_weighted(
+        window,
+        cx,
+        position,
+        text,
+        font_px,
+        color,
+        serif,
+        if semibold {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::default()
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_text_weighted(
+    window: &mut Window,
+    cx: &mut App,
+    position: Point<Pixels>,
+    text: &str,
+    font_px: f32,
+    color: Hsla,
+    serif: bool,
+    weight: FontWeight,
+) {
     if text.is_empty() {
         return;
     }
     let shared: SharedString = text.to_string().into();
     let mut font = window.text_style().font();
     font.family = if serif { SERIF_FAMILY } else { SANS_FAMILY }.into();
-    if semibold {
-        font.weight = FontWeight::SEMIBOLD;
+    if font.fallbacks.is_none() {
+        font.fallbacks = Some(FontFallbacks::from_fonts(vec![
+            crate::fonts::BENGALI_FAMILY.to_string(),
+        ]));
     }
+    font.weight = weight;
     let run = TextRun {
         len: shared.len(),
         font,
@@ -3685,15 +4380,25 @@ fn paint_drop_logo(bounds: Bounds<Pixels>, level: Option<f64>, window: &mut Wind
         with_alpha(rgb(0xff7a6a).into(), 0.45),
         true,
     );
-    // Specular highlight on the belly.
-    let highlight = Bounds {
-        origin: origin + point(px((width * 0.26) as f32), px((height * 0.56) as f32)),
-        size: size(px((width * 0.20) as f32), px((height * 0.20) as f32)),
-    };
-    window.paint_quad(
-        fill(highlight, with_alpha(rgb(0xffffff).into(), 0.28))
-            .corner_radii(px((width * 0.10) as f32)),
-    );
+    // Marble veins inside the drop (no specular disc: it read
+    // as a grey blob at logo size).
+    for (seed, alpha) in [(7u64, 0.20f32), (19, 0.13)] {
+        let line = vein_polyline(seed, width * 0.72, height * 0.62, 0);
+        let points: Vec<MatPoint> = line
+            .into_iter()
+            .map(|point| {
+                MatPoint::new(width * 0.14 + point.x, height * 0.30 + point.y)
+            })
+            .collect();
+        paint_polyline(
+            window,
+            origin,
+            &points,
+            (width * 0.02).clamp(0.7, 1.8) as f32,
+            with_alpha(rgb(0xffc9c4).into(), alpha),
+            false,
+        );
+    }
 }
 
 /// Marble vein strokes across a tile: seeded wandering polylines
@@ -3707,7 +4412,11 @@ fn paint_veins(
     seed: u64,
     strength: f32,
     alpha: f32,
+    lit: bool,
 ) {
+    // Hover vein lighting: brighter, wider veins on the tile
+    // under the pointer (approximation of the shader light).
+    let strength = if lit { strength * 1.9 } else { strength };
     if rect.w < 36.0 || rect.h < 28.0 {
         return;
     }
@@ -3728,7 +4437,7 @@ fn paint_veins(
             (mid.y - rect.y) as f32,
             (rect.w.min(rect.h) as f32 * 0.55).clamp(36.0, 110.0),
         );
-        let width = 0.8 + crest * 1.6;
+        let width = 0.8 + crest * 1.6 + if lit { 0.8 } else { 0.0 };
         paint_polyline(
             window,
             origin,
@@ -3781,13 +4490,17 @@ fn paint_label(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mut
         return;
     }
     if tile.rect.w > 46.0 && tile.rect.h > 22.0 {
-        let size = if tile.rect.w > 140.0 && tile.rect.h > 80.0 {
+        // Leaf labels are medium (group heads semibold), sized
+        // 12.5 outer / 13 large inner / 11 small (upstream).
+        let size = if tile.depth == 0 {
+            12.5
+        } else if tile.rect.w > 140.0 && tile.rect.h > 80.0 {
             13.0
         } else {
             11.0
         };
         let max_chars = (tile.rect.w / 7.0) as usize;
-        paint_text_styled(
+        paint_text_weighted(
             window,
             cx,
             origin + point(px(tile.rect.x as f32 + 7.0), px(tile.rect.y as f32 + 5.0)),
@@ -3795,7 +4508,7 @@ fn paint_label(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mut
             size,
             with_alpha(rgb(BONE_HEX).into(), tile.alpha),
             false,
-            true,
+            FontWeight::MEDIUM,
         );
         if tile.rect.h > 40.0 {
             paint_text(
@@ -3946,7 +4659,7 @@ fn paint_vessel(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mu
             ),
         );
         // Marble veins over the liquid, brighter than dry glass.
-        paint_veins(window, origin, rect, seed, 0.55, tile.alpha);
+        paint_veins(window, origin, rect, seed, 0.55, tile.alpha, tile.lit);
         // Skin strip: the far surface band, one lip above the front.
         let mut skin: Vec<MatPoint> = surface
             .iter()
@@ -3979,17 +4692,23 @@ fn paint_vessel(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mu
             origin,
             &rect_corners(rect),
             2.0,
-            with_alpha(rgb(FRESH_HEX).into(), 0.55 * tile.alpha),
+            with_alpha(
+                rgb(FRESH_HEX).into(),
+                if tile.lit { 0.95 } else { 0.55 } * tile.alpha,
+            ),
             true,
         );
     } else {
-        paint_veins(window, origin, rect, seed, 0.34, tile.alpha);
+        paint_veins(window, origin, rect, seed, 0.34, tile.alpha, tile.lit);
         paint_polyline(
             window,
             origin,
             &rect_corners(rect),
-            1.0,
-            with_alpha(rgb(BONE_HEX).into(), 0.16 * tile.alpha),
+            if tile.lit { 1.6 } else { 1.0 },
+            with_alpha(
+                rgb(BONE_HEX).into(),
+                if tile.lit { 0.45 } else { 0.16 } * tile.alpha,
+            ),
             true,
         );
     }
@@ -3999,7 +4718,14 @@ fn paint_vessel(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mu
 /// The 3D cutaway: three isometric slabs (detail frames per
 /// layer), red branch region, dark grey rest, vein tube between
 /// layer anchors with glow, LEVEL gutter labels, dark chips.
-fn paint_tiles_3d(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+fn paint_tiles_3d(
+    tiles: &[Tile],
+    roots: &[(String, u64)],
+    clock: f64,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let origin: Point<Pixels> = bounds.origin;
     let map = Rect::new(
         0.0,
@@ -4007,17 +4733,14 @@ fn paint_tiles_3d(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, c
         f32::from(bounds.size.width) as f64,
         f32::from(bounds.size.height) as f64,
     );
-    let layers = tiles
-        .iter()
-        .map(|tile| (tile.depth as usize).min(2) + 1)
-        .max()
-        .unwrap_or(0);
-    // Anchor per layer: centre of its largest wet depth-0 tile.
+    let layers = tiles.iter().map(|tile| tile.layer + 1).max().unwrap_or(0);
+    // Anchor per layer: centre of its branch tile (the folder
+    // the next layer descends into).
     let mut anchors: Vec<MatPoint> = Vec::new();
     for layer in 0..layers {
         for tile in tiles
             .iter()
-            .filter(|tile| (tile.depth as usize).min(2) == layer)
+            .filter(|tile| tile.layer == layer)
         {
             let Some(faces) = tile.faces else {
                 continue;
@@ -4035,7 +4758,7 @@ fn paint_tiles_3d(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, c
         }
         for tile in tiles
             .iter()
-            .filter(|tile| (tile.depth as usize).min(2) == layer)
+            .filter(|tile| tile.layer == layer)
         {
             let Some(faces) = tile.faces else {
                 continue;
@@ -4083,7 +4806,7 @@ fn paint_tiles_3d(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, c
                         1.1,
                         with_alpha(
                             rgb(if wet { 0xff8a7a } else { BONE_HEX }).into(),
-                            tile.alpha * if wet { 0.40 } else { 0.16 },
+                            tile.alpha * if tile.lit { 0.75 } else if wet { 0.40 } else { 0.16 },
                         ),
                         false,
                     );
@@ -4102,7 +4825,7 @@ fn paint_tiles_3d(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, c
                     window,
                     origin,
                     &faces.roof,
-                    2.0,
+                    2.25,
                     with_alpha(rgb(BONE_HEX).into(), tile.alpha),
                     true,
                 );
@@ -4111,11 +4834,7 @@ fn paint_tiles_3d(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, c
         // LEVEL label in the left gutter + anchor for the tube.
         let target = layer_target(map, layer, layers.max(1));
         let label_y = target.y + target.h / 2.0 - 30.0;
-        let layer_tiles: Vec<&Tile> = tiles
-            .iter()
-            .filter(|tile| tile.depth as usize == layer)
-            .collect();
-        if let Some(largest) = layer_tiles.iter().max_by_key(|tile| tile.bytes) {
+        if let Some((root_name, root_bytes)) = roots.get(layer) {
             paint_text_styled(
                 window,
                 cx,
@@ -4130,7 +4849,7 @@ fn paint_tiles_3d(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, c
                 window,
                 cx,
                 origin + point(px(4.0), px(label_y as f32 + 18.0)),
-                &truncate_to(&largest.label, 14),
+                &truncate_to(root_name, 14),
                 14.0,
                 rgb(BONE_HEX).into(),
                 false,
@@ -4140,19 +4859,18 @@ fn paint_tiles_3d(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, c
                 window,
                 cx,
                 origin + point(px(4.0), px(label_y as f32 + 39.0)),
-                &size_text(largest.bytes),
+                &size_text(*root_bytes),
                 12.0,
                 rgb(0xcaa7ac).into(),
             );
         }
         if let Some(anchor_tile) = tiles
             .iter()
-            .filter(|tile| tile.depth as usize == layer && (tile.is_item || tile.level > 0.5))
-            .max_by_key(|tile| tile.bytes)
+            .find(|tile| tile.layer == layer && tile.branch)
             .or_else(|| {
                 tiles
                     .iter()
-                    .filter(|tile| tile.depth as usize == layer)
+                    .filter(|tile| tile.layer == layer && tile.depth == 0)
                     .max_by_key(|tile| tile.bytes)
             })
             && let Some(faces) = anchor_tile.faces
@@ -4164,7 +4882,7 @@ fn paint_tiles_3d(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, c
             anchors.push(center);
         }
         // Dark label chips on large depth-0 tiles.
-        for tile in tiles.iter().filter(|tile| tile.depth as usize == layer) {
+        for tile in tiles.iter().filter(|tile| tile.layer == layer && tile.depth == 0) {
             let Some(faces) = tile.faces else {
                 continue;
             };
@@ -4184,7 +4902,10 @@ fn paint_tiles_3d(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, c
             window.paint_quad(
                 fill(
                     bounds_of(origin, chip, 0.0),
-                    with_alpha(rgb(BG_HEX).into(), 0.91 * tile.alpha),
+                    with_alpha(
+                        rgb(if tile.branch { 0x28030b } else { BG_HEX }).into(),
+                        0.91 * tile.alpha,
+                    ),
                 )
                 .corner_radii(px(5.0)),
             );
@@ -4208,44 +4929,68 @@ fn paint_tiles_3d(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, c
             );
         }
     }
-    // Vein tube between anchors: glow, core, nodes, funnel.
+    // Stream between anchors: tapered ribbon (wide at the
+    // source layer, narrow at the top), glowing core, and a
+    // highlight travelling with the replay clock.
     if anchors.len() > 1 {
         let path = vein_path(&anchors);
-        paint_polyline(
-            window,
-            origin,
-            &path,
-            11.0,
-            with_alpha(rgb(FRESH_HEX).into(), 0.16),
-            false,
-        );
-        paint_polyline(
-            window,
-            origin,
-            &path,
-            6.0,
-            with_alpha(rgb(FRESH_HEX).into(), 0.35),
-            false,
-        );
-        paint_polyline(
-            window,
-            origin,
-            &path,
-            2.6,
-            with_alpha(rgb(0xff4654).into(), 0.95),
-            false,
-        );
-        for (index, node_point) in path.iter().enumerate() {
-            if index % 7 == 3 {
-                let node = Bounds {
-                    origin: origin
-                        + point(px(node_point.x as f32 - 2.6), px(node_point.y as f32 - 2.6)),
-                    size: size(px(5.2), px(5.2)),
-                };
-                window.paint_quad(
-                    fill(node, with_alpha(rgb(0xff8a7a).into(), 0.9)).corner_radii(px(2.6)),
-                );
-            }
+        if path.len() > 1 {
+            let ribbon = |half_start: f64, half_end: f64| -> Vec<MatPoint> {
+                let mut left: Vec<MatPoint> = Vec::new();
+                let mut right: Vec<MatPoint> = Vec::new();
+                for (index, point) in path.iter().enumerate() {
+                    let t = index as f64 / (path.len() - 1) as f64;
+                    let half = half_start + (half_end - half_start) * t;
+                    let next = path[(index + 1).min(path.len() - 1)];
+                    let prev = path[index.saturating_sub(1)];
+                    let (dx, dy) = (next.x - prev.x, next.y - prev.y);
+                    let len = (dx * dx + dy * dy).sqrt().max(0.001);
+                    let (nx, ny) = (-dy / len, dx / len);
+                    left.push(MatPoint::new(point.x + nx * half, point.y + ny * half));
+                    right.push(MatPoint::new(point.x - nx * half, point.y - ny * half));
+                }
+                left.extend(right.into_iter().rev());
+                left
+            };
+            paint_polygon(
+                window,
+                origin,
+                &ribbon(11.0, 3.5),
+                with_alpha(rgb(FRESH_HEX).into(), 0.16).into(),
+            );
+            paint_polygon(
+                window,
+                origin,
+                &ribbon(6.0, 2.0),
+                gradient(
+                    with_alpha(rgb(0xff4654).into(), 0.85),
+                    with_alpha(rgb(FRESH_HEX).into(), 0.55),
+                ),
+            );
+            paint_polyline(
+                window,
+                origin,
+                &path,
+                1.6,
+                with_alpha(rgb(0xffc9c4).into(), 0.8),
+                false,
+            );
+            // Travelling highlight: position cycles with clock.
+            let phase = (clock * 0.22).rem_euclid(1.0);
+            let at = phase * (path.len() - 1) as f64;
+            let index = (at.floor() as usize).min(path.len() - 2);
+            let frac = at - index as f64;
+            let glow = MatPoint::new(
+                path[index].x + (path[index + 1].x - path[index].x) * frac,
+                path[index].y + (path[index + 1].y - path[index].y) * frac,
+            );
+            let node = Bounds {
+                origin: origin + point(px(glow.x as f32 - 4.0), px(glow.y as f32 - 4.0)),
+                size: size(px(8.0), px(8.0)),
+            };
+            window.paint_quad(
+                fill(node, with_alpha(rgb(0xff8a7a).into(), 0.9)).corner_radii(px(4.0)),
+            );
         }
         if let Some(top) = anchors.last() {
             let funnel = Bounds {
@@ -4258,9 +5003,10 @@ fn paint_tiles_3d(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, c
         }
     }
 }
-
 fn paint_tiles(
     tiles: &[Tile],
+    roots: &[(String, u64)],
+    clock: f64,
     mode: MaterialMode,
     bounds: Bounds<Pixels>,
     window: &mut Window,
@@ -4268,7 +5014,7 @@ fn paint_tiles(
 ) {
     let origin: Point<Pixels> = bounds.origin;
     if mode == MaterialMode::ThreeD {
-        paint_tiles_3d(tiles, bounds, window, cx);
+        paint_tiles_3d(tiles, roots, clock, bounds, window, cx);
         return;
     }
     // Halo pass under strongly wet tiles.
@@ -4293,21 +5039,30 @@ fn paint_tiles(
         if tile.rect.w <= 0.0 || tile.rect.h <= 0.0 {
             continue;
         }
-        if tile.selected {
-            window.paint_quad(
-                fill(
-                    bounds_of(origin, tile.rect, -1.5),
-                    with_alpha(rgb(BONE_HEX).into(), tile.alpha),
-                )
-                .corner_radii(px(10.0)),
-            );
-        }
         if tile.is_group {
             paint_frame(tile, origin, window, cx);
         } else {
             // Flat and Liquid both paint the marble vessel; the
             // upstream flat map is the liquid material.
             paint_vessel(tile, origin, window, cx);
+        }
+        if tile.selected {
+            // Selected band inside the tile edge, 2.25pt bone
+            // (upstream liquid shader band), bulk + manual alike.
+            let band = Rect::new(
+                tile.rect.x + 1.125,
+                tile.rect.y + 1.125,
+                (tile.rect.w - 2.25).max(0.0),
+                (tile.rect.h - 2.25).max(0.0),
+            );
+            paint_polyline(
+                window,
+                origin,
+                &rect_corners(band),
+                2.25,
+                with_alpha(rgb(BONE_HEX).into(), tile.alpha),
+                true,
+            );
         }
     }
 }

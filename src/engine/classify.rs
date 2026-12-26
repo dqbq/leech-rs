@@ -129,6 +129,10 @@ pub const MARK_GIT_REFS: u16 = 4096;
 pub const MARK_GIT_OBJECTS: u16 = 8192;
 pub const MARK_BARE: u16 = MARK_GIT_HEAD | MARK_GIT_REFS | MARK_GIT_OBJECTS;
 pub const MARK_CARGO_NON_FILE: u16 = 16384;
+/// Upstream `WIN_CARGO_TARGET`: a `TARGET`-style alias beside a Cargo
+/// file in a directory proven case-insensitive (Windows only; the
+/// promotion rule lives in [`super::cargo::win_cargo_alias_marks`]).
+pub const MARK_WIN_CARGO_TARGET: u16 = 0x8000;
 
 /// Marker bit for a child entry name, or 0. `regular` is true for files.
 pub fn mark_of(name: &str, regular: bool) -> u16 {
@@ -160,8 +164,11 @@ pub fn mark_of(name: &str, regular: bool) -> u16 {
 }
 
 /// The bloat rule for the folder `name` in `parent` in `grand`.
-/// Ported rule-for-rule from upstream `classify` in `bloat.blood`
-/// (the Windows-only case-insensitive target alias is omitted).
+/// Ported rule-for-rule from upstream `classify` in `bloat.blood`,
+/// including the Windows case-insensitive target alias: a folder
+/// named like `target` in any ASCII case is a Rust build only when
+/// the beside marks carry [`MARK_WIN_CARGO_TARGET`], which the scan
+/// promotes solely in a directory proven case-insensitive.
 pub fn classify(
     name: &str,
     parent: &str,
@@ -181,6 +188,9 @@ pub fn classify(
             return Some(Kind::Node);
         }
         if name == "target" && (beside & MARK_CARGO != 0 || own & MARK_CACHE_TAG != 0) {
+            return Some(Kind::Rust);
+        }
+        if beside & MARK_WIN_CARGO_TARGET != 0 && name.eq_ignore_ascii_case("target") {
             return Some(Kind::Rust);
         }
         if (name == "build" && beside & MARK_PUBSPEC != 0) || name == ".dart_tool" {
@@ -298,9 +308,9 @@ pub fn holds_projects(name: &str, own: u16, parent: bool) -> bool {
 
 /// Upstream `windows_project_folder`: the same names judge a selected
 /// Windows path and its enumerated folders. Hidden folders, app bundles
-/// and the Windows system trees do not hold projects. Compiled on other
-/// platforms only for its test, hence the cfg.
-#[cfg(any(windows, test))]
+/// and the Windows system trees do not hold projects. Compiled on every
+/// platform because the Cargo declared-target rule judges its target
+/// with it even in pure tests off Windows.
 pub fn windows_project_folder(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if lower.starts_with('.') || lower.ends_with(".app") {
@@ -324,7 +334,6 @@ pub fn windows_project_folder(name: &str) -> bool {
 /// every named component of its path does, so scanning inside
 /// `C:\\Users\\me\\AppData` never treats its contents as projects. The
 /// drive prefix and root are not names and do not vote.
-#[cfg(any(windows, test))]
 pub fn windows_project_root(path: &Path) -> bool {
     path.components().all(|component| match component {
         Component::Normal(name) => windows_project_folder(&name.to_string_lossy()),
@@ -568,6 +577,29 @@ mod tests {
         assert_eq!(
             classify("target", "proj", "dev", 0, MARK_MAVEN, true),
             Some(Kind::Java)
+        );
+    }
+
+    #[test]
+    fn windows_target_alias_needs_the_promoted_mark() {
+        // Upstream leech_tests alias cases: the alias mark alone
+        // classifies any ASCII case of `target`; an exact Cargo mark
+        // beside an alias folder does not, and neither does the alias
+        // mark outside a project.
+        let aliases = MARK_CARGO | MARK_WIN_CARGO_TARGET;
+        assert_eq!(
+            classify("TARGET", "app", "", 0, aliases, true),
+            Some(Kind::Rust)
+        );
+        assert_eq!(
+            classify("Target", "app", "", 0, MARK_WIN_CARGO_TARGET, true),
+            Some(Kind::Rust)
+        );
+        assert_eq!(classify("TARGET", "app", "", 0, MARK_CARGO, true), None);
+        assert_eq!(classify("TARGET", "app", "", 0, aliases, false), None);
+        assert_eq!(
+            classify("targets", "app", "", 0, aliases, true),
+            None
         );
     }
 
