@@ -8,16 +8,12 @@
 # `brew upgrade --cask`. The running copy classifies as a Homebrew cask
 # install from its Caskroom path.
 #
-# RELEASE BUMP: version below is 0.3.0 but the sha256 is a
-# PLACEHOLDER, not a real checksum. After the v0.3.0 release is
-# published, replace the REPLACE_ME_* string with the matching
-# line from the release's SHA256SUMS before copying to the tap.
-# The bundle is ad-hoc signed, not Developer ID signed or
-# notarized; Gatekeeper quarantine handling stays the user's
-# right-click -> Open (see the release notes).
+# sha256 values from the v0.3.0 release SHA256SUMS (verified
+# by fresh download). Bump version + hashes together per release.
+
 cask "leech-rs" do
   version "0.3.0"
-  sha256 "REPLACE_ME_WITH_SHA256SUMS_leech-rs-0.3.0-macos-universal.zip"
+  sha256 "f1f5e425efdd9ff4aaa90aa56c6248204c713876eecbfdd9ef95647ee90b1ba2"
 
   url "https://github.com/turjaun985123/leech-rs/releases/download/v#{version}/leech-rs-#{version}-macos-universal.zip"
   name "Leech"

@@ -11,12 +11,9 @@
 # itself is the cask. The running copy classifies as a Homebrew
 # formula install from its Cellar/opt path.
 #
-# RELEASE BUMP: version below is 0.3.0 but the sha256 values are
-# PLACEHOLDERS, not real checksums. After the v0.3.0 release is
-# published, replace each REPLACE_ME_* string with the matching
-# line from the release's SHA256SUMS before copying to the tap.
-# Publishing with a placeholder fails `brew audit`/checksum, by
-# design: a wrong-but-plausible hash must never ship.
+# sha256 values from the v0.3.0 release SHA256SUMS (verified
+# by fresh download). Bump version + hashes together per release.
+
 class LeechRs < Formula
   desc "Disk explorer that maps what is eating your disk"
   homepage "https://github.com/turjaun985123/leech-rs"
@@ -32,18 +29,18 @@ class LeechRs < Formula
     depends_on macos: :ventura
 
     url "https://github.com/turjaun985123/leech-rs/releases/download/v#{version}/leech-rs-#{version}-macos-universal.tar.gz"
-    sha256 "REPLACE_ME_WITH_SHA256SUMS_leech-rs-0.3.0-macos-universal.tar.gz"
+    sha256 "fc9ebbe289909e32758ce3ccd6871e633ba695cc75836b6df300d8fb6e7303ee"
   end
 
   on_linux do
     on_intel do
       url "https://github.com/turjaun985123/leech-rs/releases/download/v#{version}/leech-rs-#{version}-linux-x86_64"
-      sha256 "REPLACE_ME_WITH_SHA256SUMS_leech-rs-0.3.0-linux-x86_64"
+      sha256 "c9501b79a7fb3f51259a06933fbf563faabdec99d23590262bb1909fab93ab55"
     end
 
     on_arm do
       url "https://github.com/turjaun985123/leech-rs/releases/download/v#{version}/leech-rs-#{version}-linux-arm64"
-      sha256 "REPLACE_ME_WITH_SHA256SUMS_leech-rs-0.3.0-linux-arm64"
+      sha256 "fc61c26f184158519d16ea046762b3c47ae4fbf4160e2a86f14defe65396ee26"
     end
   end
 
