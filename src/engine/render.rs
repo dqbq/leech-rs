@@ -1271,12 +1271,6 @@ fn shot_tiles_selected(
             }
         }
     }
-}
-
-/// Paint the 3D cutaway into `map`: up to three detail layers
-/// along the heaviest bloat branch, red branch region, dark grey
-/// rest, vein tube between layer anchors, LEVEL gutter labels
-/// and dark label chip
     // Review selected outline: inside-edge 2.25pt bone band +
     // white halo, following vessel radius (look.blood).
     for cell in &cells {
@@ -1298,7 +1292,12 @@ fn shot_tiles_selected(
             }
         }
     }
-s.
+}
+
+/// Paint the 3D cutaway into `map`: up to three detail layers
+/// along the heaviest bloat branch, red branch region, dark grey
+/// rest, vein tube between layer anchors, LEVEL gutter labels
+/// and dark label chips.
 fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
     let mut chain: Vec<&Node> = vec![&disk.root];
     while chain.len() < 3 {
