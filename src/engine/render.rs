@@ -36,17 +36,17 @@ use std::cmp::Reverse;
 use std::path::PathBuf;
 
 use super::classify::Kind;
-use super::frames::{FrameCell, FrameOptions, layout_frames};
 use super::filter::{AGE_LABELS, Filter, SIZE_LABELS};
 use super::format::{age_text, count_text, size_text};
+use super::frames::{FrameCell, FrameOptions, layout_frames};
 use super::inspect::item_title;
 use super::material::{
-    BG_HEX, BONE_HEX, CATEGORY_FROM_HEX, CATEGORY_TO_HEX, DEFAULT_TURN, FRESH_HEX, GLASS_TINT,
-    FaceKind, MaterialMode, PILL_ON_HEX, Point, Rgba, SEARCH_BORDER_HEX, SOLID_HEX,
+    BG_HEX, BONE_HEX, CATEGORY_FROM_HEX, CATEGORY_TO_HEX, DEFAULT_TURN, FRESH_HEX, FaceKind,
+    GLASS_TINT, MaterialMode, PILL_ON_HEX, Point, Rgba, SEARCH_BORDER_HEX, SOLID_HEX,
     TUBE_BORDER_HEX, TUBE_KEEP_HEX, TUBE_RED_HEX, Vessel, air_glow, drop_outline, dry_tint,
     extrude_polygon, face_shade, glass_stops, layer_projection, layer_target, liquid_color,
-    liquid_reach, marble_pool, marble_vein, point_in_polygon, sample_gradient, seed_of,
-    skin_color, skin_glow, stir_wave_y, vein_path, wall_factor,
+    liquid_reach, marble_pool, marble_vein, point_in_polygon, sample_gradient, seed_of, skin_color,
+    skin_glow, stir_wave_y, vein_path, wall_factor,
 };
 use super::scan::{Disk, Node};
 use super::treemap::{Rect, squarify};
@@ -926,11 +926,7 @@ fn glyph(ch: char) -> &'static str {
 }
 
 fn glyph_advance(ch: char, size: f64) -> f64 {
-    if ch == ' ' {
-        size * 0.34
-    } else {
-        size * 0.62
-    }
+    if ch == ' ' { size * 0.34 } else { size * 0.62 }
 }
 
 fn text_width(text: &str, size: f64) -> f64 {
@@ -1080,7 +1076,11 @@ fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, level: 
                     color = lerp_col(color, hex_col(FRESH_HEX), (1.0 - inset / 3.0) * 0.5);
                 }
                 if local_y < 7.0 {
-                    color = lerp_col(color, hex_col(0xff8a7a), (1.0 - local_y as f32 / 7.0) * 0.28);
+                    color = lerp_col(
+                        color,
+                        hex_col(0xff8a7a),
+                        (1.0 - local_y as f32 / 7.0) * 0.28,
+                    );
                 }
             }
             canvas.blend(x, y, color, alpha);
@@ -1383,14 +1383,11 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
         let mut anchor: Option<Point> = None;
         for cell in &cells {
             let corners = projection.project_rect(full, cell.rect);
-            let corners: [Point; 4] =
-                corners.map(|p| Point::new(map.x + p.x, map.y + p.y));
+            let corners: [Point; 4] = corners.map(|p| Point::new(map.x + p.x, map.y + p.y));
             let depth = if cell.depth == 0 { 13.0 } else { 5.0 };
             let faces = extrude_polygon(corners, depth, DEFAULT_TURN);
             let on_branch = cell.is_item
-                || branch.is_some_and(|path| {
-                    cell.path == *path || path.starts_with(&cell.path)
-                });
+                || branch.is_some_and(|path| cell.path == *path || path.starts_with(&cell.path));
             let base = if on_branch {
                 hex_col(0x9d0d22)
             } else if cell.is_group {
@@ -1560,12 +1557,7 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
 /// The full-window shot. `three_d` selects the cutaway map and
 /// the largest-files sidebar list; otherwise the flat map and
 /// the bulk-cleanup checklist. Returns RGBA pixels.
-pub fn render_shot(
-    disk: &Disk,
-    three_d: bool,
-    now: u64,
-    scan_seconds: f64,
-) -> (u32, u32, Vec<u8>) {
+pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (u32, u32, Vec<u8>) {
     let mut canvas = Canvas::new(SHOT_WIDTH, SHOT_HEIGHT, hex_col(BG_HEX));
     let bone = hex_col(BONE_HEX);
     // Layout: pad 16, panel 340, top 100, foot 40 (upstream).
@@ -1654,7 +1646,12 @@ pub fn render_shot(
             ("1 GB+", false),
         ] {
             let width = text_width(label, 12.0) + 24.0;
-            pill(&mut canvas, Rect::new(x, 867.0, width, 26.0), label, selected);
+            pill(
+                &mut canvas,
+                Rect::new(x, 867.0, width, 26.0),
+                label,
+                selected,
+            );
             x += width + 8.0;
         }
         draw_text(
@@ -1695,7 +1692,11 @@ pub fn render_shot(
     }
 
     // Sidebar summary: lead, serif total, drop gauge, tube.
-    let unit = if matched.len() == 1 { "folder" } else { "folders" };
+    let unit = if matched.len() == 1 {
+        "folder"
+    } else {
+        "folders"
+    };
     draw_text(
         &mut canvas,
         inner_x,
@@ -1826,7 +1827,11 @@ pub fn render_shot(
         .filter(|(_, bytes, _)| *bytes > 0)
         .collect();
     kinds.sort_by_key(|(_, bytes, _)| Reverse(*bytes));
-    let most = kinds.first().map(|(_, bytes, _)| *bytes).unwrap_or(1).max(1);
+    let most = kinds
+        .first()
+        .map(|(_, bytes, _)| *bytes)
+        .unwrap_or(1)
+        .max(1);
     for (index, (kind, bytes, count)) in kinds.iter().take(6).enumerate() {
         let y = 368.0 + index as f64 * 33.0;
         let row = Rect::new(inner_x, y, inner_w, 29.0);

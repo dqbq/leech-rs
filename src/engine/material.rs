@@ -897,7 +897,10 @@ mod tests {
                 assert!((0.0..=1.0).contains(&vein), "{vein}");
                 crest = crest.max(vein);
                 pool = pool.min(vein);
-                assert_eq!(vein, marble_vein(seed, x as f32 * 7.0, y as f32 * 7.0, 90.0));
+                assert_eq!(
+                    vein,
+                    marble_vein(seed, x as f32 * 7.0, y as f32 * 7.0, 90.0)
+                );
             }
         }
         // Both bright crests and dark pools exist: not flat.

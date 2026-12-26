@@ -492,7 +492,10 @@ mod tests {
         // under the bar in at least one axis.
         let tiny = layout(&fixture(), 30.0, 30.0);
         assert!(tiny.iter().all(|c| !c.is_group));
-        assert!(tiny.iter().all(|c| c.rect.w <= EXPAND_MIN_PT || c.rect.h <= EXPAND_MIN_PT));
+        assert!(
+            tiny.iter()
+                .all(|c| c.rect.w <= EXPAND_MIN_PT || c.rect.h <= EXPAND_MIN_PT)
+        );
     }
 
     #[test]
