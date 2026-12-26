@@ -401,6 +401,7 @@ fn marker_present(path: &Path) -> bool {
 /// state not clean, commits ahead of upstream, branch unknown — otherwise
 /// the default "Keep · incomplete checks" (the PR was never checked, so
 /// local evidence alone never clears a worktree for removal).
+#[cfg(test)]
 pub fn review_tree(path: &Path, runner: &dyn GitRunner) -> Review {
     review_tree_inner(path, runner, None)
 }
@@ -551,10 +552,9 @@ fn review_tree_inner(path: &Path, runner: &dyn GitRunner, gh: Option<&dyn GhRunn
                         // merge. Check the PR independently.
                         if let Some(names) =
                             github_at(gh, &slug, &head, "branches-where-head", ".[].name")
+                            && !names.is_empty()
                         {
-                            if !names.is_empty() {
-                                r.remote = "At a GitHub branch tip · live".to_owned();
-                            }
+                            r.remote = "At a GitHub branch tip · live".to_owned();
                         }
                         let query = ".[] | [.head.sha, (if .merged_at then \"merged\" else .state end), .number] | @tsv";
                         r.pr = match github_at(gh, &slug, &head, "pulls", query) {

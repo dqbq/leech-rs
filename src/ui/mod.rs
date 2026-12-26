@@ -30,7 +30,7 @@ use crate::engine::treemap::{Rect, squarify};
 use crate::engine::updates::{
     CURRENT_VERSION, SystemReleaseSource, UpdatePanel, UpdateStatus, check_latest,
     load_default_cache, now_unix as update_now_unix, panel as update_panel, record_check,
-    save_default_cache, should_check,
+    save_default_cache, should_check, should_notify,
 };
 use crate::engine::worktrees::{Review, SystemGh, SystemGit, review_tree_online};
 use crate::volumes::{Space, Volume, list_volumes, space_of, validate_mount};
@@ -561,18 +561,30 @@ impl LeechView {
         self.update_checking = true;
         self.update = Some(update_panel(&UpdateStatus::Checking, CURRENT_VERSION));
         cx.spawn(async move |this, cx| {
-            let check = cx
+            let (check, notify) = cx
                 .background_spawn(async move {
                     let result = check_latest(&SystemReleaseSource);
                     let mut cache = load_default_cache();
+                    let notify = match &result.status {
+                        UpdateStatus::Available(release) => {
+                            should_notify(&cache, release, CURRENT_VERSION)
+                        }
+                        _ => true,
+                    };
                     record_check(&mut cache, &result);
                     save_default_cache(&cache);
-                    result
+                    (result, notify)
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.update_checking = false;
-                this.update = Some(update_panel(&check.status, CURRENT_VERSION));
+                // An automatic check only banners a version not seen
+                // before; the forced button always shows the panel.
+                this.update = if force || notify {
+                    Some(update_panel(&check.status, CURRENT_VERSION))
+                } else {
+                    None
+                };
                 cx.notify();
             })
             .ok();
@@ -1801,6 +1813,7 @@ impl Render for LeechView {
             .child(toolbar)
             .children(volumes_row)
             .children(self.update.clone().map(|panel| {
+                let update_checking = self.update_checking;
                 let url = panel.url.clone();
                 div()
                     .flex()
@@ -1829,12 +1842,23 @@ impl Render for LeechView {
                         )
                     }))
                     .child(
-                        button("update-dismiss", "Dismiss".to_string(), false).on_click(
-                            cx.listener(|this, _event, _window, cx| {
-                                this.update = None;
-                                cx.notify();
-                            }),
-                        ),
+                        button(
+                            "update-dismiss",
+                            if update_checking {
+                                "Cancel".to_string()
+                            } else {
+                                "Dismiss".to_string()
+                            },
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.update = if update_checking {
+                                Some(update_panel(&UpdateStatus::Cancelled, CURRENT_VERSION))
+                            } else {
+                                None
+                            };
+                            cx.notify();
+                        })),
                     )
                     .into_any_element()
             }))

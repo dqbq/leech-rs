@@ -204,10 +204,10 @@ impl ManualNode<'_> {
 fn personal_check_path(path: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(rest) = path.strip_prefix("/System/Volumes/Data") {
-            if !rest.as_os_str().is_empty() {
-                return Path::new("/").join(rest);
-            }
+        if let Ok(rest) = path.strip_prefix("/System/Volumes/Data")
+            && !rest.as_os_str().is_empty()
+        {
+            return Path::new("/").join(rest);
         }
     }
     path.to_path_buf()

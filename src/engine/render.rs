@@ -87,6 +87,7 @@ impl FrameSpec {
         height: LOGICAL_HEIGHT as u32 * PIXEL_SCALE,
     };
 
+    #[cfg(test)]
     pub fn new(width: u32, height: u32) -> Self {
         Self { width, height }
     }
@@ -107,6 +108,7 @@ pub struct Frame {
 }
 
 /// The finished map at `width`x`height`, as BGRA bytes.
+#[cfg(test)]
 pub fn render_frame(disk: &Disk, width: u32, height: u32) -> Vec<u8> {
     render_at(disk, FrameSpec::new(width, height), 1.0).pixels
 }
@@ -329,7 +331,7 @@ fn fill_rect(pixels: &mut [u8], spec: FrameSpec, rect: Rect, inset: f64, color: 
     for y in y0..y1 {
         let row = y as usize * stride;
         let span = &mut pixels[row + x0 as usize * 4..row + x1 as usize * 4];
-        for pixel in span.chunks_exact_mut(4) {
+        for pixel in span.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&color);
         }
     }
@@ -437,13 +439,15 @@ mod tests {
     #[test]
     fn frame_is_not_blank_and_bloat_is_red() {
         let pixels = render_frame(&fixture(), 320, 200);
-        let colors: HashSet<&[u8]> = pixels.chunks_exact(4).collect();
+        let colors: HashSet<&[u8; 4]> = pixels.as_chunks::<4>().0.iter().collect();
         // Background, bloat red, neutral glass, plum, rose at least.
         assert!(colors.len() >= 5, "only {} colours", colors.len());
         // BGRA: red channel at [2], green at [1], blue at [0]. The
         // bloat tile is strongly red; no other fixture colour is.
         let red = pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| {
                 px[2] > 100
                     && u16::from(px[2]) > u16::from(px[1]) * 3
@@ -451,7 +455,7 @@ mod tests {
             })
             .count();
         assert!(red > 1_000, "only {red} red pixels");
-        assert!(pixels.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 
     #[test]
@@ -472,8 +476,10 @@ mod tests {
         assert!(
             frame
                 .pixels
-                .chunks_exact(4)
-                .all(|px| px == BACKGROUND.as_slice())
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == BACKGROUND)
         );
     }
 
@@ -484,8 +490,10 @@ mod tests {
         assert!(
             start
                 .pixels
-                .chunks_exact(4)
-                .all(|px| px == BACKGROUND.as_slice())
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == BACKGROUND)
         );
         let middle = render_at(&fixture(), spec, 0.5);
         assert_ne!(middle.pixels, start.pixels);

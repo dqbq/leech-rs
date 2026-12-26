@@ -131,10 +131,10 @@ impl ReleaseSource for SystemReleaseSource {
         gh.args(["api", &format!("repos/{REPO}/releases/latest")])
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1");
-        if let Some(json) = run_capture(&mut gh) {
-            if parse_release_json(&json).is_some() {
-                return Some(json);
-            }
+        if let Some(json) = run_capture(&mut gh)
+            && parse_release_json(&json).is_some()
+        {
+            return Some(json);
         }
 
         let mut curl = Command::new("curl");
@@ -281,16 +281,6 @@ pub fn panel(status: &UpdateStatus, current: &str) -> UpdatePanel {
             ..UpdatePanel::default()
         },
     }
-}
-
-/// Just the heading of [`panel`].
-pub fn panel_heading(status: &UpdateStatus, current: &str) -> String {
-    panel(status, current).heading
-}
-
-/// Just the detail line of [`panel`].
-pub fn panel_detail(status: &UpdateStatus, current: &str) -> String {
-    panel(status, current).detail
 }
 
 /// Whether `candidate` is a strictly newer version than `current`.
@@ -768,10 +758,10 @@ pub fn load_cache(path: &Path) -> UpdateCache {
 /// and silent: every IO failure is ignored, the next run just checks
 /// again sooner than the throttle would like.
 pub fn save_cache(path: &Path, cache: &UpdateCache) {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
     }
     let text = format!(
         "{{\"last_check_unix\":{},\"last_seen_version\":\"{}\"}}",
@@ -1027,15 +1017,15 @@ mod tests {
         assert!(unknown.detail.contains("could not reach GitHub"));
 
         assert_eq!(
-            panel_heading(&UpdateStatus::Checking, "0.1.0"),
+            panel(&UpdateStatus::Checking, "0.1.0").heading,
             "Checking for updates…"
         );
         assert_eq!(
-            panel_heading(&UpdateStatus::Cancelled, "0.1.0"),
+            panel(&UpdateStatus::Cancelled, "0.1.0").heading,
             "Update check cancelled"
         );
         assert_eq!(
-            panel_detail(&UpdateStatus::Cancelled, "0.1.0"),
+            panel(&UpdateStatus::Cancelled, "0.1.0").detail,
             "Choose Check for Updates to try again."
         );
 
