@@ -155,6 +155,7 @@ pub struct Sum {
 #[derive(Debug, Clone)]
 pub struct Item {
     pub path: PathBuf,
+    #[allow(dead_code)]
     pub name: String,
     pub kind: Kind,
     pub bytes: u64,
