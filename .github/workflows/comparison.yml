@@ -1,0 +1,167 @@
+name: Comparison (Blood vs Rust)
+# Measured final gate: upstream cyriltovena/leech v0.1.10 (Blood,
+# built via its own Nix flake) vs this port, same runner, same
+# fixtures, interleaved runs. Raw numbers land in the
+# comparison-results artifact; docs/COMPARISON.md reports them.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/comparison.yml"
+      - "scripts/comparison/**"
+      - "docs/COMPARISON.md"
+      - "docs/COMPARISON-PLAN.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: comparison-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  UPSTREAM_SHA: 83f89499af33a671d0af0fe3e1744570959763e8
+
+jobs:
+  measure:
+    name: Measure (ubuntu-24.04, interleaved)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Checkout upstream Blood leech v0.1.10
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: cyriltovena/leech
+          ref: 83f89499af33a671d0af0fe3e1744570959763e8
+          path: upstream
+          persist-credentials: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config time \
+            libfontconfig-dev \
+            libwayland-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libvulkan1 mesa-vulkan-drivers xvfb imagemagick
+      - uses: rui314/setup-mold@v1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: linux
+          cache-on-failure: "true"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Sandboxed daemon Nix: single-user Nix leaks host clang/lld
+      # into the Blood build and breaks its toolchain pinning
+      # (proven in the fork's Linux single-binary work).
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - name: Build Blood leech v0.1.10 via its Nix flake (runs blood test)
+        working-directory: upstream
+        run: |
+          set -eu
+          nix build .#default --print-build-logs
+          ls -la result/bin/
+          file result/bin/leech result/bin/.leech-wrapped || true
+          stat -c '%n %s' result/bin/leech result/bin/.leech-wrapped || true
+      - name: Build Rust leech-rs release
+        run: cargo build --locked --release
+      - name: Record release asset sizes (both sides)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p comparison-results
+          for repo_tag in "cyriltovena/leech v0.1.10" \
+                          "turjaun985123/leech-rs v0.3.0" \
+                          "turjaun985123/leech v0.1.2-linux.1"; do
+            set -- $repo_tag
+            gh api "repos/$1/releases/tags/$2" \
+              --jq '{repo: "'"$1"'", tag: .tag_name, assets: [.assets[] | {name, size}]}' \
+              >> comparison-results/release-assets.jsonl || \
+              echo "{\"repo\":\"$1\",\"tag\":\"$2\",\"error\":\"lookup failed\"}" \
+              >> comparison-results/release-assets.jsonl
+          done
+          cat comparison-results/release-assets.jsonl
+      - name: Measure (fixtures, correctness, scan, render, startup, LOC)
+        run: |
+          set -eu
+          export DISPLAY=:99
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-runtime"
+          mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+          for icd in /usr/share/vulkan/icd.d/lvp_icd*.json; do
+            [ -f "$icd" ] && export VK_ICD_FILENAMES="$icd"
+          done
+          echo "VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-unset}"
+          Xvfb :99 -screen 0 1440x900x24 >"$RUNNER_TEMP/xvfb.log" 2>&1 &
+          python3 scripts/comparison/measure.py \
+            --blood upstream/result/bin/leech \
+            --rust target/release/leech-rs \
+            --upstream upstream \
+            --port . \
+            --out comparison-results \
+            --work "$RUNNER_TEMP/comparison-fixtures"
+      - name: Side-by-side contact sheet (flat)
+        if: always()
+        run: |
+          cd comparison-results/shots 2>/dev/null || exit 0
+          if [ -f rust-flat.png ] && [ -f blood-treemap.jpg ]; then
+            convert blood-treemap.jpg -resize 1440x900! blood-flat-1440.png
+            montage blood-flat-1440.png rust-flat.png \
+              -tile 2x1 -geometry +4+4 -background '#222' \
+              side-by-side-flat.png || true
+          fi
+          ls -la
+      - name: Summary
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          p = "comparison-results/results.json"
+          if not os.path.exists(p):
+              print("## Comparison: results.json missing (measure step failed)")
+              raise SystemExit
+          R = json.load(open(p))
+          print("## Blood vs Rust — measured this run")
+          for size in ("S", "M", "L"):
+              fx = R["fixtures"][size]
+              print(f"\n### Fixture {size}: {fx['files_on_disk']} files, "
+                    f"{fx['allocated_bytes']/1e6:.0f} MB allocated")
+              print(f"Correctness diffs: {R['correctness'][size]['diffs']}")
+              for label in ("warm", "cold"):
+                  for side in ("blood", "rust"):
+                      s = R["scan"][size][label][side]
+                      print(f"- {label} {side}: wall median "
+                            f"{s['wall_s']['median']:.3f}s "
+                            f"(min {s['wall_s']['min']:.3f}, "
+                            f"max {s['wall_s']['max']:.3f}), "
+                            f"read median {s['read_ms']['median']} ms, "
+                            f"peak RSS {s['max_rss_kb_max']} KB")
+          for label in ("0_10", "0_10_1_6"):
+              for side in ("blood", "rust"):
+                  s = R["render"][label][side]
+                  print(f"- render {label} {side}: wall median "
+                        f"{s['wall_s']['median']:.3f}s, cells {s['cells']}, "
+                        f"slowest frame median {s['slowest_frame_us']}")
+          for side in ("blood", "rust"):
+              b = R["bins"][side]
+              print(f"- binary {side}: {b['size_bytes']} B, "
+                    f"ldd lines {b['ldd_lines']}")
+          print(f"- LOC blood {R['loc']['blood']}")
+          print(f"- LOC rust {R['loc']['rust']}")
+          PY
+      - name: Upload comparison results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: comparison-results
+          path: comparison-results/
+          if-no-files-found: warn
