@@ -918,7 +918,7 @@ mod tests {
         assert_eq!(release.published_at, "2026-12-26T10:00:00Z");
         assert_eq!(
             release.notes,
-            "## Changes\n- Said \"tag_name\": \"v9.9.9\" in prose\n- Path a/b, dash \u{2014}, emoji \u{1F680}, tab\tend"
+            "## Changes\n- Said \"tag_name\": \"v9.9.9\" in prose\n- Path a/b, dash \u{2014}, emoji \u{1F980}, tab\tend"
         );
     }
 

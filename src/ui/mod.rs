@@ -1851,14 +1851,16 @@ impl Render for LeechView {
                             },
                             false,
                         )
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.update = if update_checking {
-                                Some(update_panel(&UpdateStatus::Cancelled, CURRENT_VERSION))
-                            } else {
-                                None
-                            };
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.update = if update_checking {
+                                    Some(update_panel(&UpdateStatus::Cancelled, CURRENT_VERSION))
+                                } else {
+                                    None
+                                };
+                                cx.notify();
+                            },
+                        )),
                     )
                     .into_any_element()
             }))
