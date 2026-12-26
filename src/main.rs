@@ -503,7 +503,7 @@ fn render_visit(
             let mut tape = tape.lock().unwrap();
             if tape
                 .last()
-                .is_some_and(|(last, _)| at.duration_since(*last) < Duration::from_millis(16))
+                .is_some_and(|(last, _)| at.saturating_sub(*last) < Duration::from_millis(16))
             {
                 return;
             }
@@ -519,7 +519,11 @@ fn render_visit(
             tape.push((at, disk));
         })
     };
-    let disk = scan_with(root, Arc::new(AtomicBool::new(false)), Some(progress.clone()));
+    let disk = scan_with(
+        root,
+        Arc::new(AtomicBool::new(false)),
+        Some(progress.clone()),
+    );
     let scan_seconds = scan_start.elapsed().as_secs_f64();
     drop(progress);
     let tape: Vec<(Duration, Disk)> = match Arc::try_unwrap(tape) {

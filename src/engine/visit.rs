@@ -38,16 +38,16 @@ use std::path::{Path, PathBuf};
 
 use super::classify::{KINDS, Kind};
 use super::filter::Filter;
-use super::frames::{FrameCell, FrameOptions, hit_test, layout_frames};
 use super::format::size_text;
+use super::frames::{FrameCell, FrameOptions, hit_test, layout_frames};
 use super::inspect::item_title;
 use super::material::{
     BONE_HEX, DEFAULT_TURN, FRESH_HEX, LIFTED_HEX, PILL_ON_HEX, SEARCH_BORDER_HEX, SOLID_HEX,
 };
 use super::render::{Frame, FrameSpec, render_shot};
 use super::scan::{Disk, Node};
-use super::treemap::Rect;
 use super::trash::can_trash;
+use super::treemap::Rect;
 use crate::fonts::{Face, draw as draw_glyphs, fit};
 
 /// Which scripted visit `--render` plays. `intro` and `flow` are the
@@ -488,8 +488,8 @@ impl VisitState {
                 });
             if let Some(cell) = best {
                 let t = (frame - 370) as f64 / 135.0;
-                let x = cell.rect.x
-                    + cell.rect.w * (0.50 - 0.42 * (t * std::f64::consts::TAU).cos());
+                let x =
+                    cell.rect.x + cell.rect.w * (0.50 - 0.42 * (t * std::f64::consts::TAU).cos());
                 let y = cell.rect.y
                     + air(cell.rect.h)
                     + 10.0
@@ -590,7 +590,9 @@ fn find_node<'a>(node: &'a Node, path: &Path) -> Option<&'a Node> {
     if node.path == path {
         return Some(node);
     }
-    node.children.iter().find_map(|child| find_node(child, path))
+    node.children
+        .iter()
+        .find_map(|child| find_node(child, path))
 }
 
 fn collect_large_files(node: &Node, out: &mut Vec<(u64, PathBuf)>) {
@@ -672,13 +674,7 @@ impl VisitPainter {
 
     /// One BGRA frame at the upstream 2880x1800 (1440x900 logical
     /// at 2x), full-window shot layout with the visit state applied.
-    pub fn paint(
-        &mut self,
-        disk: &Disk,
-        state: &VisitState,
-        now: u64,
-        scan_seconds: f64,
-    ) -> Frame {
+    pub fn paint(&mut self, disk: &Disk, state: &VisitState, now: u64, scan_seconds: f64) -> Frame {
         let focus = find_node(&disk.root, &state.focus).unwrap_or(&disk.root);
         let key = BaseKey {
             focus: focus.path.clone(),
@@ -711,12 +707,7 @@ pub fn visit_cell_count(disk: &Disk, state: &VisitState) -> usize {
 }
 
 /// One visit frame without a painter cache (tests, one-off frames).
-pub fn render_visit_frame(
-    disk: &Disk,
-    state: &VisitState,
-    now: u64,
-    scan_seconds: f64,
-) -> Frame {
+pub fn render_visit_frame(disk: &Disk, state: &VisitState, now: u64, scan_seconds: f64) -> Frame {
     VisitPainter::new().paint(disk, state, now, scan_seconds)
 }
 
@@ -756,9 +747,9 @@ fn apply_overlays(pixels: &mut [u8], disk: &Disk, state: &VisitState, cells: &[F
                 continue;
             }
             let keep = !cell.is_rest
-                && matched.iter().any(|path| {
-                    path.starts_with(&cell.path) || cell.path.starts_with(path)
-                });
+                && matched
+                    .iter()
+                    .any(|path| path.starts_with(&cell.path) || cell.path.starts_with(path));
             if !keep {
                 fill_rect(pixels, offset(cell.rect), 0x000000, 0.55);
             }
@@ -831,7 +822,12 @@ fn apply_overlays(pixels: &mut [u8], disk: &Disk, state: &VisitState, cells: &[F
             stroke_rect(pixels, offset(cell.rect), 2.0, FRESH_HEX, 0.95);
             fill_rect(
                 pixels,
-                Rect::new(MAP_RECT.x + cell.rect.x, MAP_RECT.y + cell.rect.y, 14.0, 14.0),
+                Rect::new(
+                    MAP_RECT.x + cell.rect.x,
+                    MAP_RECT.y + cell.rect.y,
+                    14.0,
+                    14.0,
+                ),
                 FRESH_HEX,
                 0.95,
             );
@@ -942,7 +938,16 @@ fn review_panel(pixels: &mut [u8], disk: &Disk, state: &VisitState) {
                 13.0,
                 200.0,
             );
-            draw_text(pixels, 1124.0, y, 13.0, BONE_HEX, 0.92, Face::SansMedium, &title);
+            draw_text(
+                pixels,
+                1124.0,
+                y,
+                13.0,
+                BONE_HEX,
+                0.92,
+                Face::SansMedium,
+                &title,
+            );
             draw_text(
                 pixels,
                 1330.0,
@@ -1038,9 +1043,16 @@ fn draw_text(
     face: Face,
     text: &str,
 ) {
-    draw_glyphs(face, x * 2.0, y * 2.0, px * 2.0, text, &mut |gx, gy, coverage| {
-        blend_px(pixels, gx, gy, hex, alpha * coverage);
-    });
+    draw_glyphs(
+        face,
+        x * 2.0,
+        y * 2.0,
+        px * 2.0,
+        text,
+        &mut |gx, gy, coverage| {
+            blend_px(pixels, gx, gy, hex, alpha * coverage);
+        },
+    );
 }
 
 #[cfg(test)]
@@ -1062,8 +1074,7 @@ mod tests {
             name: name.to_string(),
             path: PathBuf::from(path),
             bytes,
-            files: loose.len() as u64
-                + children.iter().map(|child| child.files).sum::<u64>(),
+            files: loose.len() as u64 + children.iter().map(|child| child.files).sum::<u64>(),
             denied: false,
             incomplete: false,
             modified: NOW,
@@ -1133,9 +1144,20 @@ mod tests {
             30_000_000,
             Some(Kind::Node),
             vec![],
-            vec![file("bundle.js", "/work/app/node_modules/bundle.js", 4_000_000)],
+            vec![file(
+                "bundle.js",
+                "/work/app/node_modules/bundle.js",
+                4_000_000,
+            )],
         );
-        let app = node("app", "/work/app", 30_000_000, None, vec![node_modules], vec![]);
+        let app = node(
+            "app",
+            "/work/app",
+            30_000_000,
+            None,
+            vec![node_modules],
+            vec![],
+        );
         let target = node(
             "target",
             "/work/proj/target",
@@ -1272,7 +1294,10 @@ mod tests {
         run_to(&mut state, &disk, 601, 636);
         assert!(state.bulk_review, "ReviewBulk at 636");
         run_to(&mut state, &disk, 637, 725);
-        assert!(state.bulk.is_empty() && !state.bulk_review, "ClearBulk at 725");
+        assert!(
+            state.bulk.is_empty() && !state.bulk_review,
+            "ClearBulk at 725"
+        );
         run_to(&mut state, &disk, 726, 730);
         assert!(state.flow_open, "ThreeD(true) at 730");
         assert_eq!(state.flow_files.len(), 3);
@@ -1282,7 +1307,11 @@ mod tests {
         );
         run_to(&mut state, &disk, 731, 900);
         let want = 0.06 + 0.31 * (120.0f64 / 600.0 * std::f64::consts::TAU).cos();
-        assert!((state.flow_turn - want).abs() < 1e-9, "turn {}", state.flow_turn);
+        assert!(
+            (state.flow_turn - want).abs() < 1e-9,
+            "turn {}",
+            state.flow_turn
+        );
         run_to(&mut state, &disk, 901, 1000);
         assert_eq!(
             state.flow_pinned,
@@ -1307,7 +1336,11 @@ mod tests {
         assert!(state.flow_open, "ThreeD(true) at 55");
         run_to(&mut state, &disk, 56, 186);
         let want = 0.37 - 0.51 * (58.0f64 * std::f64::consts::PI / 117.0).sin();
-        assert!((state.flow_turn - want).abs() < 1e-9, "turn {}", state.flow_turn);
+        assert!(
+            (state.flow_turn - want).abs() < 1e-9,
+            "turn {}",
+            state.flow_turn
+        );
         run_to(&mut state, &disk, 187, 228);
         assert_eq!(
             state.flow_pinned,
@@ -1383,7 +1416,10 @@ mod tests {
         // visit, and the cutaway differently again.
         let mut searched = state.clone();
         searched.act(&disk, Action::Search("Archive".to_string()));
-        searched.act(&disk, Action::Pick(PathBuf::from("/work/docs/Archive-cache")));
+        searched.act(
+            &disk,
+            Action::Pick(PathBuf::from("/work/docs/Archive-cache")),
+        );
         let searched_frame = render_visit_frame(&disk, &searched, NOW, 1.0);
         assert_ne!(searched_frame.pixels, frame.pixels);
         let mut cutaway = state.clone();

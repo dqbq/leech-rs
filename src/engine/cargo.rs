@@ -163,9 +163,7 @@ pub enum ConfigEntry {
 /// when the legacy name is absent and its own size is in range.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn config_choice(legacy: ConfigEntry, modern: ConfigEntry) -> Option<&'static str> {
-    let usable = |entry: ConfigEntry| {
-        matches!(entry, ConfigEntry::File(size) if (1..=MAX_CONFIG_BYTES).contains(&size))
-    };
+    let usable = |entry: ConfigEntry| matches!(entry, ConfigEntry::File(size) if (1..=MAX_CONFIG_BYTES).contains(&size));
     match legacy {
         ConfigEntry::File(_) if usable(legacy) => Some("config"),
         ConfigEntry::Absent if usable(modern) => Some("config.toml"),
@@ -265,7 +263,7 @@ pub fn win_cache_tag_exact(folder: &Path) -> bool {
     #[cfg(windows)]
     {
         match win_read_local(folder, "CACHEDIR.TAG", None, false) {
-            Some(bytes) => bytes == super::scan::CACHE_TAG_HEADER,
+            Some(bytes) => bytes == super::super::scan::CACHE_TAG_HEADER,
             None => false,
         }
     }
@@ -475,12 +473,7 @@ fn win_info(handle: &WinHandle, class: u32, info: &mut [u8]) -> bool {
     // SAFETY: `handle` is a live Win32 handle owned by the caller and
     // `info` is a writable buffer of the length passed.
     unsafe {
-        GetFileInformationByHandleEx(
-            handle.0,
-            class,
-            info.as_mut_ptr(),
-            info.len() as u32,
-        ) != 0
+        GetFileInformationByHandleEx(handle.0, class, info.as_mut_ptr(), info.len() as u32) != 0
     }
 }
 
@@ -530,12 +523,7 @@ unsafe extern "system" {
         template_file: isize,
     ) -> isize;
     fn CloseHandle(handle: isize) -> i32;
-    fn GetFileInformationByHandleEx(
-        file: isize,
-        info_class: u32,
-        info: *mut u8,
-        size: u32,
-    ) -> i32;
+    fn GetFileInformationByHandleEx(file: isize, info_class: u32, info: *mut u8, size: u32) -> i32;
     fn ReadFile(
         file: isize,
         buffer: *mut u8,
@@ -630,7 +618,10 @@ mod tests {
             win_cargo_alias_marks(MARK_WIN_CARGO_TARGET, true, Some(0)),
             MARK_WIN_CARGO_TARGET
         );
-        assert_eq!(win_cargo_alias_marks(MARK_WIN_CARGO_TARGET, false, Some(0)), 0);
+        assert_eq!(
+            win_cargo_alias_marks(MARK_WIN_CARGO_TARGET, false, Some(0)),
+            0
+        );
         // Case-sensitive directory, and a failed query: exact only.
         assert_eq!(win_cargo_alias_marks(aliases, true, Some(1)), 0);
         assert_eq!(win_cargo_alias_marks(aliases, true, None), 0);
@@ -646,7 +637,10 @@ mod tests {
         assert_eq!(config_choice(File(MAX_CONFIG_BYTES), Other), Some("config"));
         // Modern only when legacy is absent and its size is in range.
         assert_eq!(config_choice(Absent, File(10)), Some("config.toml"));
-        assert_eq!(config_choice(Absent, File(MAX_CONFIG_BYTES)), Some("config.toml"));
+        assert_eq!(
+            config_choice(Absent, File(MAX_CONFIG_BYTES)),
+            Some("config.toml")
+        );
         // Size outside 1..=16384 is unusable on either side.
         assert_eq!(config_choice(File(0), Absent), None);
         assert_eq!(config_choice(File(MAX_CONFIG_BYTES + 1), Absent), None);
@@ -722,17 +716,13 @@ mod tests {
         std::fs::create_dir(cargo_dir.join("config")).unwrap();
         assert_eq!(configured_target(&proj), None);
         std::fs::remove_dir(cargo_dir.join("config")).unwrap();
-        assert_eq!(
-            configured_target(&proj),
-            Some(proj.join("modern-out"))
-        );
+        assert_eq!(configured_target(&proj), Some(proj.join("modern-out")));
 
         // Cache tag exact validation: header, then a corrupted byte,
         // then a short tag.
         let cache = root.join("cache");
         std::fs::create_dir_all(&cache).unwrap();
-        std::fs::write(cache.join("CACHEDIR.TAG"), super::scan::CACHE_TAG_HEADER)
-            .unwrap();
+        std::fs::write(cache.join("CACHEDIR.TAG"), super::super::scan::CACHE_TAG_HEADER).unwrap();
         assert!(win_cache_tag_exact(&cache));
         std::fs::write(cache.join("CACHEDIR.TAG"), b"Signature: deadbeef").unwrap();
         assert!(!win_cache_tag_exact(&cache));

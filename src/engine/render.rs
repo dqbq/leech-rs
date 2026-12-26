@@ -2410,7 +2410,12 @@ fn render_shot_menu(disk: &Disk) -> (u32, u32, Vec<u8>) {
         Face::Sans,
         "Used of total",
     );
-    canvas.fill_rounded_rect(Rect::new(36.0, 300.0, 18.0, 18.0), 9.0, hex_col(0xff5366), 1.0);
+    canvas.rounded_rect(
+        Rect::new(36.0, 300.0, 18.0, 18.0),
+        9.0,
+        hex_col(0xff5366),
+        1.0,
+    );
     draw_text(
         &mut canvas,
         72.0,

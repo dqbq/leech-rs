@@ -21,10 +21,9 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Background, Bounds, ClipboardItem, Context, Div, ElementId, ExternalPaths,
     FocusHandle, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathBuilder, Pixels, Point, QuitMode, Render, SharedString, Stateful, TextAlign,
-    TextRun, Window, WindowBounds, WindowOptions, canvas, div, fill, linear_color_stop,
-    linear_gradient, point, px, rgb, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point,
+    QuitMode, Render, SharedString, Stateful, TextAlign, TextRun, Window, WindowBounds,
+    WindowOptions, canvas, div, fill, linear_color_stop, linear_gradient, point, px, rgb, size,
 };
 
 use crate::engine::classify::{KINDS, Kind};
@@ -320,10 +319,7 @@ impl LeechView {
             updater: Arc::new(Updater::new(UpdateConfig::default())),
             update_open: false,
             update_auto: load_default_auto_updates(),
-            update_auto_due: should_check(
-                load_default_cache().last_check_unix,
-                update_now_unix(),
-            ),
+            update_auto_due: should_check(load_default_cache().last_check_unix, update_now_unix()),
             update_work: false,
             update_gen: 0,
             menu: None,
@@ -973,8 +969,7 @@ impl LeechView {
                 }
                 RestartOutcome::Vetoed => {
                     self.note = Some(
-                        "Finish the scan, worktree check or cleanup before restarting."
-                            .to_string(),
+                        "Finish the scan, worktree check or cleanup before restarting.".to_string(),
                     );
                 }
                 RestartOutcome::NotReady | RestartOutcome::Failed(_) => {}
@@ -1004,12 +999,12 @@ impl LeechView {
         #[cfg(not(target_os = "macos"))]
         {
             cx.notify();
-            return;
         }
         #[cfg(target_os = "macos")]
         if let Some(home) = crate::platform::home_dir() {
             let _ = crate::engine::menu_summary::prepare_support_dir(&home);
         }
+        #[cfg(target_os = "macos")]
         let spawned = std::env::current_exe()
             .ok()
             .and_then(|exe| {
@@ -1022,11 +1017,14 @@ impl LeechView {
                     .ok()
             })
             .is_some();
-        self.note = Some(if spawned {
+        #[cfg(target_os = "macos")]
+        {
+            self.note = Some(if spawned {
             "Menu bar helper started.".to_string()
-        } else {
-            "Could not start the menu bar helper.".to_string()
-        });
+            } else {
+                "Could not start the menu bar helper.".to_string()
+            });
+        }
         cx.notify();
     }
 
@@ -1141,8 +1139,7 @@ impl LeechView {
             // Matches-only weights direct children by matched
             // bytes; the frame layout has no such weighting, so
             // this keeps the old flat tile list in every material.
-            self.layer_roots
-                .push((node.name.clone(), node.bytes));
+            self.layer_roots.push((node.name.clone(), node.bytes));
             self.build_tiles_matched(&disk, node, area);
             let detail = self.paint_mode() == MaterialMode::ThreeD;
             self.apply_motion(area, detail);
@@ -1237,9 +1234,7 @@ impl LeechView {
             matched_sorted.iter().map(|path| path.as_path()).collect();
         cells
             .iter()
-            .map(|cell| {
-                !cell.is_rest && !cell_has_match(&cell.path, &matched_sorted, &matched_set)
-            })
+            .map(|cell| !cell.is_rest && !cell_has_match(&cell.path, &matched_sorted, &matched_set))
             .collect()
     }
 
@@ -2053,7 +2048,11 @@ impl Render for LeechView {
                     },
                     false,
                 )
-                .w(px(if cfg!(target_os = "macos") { 76.0 } else { 52.0 }))
+                .w(px(if cfg!(target_os = "macos") {
+                    76.0
+                } else {
+                    52.0
+                }))
                 .h(px(26.0))
                 .flex()
                 .items_center()
@@ -2073,11 +2072,9 @@ impl Render for LeechView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_click(cx.listener(
-                        |this, _event, _window, cx| {
-                            this.pick_folder(cx);
-                        },
-                    )),
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.pick_folder(cx);
+                    })),
             )
             .child(
                 button(
@@ -2390,25 +2387,21 @@ impl Render for LeechView {
                                 .flex_row()
                                 .gap_2()
                                 .children((!url.is_empty()).then(|| {
-                                    button(
-                                        "update-open",
-                                        "View on GitHub ↗".to_string(),
-                                        false,
-                                    )
-                                    .h(px(34.0))
-                                    .flex()
-                                    .items_center()
-                                    .on_click(cx.listener(
-                                        move |_this, _event, _window, _cx| {
-                                            let url = url.clone();
-                                            std::thread::spawn(move || {
-                                                crate::platform::open_path(
-                                                    std::path::Path::new(&url),
-                                                );
-                                            });
-                                        },
-                                    ))
-                                    .into_any_element()
+                                    button("update-open", "View on GitHub ↗".to_string(), false)
+                                        .h(px(34.0))
+                                        .flex()
+                                        .items_center()
+                                        .on_click(cx.listener(
+                                            move |_this, _event, _window, _cx| {
+                                                let url = url.clone();
+                                                std::thread::spawn(move || {
+                                                    crate::platform::open_path(
+                                                        std::path::Path::new(&url),
+                                                    );
+                                                });
+                                            },
+                                        ))
+                                        .into_any_element()
                                 }))
                                 .children(primary.map(|label| {
                                     div()
@@ -2589,9 +2582,11 @@ impl Render for LeechView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.replay_flow(cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.replay_flow(cx);
+                                },
+                            )),
                         )
                         .child(
                             button(
@@ -2608,10 +2603,12 @@ impl Render for LeechView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.flow_paused = !this.flow_paused;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.flow_paused = !this.flow_paused;
+                                    cx.notify();
+                                },
+                            )),
                         )
                         .child(
                             button("flow-detail", "File detail".to_string(), self.flow_detail)
@@ -4386,9 +4383,7 @@ fn paint_drop_logo(bounds: Bounds<Pixels>, level: Option<f64>, window: &mut Wind
         let line = vein_polyline(seed, width * 0.72, height * 0.62, 0);
         let points: Vec<MatPoint> = line
             .into_iter()
-            .map(|point| {
-                MatPoint::new(width * 0.14 + point.x, height * 0.30 + point.y)
-            })
+            .map(|point| MatPoint::new(width * 0.14 + point.x, height * 0.30 + point.y))
             .collect();
         paint_polyline(
             window,
@@ -4738,10 +4733,7 @@ fn paint_tiles_3d(
     // the next layer descends into).
     let mut anchors: Vec<MatPoint> = Vec::new();
     for layer in 0..layers {
-        for tile in tiles
-            .iter()
-            .filter(|tile| tile.layer == layer)
-        {
+        for tile in tiles.iter().filter(|tile| tile.layer == layer) {
             let Some(faces) = tile.faces else {
                 continue;
             };
@@ -4756,10 +4748,7 @@ fn paint_tiles_3d(
                 paint_polygon(window, origin, &polygon, color.into());
             }
         }
-        for tile in tiles
-            .iter()
-            .filter(|tile| tile.layer == layer)
-        {
+        for tile in tiles.iter().filter(|tile| tile.layer == layer) {
             let Some(faces) = tile.faces else {
                 continue;
             };
@@ -4806,7 +4795,14 @@ fn paint_tiles_3d(
                         1.1,
                         with_alpha(
                             rgb(if wet { 0xff8a7a } else { BONE_HEX }).into(),
-                            tile.alpha * if tile.lit { 0.75 } else if wet { 0.40 } else { 0.16 },
+                            tile.alpha
+                                * if tile.lit {
+                                    0.75
+                                } else if wet {
+                                    0.40
+                                } else {
+                                    0.16
+                                },
                         ),
                         false,
                     );
@@ -4882,7 +4878,10 @@ fn paint_tiles_3d(
             anchors.push(center);
         }
         // Dark label chips on large depth-0 tiles.
-        for tile in tiles.iter().filter(|tile| tile.layer == layer && tile.depth == 0) {
+        for tile in tiles
+            .iter()
+            .filter(|tile| tile.layer == layer && tile.depth == 0)
+        {
             let Some(faces) = tile.faces else {
                 continue;
             };

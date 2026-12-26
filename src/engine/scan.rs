@@ -41,12 +41,12 @@ use super::cargo::{
     ConfigEntry, configured_target_exact, win_cache_tag_exact, win_cargo_alias_marks,
     win_case_flags,
 };
-#[cfg(windows)]
-use super::classify::{MARK_WIN_CARGO_TARGET, windows_project_root};
 use super::classify::{
     Cleanup, KINDS, Kind, MARK_BARE, MARK_CACHE_TAG, MARK_CARGO, MARK_GIT, classify,
     holds_projects, mark_of,
 };
+#[cfg(windows)]
+use super::classify::{MARK_WIN_CARGO_TARGET, windows_project_root};
 #[cfg(target_os = "linux")]
 use super::classify::{linux_cleanup, linux_cleanup_start, linux_extra_roots};
 use super::worktrees::linked_gitdir;
@@ -775,9 +775,8 @@ fn list_entries(path: &Path) -> (Vec<ListedEntry>, bool) {
         // SAFETY: fd is the open folder, want is the documented
         // attrlist, buffer is writable for its length, and 0x21 is
         // FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED (upstream OPTIONS).
-        let count = unsafe {
-            getattrlistbulk(fd, &mut want, buffer.as_mut_ptr(), buffer.len(), 0x21)
-        };
+        let count =
+            unsafe { getattrlistbulk(fd, &mut want, buffer.as_mut_ptr(), buffer.len(), 0x21) };
         if count < 0 {
             denied = true;
             break;
@@ -1196,8 +1195,7 @@ fn scan_dir(
             // when this directory is proven case-insensitive
             // (upstream `list_windows` + `win_cargo_alias_marks`).
             #[cfg(windows)]
-            if entry.win_attrs.is_some_and(|attrs| !win_skip(attrs))
-                && !win_skip_name(&entry.name)
+            if entry.win_attrs.is_some_and(|attrs| !win_skip(attrs)) && !win_skip_name(&entry.name)
             {
                 if entry.is_dir
                     && entry.name != "target"
@@ -1239,11 +1237,8 @@ fn scan_dir(
     }
     #[cfg(windows)]
     if aliases != 0 && !node.denied && !ctx.cancelled() {
-        own_marks |= win_cargo_alias_marks(
-            aliases,
-            own_marks & MARK_CARGO != 0,
-            win_case_flags(path),
-        );
+        own_marks |=
+            win_cargo_alias_marks(aliases, own_marks & MARK_CARGO != 0, win_case_flags(path));
     }
     node.marks = own_marks;
 
@@ -1364,8 +1359,7 @@ fn scan_dir(
         // bulk listing already reported mount status on macOS.
         #[cfg(not(target_os = "macos"))]
         if let Some(meta) = fs::metadata(child_path).ok()
-            && ((ctx.root_dev != 0 && device(&meta) != ctx.root_dev)
-                || is_mount_root(child_path))
+            && ((ctx.root_dev != 0 && device(&meta) != ctx.root_dev) || is_mount_root(child_path))
         {
             // Mounted subdirectory: skip it, mark incomplete.
             return (
@@ -1912,7 +1906,11 @@ mod tests {
         };
         put32(&mut raw, 0, len as u32);
         // common: error | name | device | objtype | modtime | flags | fileid
-        put32(&mut raw, 4, 0x2000_0000 | 0x1 | 0x2 | 0x8 | 0x400 | 0x4_0000 | 0x200_0000);
+        put32(
+            &mut raw,
+            4,
+            0x2000_0000 | 0x1 | 0x2 | 0x8 | 0x400 | 0x4_0000 | 0x200_0000,
+        );
         put32(&mut raw, 12, 0x4); // dir: mount status
         put32(&mut raw, 16, 0x5); // file: link count | allocated size
         put32(&mut raw, 20, 0x1100); // more: clone ID | clone refcount

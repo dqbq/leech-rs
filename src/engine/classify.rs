@@ -597,10 +597,7 @@ mod tests {
         );
         assert_eq!(classify("TARGET", "app", "", 0, MARK_CARGO, true), None);
         assert_eq!(classify("TARGET", "app", "", 0, aliases, false), None);
-        assert_eq!(
-            classify("targets", "app", "", 0, aliases, true),
-            None
-        );
+        assert_eq!(classify("targets", "app", "", 0, aliases, true), None);
     }
 
     #[test]
