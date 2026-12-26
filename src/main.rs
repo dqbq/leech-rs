@@ -6,7 +6,9 @@
 //! matching the upstream output shape.
 
 mod engine;
+mod platform;
 mod ui;
+mod volumes;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

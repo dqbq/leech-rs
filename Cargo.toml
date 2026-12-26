@@ -10,6 +10,9 @@ repository = "https://github.com/turjaun985123/leech-rs"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.192"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

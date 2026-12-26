@@ -11,21 +11,34 @@ This is a Rust port of [cyriltovena/leech](https://github.com/cyriltovena/leech)
 
 ## Status
 
-Wave 1 — core loop, **not parity yet**. What works:
+Wave 2 — **not parity yet** (36 DONE / 14 PARTIAL / 28 MISSING of 78
+rows). What works:
 
 - Parallel scan with upstream semantics: allocated blocks, mounted
-  subdirectories skipped, directory symlinks not followed, hard links
-  counted once, unreadable folders reported as private.
+  subdirectories skipped (device change + `statx` mount-root, so bind
+  mounts too), directory symlinks not followed, hard links counted
+  once, unreadable folders reported as private, `CACHEDIR.TAG`
+  signature verified. The map draws live while scanning; starting a
+  new scan cancels the old one.
 - Bloat classification ported rule-for-rule from upstream `bloat.blood`
   (15 categories).
-- Squarified treemap with labels, header summary, click a folder to
-  enter it, Esc/Backspace or **Up** to go back, Ctrl+R / **Rescan**.
+- Squarified treemap with labels, header summary, single-click to
+  inspect, double-click to enter, breadcrumb click-to-jump, hover
+  footer, Esc/Backspace or **Up** to go back, Ctrl+R / **Rescan**.
+- Search + filters scoped to the current folder: AND terms over path
+  and category, category multi-select, minimum size, unchanged-for
+  age, Matches-only map resizing, Reset.
+- Inspector sidebar (title, category, path, size, age, remedy) with
+  Open / Reveal / Copy Path; folder picker (Ctrl+O, Zenity on Linux),
+  Home and Volumes.
+- Cleanup list with sort, paging, multi-select across pages and a
+  review screen. **No deletion yet** — moving to Trash is wave 3.
 - `leech-rs ROOT --time` prints scan statistics without a window, in the
   upstream output shape.
 
 The full feature-by-feature contract, including everything still missing
-(search/filters, cleanup + Trash, worktrees, 3D/liquid view, updates,
-menu bar, Windows), is in [docs/PARITY.md](docs/PARITY.md).
+(Trash, worktrees, 3D/liquid view, updates, menu bar, Windows), is in
+[docs/PARITY.md](docs/PARITY.md).
 
 ## Run
 
