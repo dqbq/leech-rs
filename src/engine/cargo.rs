@@ -54,8 +54,7 @@ pub fn declared_target(project: &Path, bytes: &[u8]) -> Option<PathBuf> {
         ["..", leaf] => (project.parent()?.to_path_buf(), *leaf),
         _ => return None,
     };
-    if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains(':') || leaf.contains('{')
-    {
+    if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains(':') || leaf.contains('{') {
         return None;
     }
     Some(base.join(leaf))

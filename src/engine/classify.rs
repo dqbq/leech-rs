@@ -623,9 +623,17 @@ mod tests {
             "/var/cache/libdnf5",
             "/var/cache/zypp/packages",
         ] {
-            assert_eq!(linux_cleanup(Path::new(path), &[]), Cleanup::Managed, "{path}");
+            assert_eq!(
+                linux_cleanup(Path::new(path), &[]),
+                Cleanup::Managed,
+                "{path}"
+            );
             let child = format!("{path}/child");
-            assert_eq!(linux_cleanup(Path::new(&child), &[]), Cleanup::Normal, "{child}");
+            assert_eq!(
+                linux_cleanup(Path::new(&child), &[]),
+                Cleanup::Normal,
+                "{child}"
+            );
             let deep = format!("{path}/child/GPUCache");
             assert_eq!(
                 linux_cleanup_start(Path::new(&deep), &[]),
@@ -680,7 +688,11 @@ mod tests {
             "/home/user/.cache/flatpak",
             "/.cargo/registry",
         ] {
-            assert_eq!(linux_cleanup(Path::new(path), &[]), Cleanup::Managed, "{path}");
+            assert_eq!(
+                linux_cleanup(Path::new(path), &[]),
+                Cleanup::Managed,
+                "{path}"
+            );
         }
         // No component before the suffix: upstream's leading slash fails.
         assert_eq!(

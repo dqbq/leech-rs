@@ -366,9 +366,7 @@ pub fn review_tree(path: &Path, runner: &dyn GitRunner) -> Review {
         r.verdict = "Keep · Git operation in progress".to_owned();
     } else if detached {
         r.verdict = "Keep · detached HEAD".to_owned();
-    } else if r.local == "Local changes or untracked files"
-        || r.local == "Ignored files present"
-    {
+    } else if r.local == "Local changes or untracked files" || r.local == "Ignored files present" {
         r.verdict = "Keep · inspect local files".to_owned();
     } else if r.local != "Clean" {
         r.verdict = "Keep · incomplete checks".to_owned();
@@ -385,8 +383,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    const STATUS_ARGS: &str =
-        "status --porcelain=v1 --untracked-files=normal --ignored=matching --ignore-submodules=none";
+    const STATUS_ARGS: &str = "status --porcelain=v1 --untracked-files=normal --ignored=matching --ignore-submodules=none";
 
     fn fixture(tag: &str) -> PathBuf {
         let dir =
@@ -406,7 +403,8 @@ mod tests {
 
     impl FakeGit {
         fn set(&mut self, args: &str, out: Option<&str>) {
-            self.responses.insert(args.to_owned(), out.map(str::to_owned));
+            self.responses
+                .insert(args.to_owned(), out.map(str::to_owned));
         }
 
         fn set_raw(&mut self, args: &str, out: Option<(&str, &str)>) {
@@ -439,7 +437,10 @@ mod tests {
     /// its cached upstream. Tests mutate one answer at a time.
     fn clean_fake(gitdir: &Path) -> FakeGit {
         let mut fake = FakeGit::default();
-        fake.set("rev-parse --absolute-git-dir", Some(&gitdir.to_string_lossy()));
+        fake.set(
+            "rev-parse --absolute-git-dir",
+            Some(&gitdir.to_string_lossy()),
+        );
         fake.set("rev-parse --verify HEAD", Some("abc123"));
         fake.set("branch --show-current", Some("feature"));
         fake.set_raw(STATUS_ARGS, Some(("", "")));
@@ -472,7 +473,10 @@ mod tests {
     #[test]
     fn parse_gitdir_file_rejects_everything_else() {
         // Submodule: points into modules/, not worktrees/.
-        assert_eq!(parse_gitdir_file("gitdir: /home/u/repo/.git/modules/sub"), None);
+        assert_eq!(
+            parse_gitdir_file("gitdir: /home/u/repo/.git/modules/sub"),
+            None
+        );
         // Main checkout shape and plain config content.
         assert_eq!(parse_gitdir_file("gitdir: /home/u/repo/.git"), None);
         assert_eq!(
@@ -483,7 +487,10 @@ mod tests {
         // Prefix must be exactly "gitdir: ".
         assert_eq!(parse_gitdir_file("gitdir:/x/.git/worktrees/y"), None);
         // A second line disqualifies the file.
-        assert_eq!(parse_gitdir_file("gitdir: /x/.git/worktrees/y\nextra"), None);
+        assert_eq!(
+            parse_gitdir_file("gitdir: /x/.git/worktrees/y\nextra"),
+            None
+        );
         // "worktrees" must be the second-to-last part.
         assert_eq!(parse_gitdir_file("gitdir: /x/.git/worktrees/y/sub"), None);
         assert_eq!(parse_gitdir_file("gitdir: worktrees/y"), None);
@@ -597,7 +604,10 @@ mod tests {
         let gitdir = make_gitdir(&root);
 
         let mut fake = clean_fake(&gitdir);
-        fake.set_raw(STATUS_ARGS, Some(("", "warning: could not open directory\n")));
+        fake.set_raw(
+            STATUS_ARGS,
+            Some(("", "warning: could not open directory\n")),
+        );
         let r = review_tree(&root.join("wt"), &fake);
         assert_eq!(r.local, "Local state incomplete");
         assert_eq!(r.verdict, "Keep · incomplete checks");

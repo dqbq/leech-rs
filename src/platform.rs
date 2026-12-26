@@ -325,7 +325,10 @@ fn system_trash(path: &Path) -> Result<(), String> {
     if !trash_path_is_safe(path) {
         return Err("Cannot safely move this path to Trash".to_string());
     }
-    run_trash_tool("gio", &[OsStr::new("trash"), OsStr::new("--"), path.as_os_str()])
+    run_trash_tool(
+        "gio",
+        &[OsStr::new("trash"), OsStr::new("--"), path.as_os_str()],
+    )
 }
 
 /// macOS, upstream `trash_path`: `/usr/bin/trash <path>`, with no

@@ -26,9 +26,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::classify::Kind;
 #[cfg(target_os = "linux")]
 use super::classify::{Cleanup, linux_cleanup_start};
-use super::classify::Kind;
 use super::scan::{EntryId, Item};
 
 /// Upstream's refusal when an item no longer matches the scan.
@@ -41,6 +41,9 @@ const UNSAFE_PATH: &str = "Cannot safely move this path to Trash";
 /// Whether a folder name is protected from manual cleanup. Ported
 /// exactly from upstream `protected_folder`; the caller lowercases the
 /// name first, as upstream's `personal_name` and scan both do.
+// Manual (personal-folder) selection is a later wave; the rules are
+// ported and unit-tested now so eligibility cannot drift.
+#[allow(dead_code)]
 pub fn protected_folder(name: &str) -> bool {
     name == "library"
         || name == "system"
@@ -59,6 +62,7 @@ pub fn protected_folder(name: &str) -> bool {
 /// standard home folders themselves are never personal cleanup
 /// targets. Manual cleanup never makes a folder a suggested cleanup
 /// candidate.
+#[allow(dead_code)]
 pub fn personal_name(path: &Path, home: &Path) -> bool {
     let home_text = home.to_string_lossy();
     let path_text = path.to_string_lossy();
@@ -371,13 +375,28 @@ mod tests {
             assert!(!personal_name(&home.join(name), home), "{name}");
         }
         // A protected component anywhere below home refuses the path.
-        assert!(!personal_name(Path::new("/home/tester/Library/Caches/app"), home));
-        assert!(!personal_name(Path::new("/home/tester/proj/Library/cache"), home));
-        assert!(!personal_name(Path::new("/home/tester/Apps/Foo.app/Contents"), home));
+        assert!(!personal_name(
+            Path::new("/home/tester/Library/Caches/app"),
+            home
+        ));
+        assert!(!personal_name(
+            Path::new("/home/tester/proj/Library/cache"),
+            home
+        ));
+        assert!(!personal_name(
+            Path::new("/home/tester/Apps/Foo.app/Contents"),
+            home
+        ));
         // Ordinary project folders are personal, including below a
         // standard folder (only the folder itself is protected).
-        assert!(personal_name(Path::new("/home/tester/proj/node_modules"), home));
-        assert!(personal_name(Path::new("/home/tester/Downloads/old-build"), home));
+        assert!(personal_name(
+            Path::new("/home/tester/proj/node_modules"),
+            home
+        ));
+        assert!(personal_name(
+            Path::new("/home/tester/Downloads/old-build"),
+            home
+        ));
     }
 
     #[test]
@@ -390,7 +409,10 @@ mod tests {
         assert!(!personal_name(Path::new("/home/other/proj"), home));
         assert!(!personal_name(home, home));
         assert!(!personal_name(Path::new("/home/tester2/proj"), home));
-        assert!(!personal_name(Path::new("/home/tester/proj"), Path::new("/")));
+        assert!(!personal_name(
+            Path::new("/home/tester/proj"),
+            Path::new("/")
+        ));
         // Malformed names: doubled slash, replacement character,
         // newline.
         assert!(!personal_name(Path::new("/home/tester//proj"), home));
@@ -444,11 +466,17 @@ mod tests {
 
         let mut it = base();
         it.kind = Kind::Tree;
-        assert_eq!(trash_block_reason(&it, root), Some("Review only · no files will move"));
+        assert_eq!(
+            trash_block_reason(&it, root),
+            Some("Review only · no files will move")
+        );
 
         let mut it = base();
         it.kind = Kind::Trash;
-        assert_eq!(trash_block_reason(&it, root), Some("Empty the Trash to free the space"));
+        assert_eq!(
+            trash_block_reason(&it, root),
+            Some("Empty the Trash to free the space")
+        );
 
         let mut it = base();
         it.incomplete = true;
@@ -463,7 +491,10 @@ mod tests {
         assert_eq!(trash_block_reason(&it, root), Some("Nothing to move"));
 
         let it = item(PathBuf::from("/scan"));
-        assert_eq!(trash_block_reason(&it, root), Some("Scan root · review only"));
+        assert_eq!(
+            trash_block_reason(&it, root),
+            Some("Scan root · review only")
+        );
     }
 
     #[cfg(unix)]

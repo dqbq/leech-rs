@@ -665,7 +665,11 @@ impl Render for LeechView {
                             String::new()
                         },
                     ) + &if self.space.total > 0 {
-                        format!("  ·  {}", self.space.gauge_text())
+                        format!(
+                            "  ·  {} ({:.0}% used)",
+                            self.space.gauge_text(),
+                            self.space.used_fraction().unwrap_or(0.0) * 100.0
+                        )
                     } else {
                         String::new()
                     },
@@ -804,36 +808,26 @@ impl Render for LeechView {
                             .child(search_label),
                     )
                     .child(
-                        button(
-                            "mode-cleanup",
-                            "Cleanup".to_string(),
-                            !self.filter.trees,
-                        )
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
+                        button("mode-cleanup", "Cleanup".to_string(), !self.filter.trees).on_click(
+                            cx.listener(|this, _event, _window, cx| {
                                 if this.filter.trees {
                                     this.filter.trees = false;
                                     this.filter_changed();
                                     cx.notify();
                                 }
-                            },
-                        )),
+                            }),
+                        ),
                     )
                     .child(
-                        button(
-                            "mode-trees",
-                            "Worktrees".to_string(),
-                            self.filter.trees,
-                        )
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
+                        button("mode-trees", "Worktrees".to_string(), self.filter.trees).on_click(
+                            cx.listener(|this, _event, _window, cx| {
                                 if !this.filter.trees {
                                     this.filter.trees = true;
                                     this.filter_changed();
                                     cx.notify();
                                 }
-                            },
-                        )),
+                            }),
+                        ),
                     )
                     .child(
                         button(
@@ -925,27 +919,23 @@ impl Render for LeechView {
                     let volume = volume.clone();
                     let space = space_of(&volume.path);
                     let label = if space.total > 0 {
-                        format!(
-                            "{} · {}",
-                            volume.path.to_string_lossy(),
-                            space.gauge_text()
-                        )
+                        format!("{} · {}", volume.path.to_string_lossy(), space.gauge_text())
                     } else {
                         volume.path.to_string_lossy().into_owned()
                     };
                     let active = volume.path == self.root_path;
                     button(("volume", index), label, active)
                         .text_sm()
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            match validate_mount(&volume) {
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| match validate_mount(&volume) {
                                 Ok(path) => this.set_root(path, cx),
                                 Err(problem) => {
                                     this.note = Some(problem);
                                     this.show_volumes = false;
                                     cx.notify();
                                 }
-                            }
-                        }))
+                            },
+                        ))
                         .into_any_element()
                 })
                 .collect();
@@ -1054,53 +1044,51 @@ impl Render for LeechView {
                                         )),
                                 ),
                         )
-                        .children(
-                            (inspect.status.starts_with("Linked worktree")).then(|| {
-                                let check_path = path.clone();
-                                let checking = self.checking;
-                                let review_lines: Vec<AnyElement> = match &self.review {
-                                    Some((reviewed, review)) if *reviewed == path => [
-                                        review.branch.clone(),
-                                        review.local.clone(),
-                                        review.remote.clone(),
-                                        review.pr.clone(),
-                                        review.verdict.clone(),
-                                    ]
-                                    .into_iter()
-                                    .map(|line| {
-                                        div()
-                                            .text_sm()
-                                            .text_color(rgb(0x94a3b8))
-                                            .child(line)
-                                            .into_any_element()
-                                    })
-                                    .collect(),
-                                    _ => Vec::new(),
-                                };
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        button(
-                                            "inspect-check",
-                                            if checking {
-                                                "Checking…".to_string()
-                                            } else {
-                                                "Check local state".to_string()
-                                            },
-                                            checking,
-                                        )
-                                        .on_click(cx.listener(
-                                            move |this, _event, _window, cx| {
-                                                this.check_worktree(check_path.clone(), cx);
-                                            },
-                                        )),
+                        .children((inspect.status.starts_with("Linked worktree")).then(|| {
+                            let check_path = path.clone();
+                            let checking = self.checking;
+                            let review_lines: Vec<AnyElement> = match &self.review {
+                                Some((reviewed, review)) if *reviewed == path => [
+                                    review.branch.clone(),
+                                    review.local.clone(),
+                                    review.remote.clone(),
+                                    review.pr.clone(),
+                                    review.verdict.clone(),
+                                ]
+                                .into_iter()
+                                .map(|line| {
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(0x94a3b8))
+                                        .child(line)
+                                        .into_any_element()
+                                })
+                                .collect(),
+                                _ => Vec::new(),
+                            };
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    button(
+                                        "inspect-check",
+                                        if checking {
+                                            "Checking…".to_string()
+                                        } else {
+                                            "Check local state".to_string()
+                                        },
+                                        checking,
                                     )
-                                    .children(review_lines)
-                                    .into_any_element()
-                            }),
-                        )
+                                    .on_click(cx.listener(
+                                        move |this, _event, _window, cx| {
+                                            this.check_worktree(check_path.clone(), cx);
+                                        },
+                                    )),
+                                )
+                                .children(review_lines)
+                                .into_any_element()
+                        }))
                         .into_any_element()
                 });
                 div()
@@ -1211,15 +1199,12 @@ impl Render for LeechView {
                                             .child(item.path.to_string_lossy().into_owned()),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(0xf87171))
-                                    .child(match block_reason {
-                                        Some(reason) => reason.to_string(),
-                                        None => item.kind.label().to_string(),
-                                    }),
-                            )
+                            .child(div().text_sm().text_color(rgb(0xf87171)).child(
+                                match block_reason {
+                                    Some(reason) => reason.to_string(),
+                                    None => item.kind.label().to_string(),
+                                },
+                            ))
                             .child(div().child(size_text(item.bytes)))
                             .child(
                                 div()
@@ -1333,14 +1318,17 @@ impl Render for LeechView {
                                     "Review".to_string(),
                                     !self.selection.is_empty(),
                                 )
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    if !this.selection.is_empty() {
-                                        this.view = View::Review;
-                                        this.armed = false;
-                                        cx.notify();
-                                    }
-                                }))
-                            })))
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        if !this.selection.is_empty() {
+                                            this.view = View::Review;
+                                            this.armed = false;
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                            })),
+                    )
                     .children(reviewing.then(|| {
                         div()
                             .px_4()
@@ -1388,30 +1376,29 @@ impl Render for LeechView {
             .clone()
             .or_else(|| self.hover.clone())
             .unwrap_or_else(|| match &disk {
-            Some(disk) => match disk
-                .items
-                .iter()
-                .find(|item| item.kind != Kind::Tree)
-                .or_else(|| disk.items.first())
-            {
-                Some(item) => {
-                    let inspect = inspect_item(item, &disk.root.path, now);
-                    format!(
-                        "Largest: {} ({}) · {} · {} · changed {} · {}",
-                        inspect.title,
-                        item.path.display(),
-                        item.kind.label(),
-                        size_text(item.bytes),
-                        age_text(inspect.age_days),
-                        item.kind.remedy()
-                    )
-                }
-                None => {
-                    "Click to inspect · double-click to enter · Ctrl+O opens a folder".to_string()
-                }
-            },
-            None => "Scanning…".to_string(),
-        });
+                Some(disk) => match disk
+                    .items
+                    .iter()
+                    .find(|item| item.kind != Kind::Tree)
+                    .or_else(|| disk.items.first())
+                {
+                    Some(item) => {
+                        let inspect = inspect_item(item, &disk.root.path, now);
+                        format!(
+                            "Largest: {} ({}) · {} · {} · changed {} · {}",
+                            inspect.title,
+                            item.path.display(),
+                            item.kind.label(),
+                            size_text(item.bytes),
+                            age_text(inspect.age_days),
+                            item.kind.remedy()
+                        )
+                    }
+                    None => "Click to inspect · double-click to enter · Ctrl+O opens a folder"
+                        .to_string(),
+                },
+                None => "Scanning…".to_string(),
+            });
         let can_go_up = !self.stack.is_empty();
         let in_cleanup = self.view != View::Map;
 

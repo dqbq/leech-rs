@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::cargo::configured_target;
 use super::classify::{
-    Cleanup, KINDS, Kind, MARK_BARE, MARK_CARGO, MARK_CACHE_TAG, MARK_GIT, classify,
+    Cleanup, KINDS, Kind, MARK_BARE, MARK_CACHE_TAG, MARK_CARGO, MARK_GIT, classify,
     holds_projects, mark_of,
 };
 #[cfg(target_os = "linux")]
@@ -181,6 +181,7 @@ struct Context {
     cancel: Arc<AtomicBool>,
     progress: Option<ProgressFn>,
     /// Configured Linux manager roots (CARGO_HOME, Flatpak dirs…).
+    #[cfg(target_os = "linux")]
     extra_roots: Vec<PathBuf>,
 }
 
@@ -339,7 +340,7 @@ pub fn scan_with(root: &Path, cancel: Arc<AtomicBool>, progress: Option<Progress
         }
     };
     #[cfg(not(target_os = "linux"))]
-    let (root_owned, root_cleanup, extra_roots) = (root.to_path_buf(), Cleanup::Normal, Vec::new());
+    let (root_owned, root_cleanup) = (root.to_path_buf(), Cleanup::Normal);
     let root = root_owned.as_path();
     let root_meta = fs::metadata(root).ok();
     let ctx = Context {
@@ -347,6 +348,7 @@ pub fn scan_with(root: &Path, cancel: Arc<AtomicBool>, progress: Option<Progress
         seen_links: Mutex::new(HashSet::new()),
         cancel,
         progress,
+        #[cfg(target_os = "linux")]
         extra_roots,
     };
     let root_str = root.to_string_lossy();
@@ -591,7 +593,10 @@ fn scan_dir(
                     continue;
                 }
             }
-            if mark == MARK_GIT && regular && let Some(gitdir) = linked_gitdir(path) {
+            if mark == MARK_GIT
+                && regular
+                && let Some(gitdir) = linked_gitdir(path)
+            {
                 node.linked = true;
                 node.gitdir = Some(gitdir);
             }
@@ -772,8 +777,7 @@ fn scan_dir(
 
     node.contains_checkout =
         own_marks & MARK_GIT != 0 || node.children.iter().any(|c| c.contains_checkout);
-    node.contains_managed =
-        node.managed_data || node.children.iter().any(|c| c.contains_managed);
+    node.contains_managed = node.managed_data || node.children.iter().any(|c| c.contains_managed);
     for child in &node.children {
         node.bytes += child.bytes;
         node.files += child.files;
@@ -999,7 +1003,11 @@ mod tests {
         assert!(managed.iter().all(|i| i.kind == Kind::Packages));
         // The GPUCache inside the registry is not a separate item.
         assert_eq!(disk.items.len(), 3, "items {:?}", disk.items);
-        assert!(disk.items.iter().any(|i| i.kind == Kind::Node && !i.inspect_only));
+        assert!(
+            disk.items
+                .iter()
+                .any(|i| i.kind == Kind::Node && !i.inspect_only)
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1047,11 +1055,7 @@ mod tests {
 
         let disk = scan(&root);
         assert_eq!(disk.linked_worktrees, 1);
-        let trees: Vec<&Item> = disk
-            .items
-            .iter()
-            .filter(|i| i.kind == Kind::Tree)
-            .collect();
+        let trees: Vec<&Item> = disk.items.iter().filter(|i| i.kind == Kind::Tree).collect();
         assert_eq!(trees.len(), 1);
         assert_eq!(trees[0].name, "wt");
         assert!(trees[0].bytes >= 20_000);

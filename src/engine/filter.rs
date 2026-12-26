@@ -119,7 +119,10 @@ impl Filter {
         // children; covered worktrees are not listed twice.
         let mut kept: Vec<&Item> = Vec::new();
         for item in matched {
-            if !kept.iter().any(|parent| item.path.starts_with(&parent.path)) {
+            if !kept
+                .iter()
+                .any(|parent| item.path.starts_with(&parent.path))
+            {
                 kept.push(item);
             }
         }

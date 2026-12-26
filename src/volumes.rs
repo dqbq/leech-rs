@@ -371,15 +371,24 @@ mod tests {
         assert_eq!(unknown.used_fraction(), None);
         assert_eq!(unknown.gauge_text(), "");
 
-        let half = Space { total: 100_000_000_000, free: 50_000_000_000 };
+        let half = Space {
+            total: 100_000_000_000,
+            free: 50_000_000_000,
+        };
         assert_eq!(half.used_fraction(), Some(0.5));
         assert_eq!(half.gauge_text(), "50.0 GB free of 100.0 GB");
 
-        let full = Space { total: 100, free: 0 };
+        let full = Space {
+            total: 100,
+            free: 0,
+        };
         assert_eq!(full.used_fraction(), Some(1.0));
 
         // More free than total clamps to empty, never negative.
-        let over = Space { total: 100, free: 250 };
+        let over = Space {
+            total: 100,
+            free: 250,
+        };
         assert_eq!(over.used_fraction(), Some(0.0));
     }
 
@@ -397,7 +406,12 @@ mod tests {
         let dir = temp_dir("space");
         let space = space_of(&dir);
         assert!(space.total > 0, "total {}", space.total);
-        assert!(space.free <= space.total, "free {} of {}", space.free, space.total);
+        assert!(
+            space.free <= space.total,
+            "free {} of {}",
+            space.free,
+            space.total
+        );
         // A path that does not exist reports unknown, not a guess.
         assert_eq!(space_of(&dir.join("missing")), Space::default());
         let _ = std::fs::remove_dir_all(&dir);
@@ -406,10 +420,16 @@ mod tests {
     #[test]
     fn validate_mount_accepts_a_real_folder() {
         let dir = temp_dir("validate");
-        let volume = Volume { id: 0, path: dir.clone() };
+        let volume = Volume {
+            id: 0,
+            path: dir.clone(),
+        };
         let resolved = validate_mount(&volume).unwrap();
         assert!(resolved.is_dir());
-        assert_eq!(resolved.canonicalize().unwrap(), dir.canonicalize().unwrap());
+        assert_eq!(
+            resolved.canonicalize().unwrap(),
+            dir.canonicalize().unwrap()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -418,7 +438,10 @@ mod tests {
     fn validate_mount_rejects_a_foreign_mount_id() {
         let dir = temp_dir("foreign");
         // Upstream's bogus id: no live mount carries it.
-        let volume = Volume { id: 0xFFFF_FFFF, path: dir.clone() };
+        let volume = Volume {
+            id: 0xFFFF_FFFF,
+            path: dir.clone(),
+        };
         assert_eq!(
             validate_mount(&volume).unwrap_err(),
             "That volume is no longer mounted. Open Volumes to refresh."
@@ -429,7 +452,10 @@ mod tests {
     #[test]
     fn validate_mount_rejects_missing_and_file_paths() {
         let dir = temp_dir("missing");
-        let missing = Volume { id: 0, path: dir.join("no-such-folder") };
+        let missing = Volume {
+            id: 0,
+            path: dir.join("no-such-folder"),
+        };
         assert_eq!(
             validate_mount(&missing).unwrap_err(),
             "The selected folder is not available or cannot be read."
