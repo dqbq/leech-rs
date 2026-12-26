@@ -15,6 +15,10 @@ pub mod frames;
 pub mod inspect;
 #[allow(dead_code)]
 pub mod material;
+// Menu-bar summary: the panel lane is its caller; parts of the
+// surface (clear on Trash, meter maths) land with that wiring.
+#[allow(dead_code)]
+pub mod menu_summary;
 pub mod render;
 pub mod scan;
 pub mod trash;

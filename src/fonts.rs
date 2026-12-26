@@ -19,11 +19,15 @@ use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, point};
 
 pub const SERIF_FAMILY: &str = "Source Serif 4 Display";
 pub const SANS_FAMILY: &str = "Inter";
+pub const BENGALI_FAMILY: &str = "Noto Sans Bengali";
 
 const SERIF_BYTES: &[u8] = include_bytes!("../assets/fonts/SourceSerif4Display-Regular.ttf");
 const SANS_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 const SANS_MEDIUM_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
 const SANS_SEMIBOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
+const BENGALI_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSansBengali-Regular.ttf");
+const BENGALI_SEMIBOLD_BYTES: &[u8] =
+    include_bytes!("../assets/fonts/NotoSansBengali-SemiBold.ttf");
 
 /// Every embedded face, for GPUI `text_system().add_fonts`.
 pub fn embedded() -> Vec<Cow<'static, [u8]>> {
@@ -32,6 +36,8 @@ pub fn embedded() -> Vec<Cow<'static, [u8]>> {
         Cow::Borrowed(SANS_BYTES),
         Cow::Borrowed(SANS_MEDIUM_BYTES),
         Cow::Borrowed(SANS_SEMIBOLD_BYTES),
+        Cow::Borrowed(BENGALI_BYTES),
+        Cow::Borrowed(BENGALI_SEMIBOLD_BYTES),
     ]
 }
 
@@ -43,6 +49,24 @@ pub enum Face {
     Sans,
     SansMedium,
     SansSemiBold,
+    Bengali,
+    BengaliSemiBold,
+}
+
+/// The face that actually carries `ch`: Bengali block characters
+/// route to the bundled Noto Sans Bengali (semibold when the
+/// requested face is semibold), everything else stays as asked.
+/// Folder names in Bengali must render in the window and in
+/// `--shot`, not as `.notdef` boxes.
+fn face_for(face: Face, ch: char) -> Face {
+    if ('\u{0980}'..='\u{09ff}').contains(&ch) {
+        match face {
+            Face::SansSemiBold | Face::BengaliSemiBold => Face::BengaliSemiBold,
+            _ => Face::Bengali,
+        }
+    } else {
+        face
+    }
 }
 
 fn font(face: Face) -> &'static FontRef<'static> {
@@ -50,11 +74,15 @@ fn font(face: Face) -> &'static FontRef<'static> {
     static SANS: OnceLock<FontRef<'static>> = OnceLock::new();
     static MEDIUM: OnceLock<FontRef<'static>> = OnceLock::new();
     static SEMIBOLD: OnceLock<FontRef<'static>> = OnceLock::new();
+    static BENGALI: OnceLock<FontRef<'static>> = OnceLock::new();
+    static BENGALI_SEMIBOLD: OnceLock<FontRef<'static>> = OnceLock::new();
     let (slot, bytes) = match face {
         Face::Serif => (&SERIF, SERIF_BYTES),
         Face::Sans => (&SANS, SANS_BYTES),
         Face::SansMedium => (&MEDIUM, SANS_MEDIUM_BYTES),
         Face::SansSemiBold => (&SEMIBOLD, SANS_SEMIBOLD_BYTES),
+        Face::Bengali => (&BENGALI, BENGALI_BYTES),
+        Face::BengaliSemiBold => (&BENGALI_SEMIBOLD, BENGALI_SEMIBOLD_BYTES),
     };
     slot.get_or_init(|| FontRef::try_from_slice(bytes).expect("bundled font parses"))
 }
@@ -62,16 +90,19 @@ fn font(face: Face) -> &'static FontRef<'static> {
 /// Measured advance width of `text` at `px` (real advances +
 /// kerning), for fitting and ellipsis decisions.
 pub fn measure(face: Face, text: &str, px: f64) -> f64 {
-    let scaled = font(face).as_scaled(PxScale::from(px as f32));
     let mut width = 0.0f32;
-    let mut previous: Option<GlyphId> = None;
+    let mut previous: Option<(Face, GlyphId)> = None;
     for ch in text.chars() {
+        let face = face_for(face, ch);
+        let scaled = font(face).as_scaled(PxScale::from(px as f32));
         let id = scaled.glyph_id(ch);
-        if let Some(prev) = previous {
-            width += scaled.kern(prev, id);
+        if let Some((prev_face, prev)) = previous {
+            if prev_face == face {
+                width += scaled.kern(prev, id);
+            }
         }
         width += scaled.h_advance(id);
-        previous = Some(id);
+        previous = Some((face, id));
     }
     f64::from(width)
 }
@@ -87,17 +118,20 @@ pub fn draw(
     text: &str,
     blend: &mut dyn FnMut(i32, i32, f32),
 ) -> f64 {
-    let font = font(face);
     let scale = PxScale::from(px as f32);
-    let scaled = font.as_scaled(scale);
     // Callers position by cap top; glyphs position by baseline.
-    let baseline = y as f32 + scaled.ascent();
+    let baseline = y as f32 + font(face).as_scaled(scale).ascent();
     let mut cursor = x as f32;
-    let mut previous: Option<GlyphId> = None;
+    let mut previous: Option<(Face, GlyphId)> = None;
     for ch in text.chars() {
+        let face = face_for(face, ch);
+        let font = font(face);
+        let scaled = font.as_scaled(scale);
         let id = scaled.glyph_id(ch);
-        if let Some(prev) = previous {
-            cursor += scaled.kern(prev, id);
+        if let Some((prev_face, prev)) = previous {
+            if prev_face == face {
+                cursor += scaled.kern(prev, id);
+            }
         }
         let glyph = id.with_scale_and_position(scale, point(cursor, baseline));
         if let Some(outlined) = font.outline_glyph(glyph) {
@@ -111,7 +145,7 @@ pub fn draw(
             });
         }
         cursor += scaled.h_advance(id);
-        previous = Some(id);
+        previous = Some((face, id));
     }
     f64::from(cursor) - x
 }
@@ -175,6 +209,24 @@ mod tests {
             measure(Face::SansSemiBold, "node_modules", 12.0)
         );
         assert!(measure(Face::Serif, "129 MB", 41.0) > 80.0);
+    }
+
+    #[test]
+    fn bengali_folder_names_render_not_notdef() {
+        // "আমার ফোল্ডার" — Bengali folder name must measure and
+        // rasterize through the bundled Noto Sans Bengali.
+        let text = "\u{0986}\u{09ae}\u{09be}\u{09b0} \u{09ab}\u{09cb}\u{09b2}\u{09cd}\u{09a1}\u{09be}\u{09b0}";
+        let width = measure(Face::SansSemiBold, text, 14.0);
+        assert!(width > 40.0, "bengali width {width}");
+        let mut covered = 0usize;
+        draw(Face::Sans, 0.0, 0.0, 28.0, text, &mut |_, _, c| {
+            if c > 0.0 {
+                covered += 1;
+            }
+        });
+        assert!(covered > 100, "bengali covered {covered}");
+        // Mixed Latin + Bengali measures wider than Latin alone.
+        assert!(measure(Face::Sans, &format!("Projects/{text}"), 12.0) > measure(Face::Sans, "Projects/", 12.0));
     }
 
     #[test]

@@ -150,7 +150,10 @@ jobs:
           mkdir -p visual-proof
           ./target/release/leech-rs "$studio" --shot visual-proof/shot-flat.png flat
           ./target/release/leech-rs "$studio" --shot visual-proof/shot-3d.png 3d
-          for shot in visual-proof/shot-flat.png visual-proof/shot-3d.png; do
+          ./target/release/leech-rs "$studio" --shot visual-proof/shot-review.png review
+          ./target/release/leech-rs "$studio" --shot visual-proof/shot-updates.png updates
+          ./target/release/leech-rs "$studio" --shot visual-proof/shot-menu-bar.png menu-bar
+          for shot in visual-proof/shot-*.png; do
             test "$(stat -c%s "$shot")" -gt 100000
             test "$(head -c 8 "$shot" | od -An -tx1 | tr -d ' \n')" = "89504e470d0a1a0a"
           done
@@ -161,6 +164,8 @@ jobs:
           Movies mov, Archive zip, Music wav, Docs).
           shot-flat.png: flat marble map + sidebar.
           shot-3d.png: 3D cutaway + largest-files sidebar.
+          shot-review.png: review cleanup + selected outlines.
+          shot-updates.png: updates panel. shot-menu-bar.png: menu panel.
           Compare visually against upstream docs/treemap.jpg and
           docs/leech.png (not included; upstream files stay upstream).
           Text uses the bundled custom fonts (Source Serif 4 Display

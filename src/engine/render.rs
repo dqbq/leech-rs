@@ -887,11 +887,13 @@ fn truncate_chars(text: &str, max: usize) -> String {
 /// bone, pools deepening, top light band and inner glow rim on
 /// wet tiles. `level` is the bloat share.
 fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, level: f64, alpha: f32) {
-    let radius = 9.0f64.min(rect.w / 2.0).min(rect.h / 2.0);
-    let dry_top = scale_col(hex_col(dry_hex), 1.55);
-    let dry_bottom = scale_col(hex_col(dry_hex), 0.52);
-    let wet_top = hex_col(0xc11128);
-    let wet_bottom = hex_col(0x38030d);
+    let radius = (rect.w.min(rect.h) * 0.20).min(14.0);
+    // Shader dry tint: tint*(0.9-0.52*down); wet blood fresh->deep
+    // with reach-based falloff (liquid.blood coefficients).
+    let dry_top = scale_col(hex_col(dry_hex), 0.98);
+    let dry_bottom = scale_col(hex_col(dry_hex), 0.42);
+    let wet_top = hex_col(0xd8152d);
+    let wet_bottom = hex_col(0x2b0208);
     let vessel = Vessel::with_level(rect.w, rect.h, level);
     let wet = level > 0.0015;
     let scale = (rect.w.min(rect.h) as f32 * 0.55).clamp(36.0, 110.0);
@@ -919,34 +921,41 @@ fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, level: 
             let in_liquid = wet && local_y >= surface;
             let t = (local_y / rect.h.max(1.0)) as f32;
             let base = if in_liquid {
-                let sunk = ((local_y - surface) / vessel.depth.max(1.0)) as f32;
-                lerp_col(wet_top, wet_bottom, sunk.powf(0.65))
+                let reach = (rect.h * 0.9).clamp(40.0, 420.0);
+                let sunk = (((local_y - surface) / reach) as f32).clamp(0.0, 1.0);
+                lerp_col(wet_top, wet_bottom, sunk.powf(0.55))
+            } else if wet {
+                // Air above the surface is dark glass with a red
+                // air-glow, never the light dry tint (that grey
+                // band was the visible mismatch).
+                let glow = ((surface - local_y) / 34.0).clamp(0.0, 1.0) as f32;
+                lerp_col(hex_col(0x4a0a12), hex_col(0x14060a), glow)
             } else {
                 lerp_col(dry_top, dry_bottom, t)
             };
             let vein = marble_vein(seed, local_x as f32, local_y as f32, scale);
             let pool = marble_pool(seed, local_x as f32, local_y as f32, scale);
-            let strength = if in_liquid { 0.42 } else { 0.30 };
-            let mut color = scale_col(base, 0.74 + 0.42 * pool);
+            let label_fade = if local_y < 62.0 { (local_y / 62.0) as f32 } else { 1.0 };
+            let strength = if in_liquid { 0.34 } else { 0.16 * label_fade };
+            let mut color = scale_col(base, 0.86 + 0.26 * pool);
             color = lerp_col(color, hex_col(BONE_HEX), vein * strength);
             if in_liquid {
                 // Bright skin just under the surface, glow rim,
                 // and the light band across the top of the tile.
                 let sunk = (local_y - surface) as f32;
                 if sunk < 3.0 {
-                    color = lerp_col(color, hex_col(0xff5a4d), (1.0 - sunk / 3.0) * 0.55);
+                    // Lip face band skin (0.36,0.016,0.020)->(1,0.215,0.150).
+                    color = lerp_col(color, hex_col(0xff6a55), (1.0 - sunk / 3.0) * 0.62);
                 }
+                // Caustic ridge just under the surface.
+                let reach = (rect.h * 0.9).clamp(40.0, 420.0) as f32;
+                let caustic = vein.powi(3) * (-sunk / (reach * 0.2)).exp() * 0.62;
+                color = lerp_col(color, hex_col(0xffb3a3), caustic.clamp(0.0, 0.5));
                 let inset = corner_x.min(corner_y) as f32;
                 if inset < 3.0 {
                     color = lerp_col(color, hex_col(FRESH_HEX), (1.0 - inset / 3.0) * 0.5);
                 }
-                if local_y < 7.0 {
-                    color = lerp_col(
-                        color,
-                        hex_col(0xff8a7a),
-                        (1.0 - local_y as f32 / 7.0) * 0.28,
-                    );
-                }
+                // (top light band removed: air is dark glass)
             }
             canvas.blend(x, y, color, alpha);
         }
@@ -961,7 +970,9 @@ fn paint_drop(canvas: &mut Canvas, rect: Rect, level: Option<f64>) {
         .map(|p| Point::new(rect.x + p.x, rect.y + p.y))
         .collect();
     let fill = level.unwrap_or(1.0).clamp(0.0, 1.0);
-    let surface_y = rect.y + rect.h * (1.0 - fill);
+    // Shader surface: 0.936 - 0.896*level of the height, lip
+    // 0.041*sqrt(1-x^2) (liquid.blood FLOW_SHADER mode -2).
+    let surface_t = 0.936 - 0.896 * fill;
     let x0 = rect.x.floor() as i32;
     let y0 = rect.y.floor() as i32;
     let x1 = (rect.x + rect.w).ceil() as i32;
@@ -972,37 +983,54 @@ fn paint_drop(canvas: &mut Canvas, rect: Rect, level: Option<f64>) {
             if !point_in_polygon(&outline, px, py) {
                 continue;
             }
-            let wave = (px * 0.11).sin() * 2.2 + (px * 0.23).cos() * 1.2;
-            let t = ((py - rect.y) / rect.h.max(1.0)) as f32;
-            let color = if py >= surface_y + wave {
-                let sunk = ((py - surface_y) / rect.h.max(1.0)) as f32;
-                let vein = marble_vein(seed_of("leech-drop"), px as f32, py as f32, 46.0);
-                let base = lerp_col(hex_col(0xe01731), hex_col(0x5a0412), sunk.powf(0.6));
-                lerp_col(base, hex_col(0xff9a8a), vein * 0.30)
+            let u = ((px - rect.x) / rect.w.max(1.0)) as f32; // 0..1
+            let v = ((py - rect.y) / rect.h.max(1.0)) as f32;
+            let xn = (u - 0.5) * 2.0;
+            let lip = 0.041 * (1.0 - xn * xn).max(0.0).sqrt();
+            let wave = ((u * 9.0).sin() * 0.006) as f64;
+            let surface = surface_t - f64::from(lip) + wave;
+            let color = if f64::from(v) >= surface {
+                // Wine (0.93,0.006,0.026)->(0.19,0.0009,0.009) linear.
+                let sunk = ((f64::from(v) - surface) / (1.0 - surface).max(0.05)) as f32;
+                let mut c = lerp_col(hex_col(0xf0223c), hex_col(0x3d0209), sunk.powf(0.6));
+                // Face band just under the surface.
+                if sunk < 0.08 {
+                    c = lerp_col(c, hex_col(0xff7a6a), (1.0 - sunk / 0.08) * 0.45);
+                }
+                // Rising bubbles: 7 seeded discs, only in liquid.
+                for i in 0..7 {
+                    let bx = 0.30 + 0.40 * hash01(&format!("drop-bubble-x{i}"));
+                    let by = surface + 0.10 + 0.75 * hash01(&format!("drop-bubble-y{i}"));
+                    let br = 0.012 + 0.020 * hash01(&format!("drop-bubble-r{i}"));
+                    let d = ((f64::from(u) - bx).powi(2)
+                        + ((f64::from(v) - by) * rect.h / rect.w.max(1.0)).powi(2))
+                    .sqrt();
+                    if d < br {
+                        c = lerp_col(c, hex_col(0xffc9c4), 0.35 * (1.0 - (d / br) as f32));
+                    }
+                }
+                c
             } else {
-                lerp_col(hex_col(0x2a0d12), hex_col(0x170609), t)
+                // Dark glass above the surface; no disc highlight
+                // (the old white circles were the grey blob).
+                lerp_col(hex_col(0x1c050a), hex_col(0x0d0205), v)
             };
+            // Shoulder reflections + rim, exp falloffs from shader.
+            let edge = {
+                let dx = (u - 0.5).abs() * 2.0;
+                (1.0 - dx).clamp(0.0, 1.0)
+            };
+            let shoulder = (-((edge - 0.050) * 84.0).powi(2)).exp() * 0.20;
+            let rim = (-edge * 112.0).exp() * 0.35;
+            let color = lerp_col(color, hex_col(0xff9a8a), (shoulder + rim).clamp(0.0, 0.55));
             canvas.blend(x, y, color, 1.0);
         }
     }
-    // Rim and a specular highlight on the belly.
     let mut rim = outline.clone();
     if let Some(first) = outline.first() {
         rim.push(*first);
     }
-    canvas.stroke_polyline(&rim, 1.4, hex_col(0xff7a6a), 0.45);
-    canvas.circle(
-        Point::new(rect.x + rect.w * 0.36, rect.y + rect.h * 0.66),
-        rect.w * 0.10,
-        hex_col(0xffffff),
-        0.28,
-    );
-    canvas.circle(
-        Point::new(rect.x + rect.w * 0.42, rect.y + rect.h * 0.60),
-        rect.w * 0.05,
-        hex_col(0xffffff),
-        0.35,
-    );
+    canvas.stroke_polyline(&rim, 1.2, hex_col(0xd8455a), 0.55);
 }
 
 fn pill(canvas: &mut Canvas, rect: Rect, label: &str, selected: bool) {
@@ -1027,11 +1055,26 @@ fn pill(canvas: &mut Canvas, rect: Rect, label: &str, selected: bool) {
 
 fn segmented(canvas: &mut Canvas, x: f64, y: f64, width: f64, labels: &[&str], selected: usize) {
     canvas.rounded_rect(Rect::new(x, y, width, 31.0), 9.0, hex_col(SOLID_HEX), 1.0);
-    let each = (width - 6.0) / labels.len() as f64;
+    // Upstream size row: 100 MB cell +12, others -3 (look.blood).
+    let base = (width - 6.0) / labels.len() as f64;
+    let widths: Vec<f64> = labels
+        .iter()
+        .map(|label| {
+            if *label == "100 MB" {
+                base + 12.0
+            } else if labels.contains(&"100 MB") {
+                base - 3.0
+            } else {
+                base
+            }
+        })
+        .collect();
+    let mut cell_x = x + 3.0;
     for (index, label) in labels.iter().enumerate() {
+        let each = widths[index];
         if index == selected {
             canvas.rounded_rect(
-                Rect::new(x + 3.0 + each * index as f64, y + 3.0, each, 25.0),
+                Rect::new(cell_x, y + 3.0, each, 25.0),
                 6.0,
                 hex_col(PILL_ON_HEX),
                 1.0,
@@ -1039,9 +1082,7 @@ fn segmented(canvas: &mut Canvas, x: f64, y: f64, width: f64, labels: &[&str], s
         }
         draw_text(
             canvas,
-            x + 3.0
-                + each * index as f64
-                + (each - text_width(Face::SansSemiBold, label, 12.0)) / 2.0,
+            cell_x + (each - text_width(Face::SansSemiBold, label, 12.0)) / 2.0,
             y + 9.5,
             12.0,
             hex_col(BONE_HEX),
@@ -1049,6 +1090,7 @@ fn segmented(canvas: &mut Canvas, x: f64, y: f64, width: f64, labels: &[&str], s
             Face::SansSemiBold,
             label,
         );
+        cell_x += each;
     }
 }
 
@@ -1065,6 +1107,16 @@ fn collect_files<'a>(node: &'a Node, out: &mut Vec<(&'a str, u64)>) {
 
 /// Paint the flat map cells into `map` (window coordinates).
 fn shot_tiles(canvas: &mut Canvas, disk: &Disk, map: Rect, now: u64) {
+    shot_tiles_selected(canvas, disk, map, now, &[])
+}
+
+fn shot_tiles_selected(
+    canvas: &mut Canvas,
+    disk: &Disk,
+    map: Rect,
+    now: u64,
+    selected: &[std::path::PathBuf],
+) {
     let cells = layout_frames(
         &disk.root,
         Rect::new(0.0, 0.0, map.w, map.h),
@@ -1224,7 +1276,29 @@ fn shot_tiles(canvas: &mut Canvas, disk: &Disk, map: Rect, now: u64) {
 /// Paint the 3D cutaway into `map`: up to three detail layers
 /// along the heaviest bloat branch, red branch region, dark grey
 /// rest, vein tube between layer anchors, LEVEL gutter labels
-/// and dark label chips.
+/// and dark label chip
+    // Review selected outline: inside-edge 2.25pt bone band +
+    // white halo, following vessel radius (look.blood).
+    for cell in &cells {
+        if selected.iter().any(|path| path == &cell.path || path == &cell.deep_path) {
+            let rect = at(cell.rect);
+            canvas.stroke_rounded_rect(
+                Rect::new(rect.x - 3.0, rect.y - 3.0, rect.w + 6.0, rect.h + 6.0),
+                12.0,
+                hex_col(0xffffff),
+                0.35,
+            );
+            for inset in [0.0, 1.0, 2.0] {
+                canvas.stroke_rounded_rect(
+                    Rect::new(rect.x + inset, rect.y + inset, rect.w - inset * 2.0, rect.h - inset * 2.0),
+                    9.0,
+                    hex_col(0xf4eae4),
+                    0.95,
+                );
+            }
+        }
+    }
+s.
 fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
     let mut chain: Vec<&Node> = vec![&disk.root];
     while chain.len() < 3 {
@@ -1631,22 +1705,30 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
     let total = disk.root.bytes.max(1) as f64;
     let keep_w = inner_w * ((disk.root.bytes - matched_bytes.min(disk.root.bytes)) as f64 / total);
     let red_w = inner_w * (matched_bytes.min(disk.root.bytes) as f64 / total);
-    if keep_w > 0.0 {
-        canvas.rounded_rect(
-            Rect::new(inner_x, 128.0, keep_w, 12.0),
-            6.0,
-            hex_col(TUBE_KEEP_HEX),
-            1.0,
-        );
+    // Square segments clipped by the tube radius (no rounded notch
+    // at the junction): paint per-pixel inside the tube outline.
+    for px in inner_x as i32..(inner_x + inner_w).ceil() as i32 {
+        for py in 128..140 {
+            let lx = f64::from(px) + 0.5 - inner_x;
+            let ly = f64::from(py) + 0.5 - 128.0;
+            let cx = lx.min(inner_w - lx);
+            let cy = ly.min(12.0 - ly);
+            if cx < 6.0 && cy < 6.0 {
+                let dx = 6.0 - cx;
+                let dy = 6.0 - cy;
+                if dx * dx + dy * dy > 36.0 {
+                    continue;
+                }
+            }
+            let color = if lx < keep_w {
+                hex_col(TUBE_KEEP_HEX)
+            } else {
+                hex_col(TUBE_RED_HEX)
+            };
+            canvas.blend(px, py, color, 1.0);
+        }
     }
-    if red_w > 0.0 {
-        canvas.rounded_rect(
-            Rect::new(inner_x + keep_w, 128.0, red_w, 12.0),
-            6.0,
-            hex_col(TUBE_RED_HEX),
-            1.0,
-        );
-    }
+    let _ = red_w;
     canvas.stroke_rounded_rect(tube, 6.0, hex_col(TUBE_BORDER_HEX), 1.0);
     draw_text(
         &mut canvas,
@@ -1731,14 +1813,42 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
         let row = Rect::new(inner_x, y, inner_w, 29.0);
         canvas.rounded_rect(row, 7.0, hex_col(SOLID_HEX), 1.0);
         let bar_w = (inner_w * (*bytes as f64 / most as f64)).max(3.0);
-        canvas.gradient_rect(
-            Rect::new(inner_x, y, bar_w, 29.0),
-            7.0,
-            hex_col(CATEGORY_FROM_HEX),
-            hex_col(CATEGORY_TO_HEX),
-            true,
-            1.0,
-        );
+        // Liquid bar: level 0.84, curved swinging end, lip light,
+        // text band darkened, vertical fresh->deep falloff.
+        for px in inner_x as i32..(inner_x + inner_w).ceil() as i32 {
+            for py in y as i32..(y + 29.0).ceil() as i32 {
+                let lx = f64::from(px) + 0.5 - inner_x;
+                let ly = f64::from(py) + 0.5 - y;
+                if lx < 0.0 || ly < 0.0 || lx > inner_w || ly > 29.0 {
+                    continue;
+                }
+                let cx = lx.min(inner_w - lx);
+                let cy = ly.min(29.0 - ly);
+                if cx < 7.0 && cy < 7.0 {
+                    let dx = 7.0 - cx;
+                    let dy = 7.0 - cy;
+                    if dx * dx + dy * dy > 49.0 {
+                        continue;
+                    }
+                }
+                let swing = 3.0 * ((ly / 29.0) * std::f64::consts::PI).sin();
+                if lx > bar_w + swing - 3.0 {
+                    continue;
+                }
+                let v = (ly / 29.0) as f32;
+                let mut c = lerp_col(hex_col(0xb81128), hex_col(0x5a0714), v);
+                if ly < 3.0 {
+                    c = lerp_col(c, hex_col(0xff8a7a), (1.0 - ly as f32 / 3.0) * 0.35);
+                }
+                // Text band: darken behind the label line.
+                let band = (-((ly - 14.5) / 7.0).powi(2)).exp() as f32;
+                c = scale_col(c, 1.0 - 0.54 * band);
+                if lx > bar_w + swing - 6.0 {
+                    c = lerp_col(c, hex_col(0xff6a55), 0.35);
+                }
+                canvas.blend(px, py, c, 1.0);
+            }
+        }
         draw_text(
             &mut canvas,
             inner_x + 10.0,
@@ -1751,7 +1861,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
         );
         draw_text(
             &mut canvas,
-            inner_x + 10.0 + text_width(Face::SansSemiBold, kind.label(), 13.0) + 7.0,
+            inner_x + 10.0 + text_width(Face::SansMedium, kind.label(), 13.0) + 7.0,
             y + 9.0,
             11.0,
             bone,
@@ -1927,6 +2037,285 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
 /// Hand-rolled PNG encoder (stored zlib blocks, no new crate):
 /// signature, IHDR, one IDAT, IEND. Larger than a compressed
 /// PNG (~5 MB at 1440x900) but dependency-free and exact.
+
+/// `--shot` modes: flat/3D window, review screen, updates panel,
+/// menu-bar panel (upstream reference sizes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShotMode {
+    Flat,
+    ThreeD,
+    Review,
+    Updates,
+    MenuBar,
+}
+
+pub fn parse_shot_mode(arg: &str) -> ShotMode {
+    match arg {
+        "3d" | "three-d" => ShotMode::ThreeD,
+        "review" => ShotMode::Review,
+        "updates" => ShotMode::Updates,
+        "menu-bar" | "menu" => ShotMode::MenuBar,
+        _ => ShotMode::Flat,
+    }
+}
+
+pub fn render_shot_mode(
+    disk: &Disk,
+    mode: ShotMode,
+    now: u64,
+    scan_seconds: f64,
+) -> (u32, u32, Vec<u8>) {
+    match mode {
+        ShotMode::Flat => render_shot(disk, false, now, scan_seconds),
+        ShotMode::ThreeD => render_shot(disk, true, now, scan_seconds),
+        ShotMode::Review => render_shot_review(disk, now),
+        ShotMode::Updates => render_shot_updates(),
+        ShotMode::MenuBar => render_shot_menu(disk),
+    }
+}
+
+fn wrap_text(face: Face, text: &str, size: f64, max_w: f64) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let candidate = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if text_width(face, &candidate, size) > max_w && !line.is_empty() {
+                lines.push(line);
+                line = word.to_string();
+            } else {
+                line = candidate;
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// Review cleanup screen at the reference 1200x750: map with
+/// selected outlines + review panel (review.jpg / look.blood).
+fn render_shot_review(disk: &Disk, now: u64) -> (u32, u32, Vec<u8>) {
+    let mut canvas = Canvas::new(1200, 750, hex_col(BG_HEX));
+    let bone = hex_col(BONE_HEX);
+    paint_drop(&mut canvas, Rect::new(16.0, 10.0, 30.0, 34.0), None);
+    draw_text(&mut canvas, 54.0, 10.0, 32.0, bone, 1.0, Face::Serif, "Leech");
+    draw_text(
+        &mut canvas,
+        196.0,
+        19.0,
+        15.0,
+        bone,
+        0.95,
+        Face::SansSemiBold,
+        &truncate_chars(&disk.root.name, 28),
+    );
+    let mut items: Vec<_> = disk
+        .items
+        .iter()
+        .filter(|item| !item.inspect_only)
+        .collect();
+    items.sort_by_key(|item| Reverse(item.bytes));
+    let chosen: Vec<_> = items.into_iter().take(2).collect();
+    let selected: Vec<std::path::PathBuf> = chosen.iter().map(|item| item.path.clone()).collect();
+    let map = Rect::new(16.0, 100.0, 844.0, 610.0);
+    shot_tiles_selected(&mut canvas, disk, map, now, &selected);
+    // Panel.
+    let x = 882.0;
+    let w = 296.0;
+    draw_text(&mut canvas, x, 108.0, 21.0, bone, 1.0, Face::SansSemiBold, "Review cleanup");
+    let total: u64 = chosen.iter().map(|item| item.bytes).sum();
+    draw_text(
+        &mut canvas,
+        x,
+        140.0,
+        14.0,
+        bone,
+        0.84,
+        Face::SansMedium,
+        &format!("{} items · {}", chosen.len(), size_text(total)),
+    );
+    let mut y = 178.0;
+    for item in &chosen {
+        let name = item
+            .path
+            .strip_prefix(&disk.root.path)
+            .unwrap_or(&item.path)
+            .display()
+            .to_string();
+        draw_text(
+            &mut canvas,
+            x,
+            y,
+            13.0,
+            bone,
+            1.0,
+            Face::SansSemiBold,
+            &crate::fonts::fit(Face::SansSemiBold, &name, 13.0, w - 80.0),
+        );
+        draw_text_right(&mut canvas, x + w, y, 13.0, bone, 0.82, Face::Sans, &size_text(item.bytes));
+        draw_text(
+            &mut canvas,
+            x,
+            y + 20.0,
+            12.0,
+            bone,
+            0.70,
+            Face::Sans,
+            &crate::fonts::fit(Face::Sans, &item.path.display().to_string(), 12.0, w),
+        );
+        y += 56.0;
+    }
+    for (i, line) in wrap_text(
+        Face::SansMedium,
+        "Items move to the Trash. Nothing is deleted permanently.",
+        12.0,
+        w,
+    )
+    .iter()
+    .enumerate()
+    {
+        draw_text(&mut canvas, x, y + 8.0 + i as f64 * 17.0, 12.0, bone, 0.80, Face::SansMedium, line);
+    }
+    // Back + Move buttons at panel bottom.
+    pill(&mut canvas, Rect::new(x, 692.0, 70.0, 34.0), "Back", false);
+    let move_rect = Rect::new(x + 78.0, 692.0, w - 78.0, 34.0);
+    canvas.rounded_rect(move_rect, 8.0, hex_col(FRESH_HEX), 1.0);
+    let label = format!("Move {} items to Trash", chosen.len());
+    draw_text(
+        &mut canvas,
+        move_rect.x + (move_rect.w - text_width(Face::SansSemiBold, &label, 13.0)) / 2.0,
+        move_rect.y + 10.0,
+        13.0,
+        bone,
+        1.0,
+        Face::SansSemiBold,
+        &label,
+    );
+    (1200, 750, canvas.pixels)
+}
+
+/// Updates panel 900x784 (450x392 logical at 2x, updates.png /
+/// packaging/updates.m tokens), deterministic fixture release.
+fn render_shot_updates() -> (u32, u32, Vec<u8>) {
+    let scale = 2.0;
+    let mut canvas = Canvas::new(900, 784, hex_col(0x201a1d));
+    let bone = hex_col(BONE_HEX);
+    let t = |canvas: &mut Canvas, x: f64, y: f64, size: f64, alpha: f32, face: Face, text: &str| {
+        draw_text(canvas, x * scale, y * scale, size * scale, bone, alpha, face, text);
+    };
+    paint_drop(&mut canvas, Rect::new(32.0, 32.0, 112.0, 112.0), None);
+    t(&mut canvas, 82.0, 22.0, 19.0, 1.0, Face::SansSemiBold, "Leech 0.3.0 is available");
+    for (i, line) in wrap_text(
+        Face::Sans,
+        "You have Leech 0.2.1. Homebrew will update this copy of Leech.",
+        13.0,
+        406.0,
+    )
+    .iter()
+    .enumerate()
+    {
+        t(&mut canvas, 22.0, 58.0 + i as f64 * 18.0, 13.0, 0.88, Face::Sans, line);
+    }
+    // Notes box.
+    canvas.rounded_rect(Rect::new(44.0, 220.0, 812.0, 310.0), 12.0, hex_col(0x161013), 1.0);
+    let notes = "Full 1:1 completion.\n\n- Menu bar helper and summary\n- Homebrew install update\n- Bengali folder names\n- Visual fidelity pass";
+    let mut y = 118.0;
+    for line in notes.lines() {
+        t(&mut canvas, 32.0, y, 13.0, 0.90, Face::Sans, line);
+        y += 19.0;
+    }
+    // Checkbox row.
+    canvas.stroke_rounded_rect(Rect::new(44.0, 592.0, 28.0, 28.0), 6.0, bone, 0.7);
+    t(
+        &mut canvas,
+        44.0,
+        298.0,
+        13.0,
+        0.92,
+        Face::Sans,
+        "Automatically install updates when Leech is idle",
+    );
+    // Buttons: View on GitHub / Install Update (red) / Close.
+    let by = 336.0;
+    for (x, w, label, red) in [
+        (22.0, 165.0, "View on GitHub ↗", false),
+        (195.0, 148.0, "Install Update", true),
+        (351.0, 77.0, "Close", false),
+    ] {
+        let rect = Rect::new(x * scale, by * scale, w * scale, 68.0);
+        canvas.rounded_rect(rect, 16.0, hex_col(if red { FRESH_HEX } else { 0x44373c }), 1.0);
+        let tw = text_width(Face::SansSemiBold, label, 26.0);
+        draw_text(
+            &mut canvas,
+            rect.x + (rect.w - tw) / 2.0,
+            rect.y + 20.0,
+            26.0,
+            bone,
+            1.0,
+            Face::SansSemiBold,
+            label,
+        );
+    }
+    (900, 784, canvas.pixels)
+}
+
+/// Menu-bar panel 692x688 (346x344 logical at 2x, menu-bar.png /
+/// packaging/menu.m tokens) from the scanned disk summary.
+fn render_shot_menu(disk: &Disk) -> (u32, u32, Vec<u8>) {
+    let scale = 2.0;
+    let mut canvas = Canvas::new(692, 688, hex_col(0x201a1d));
+    let bone = hex_col(BONE_HEX);
+    let (cleanup, trash) = super::menu_summary::menu_totals(disk);
+    paint_drop(&mut canvas, Rect::new(30.0, 26.0, 64.0, 64.0), None);
+    draw_text(&mut canvas, 104.0, 26.0, 44.0, bone, 1.0, Face::Serif, "Leech");
+    draw_text_right(&mut canvas, 656.0, 36.0, 24.0, bone, 0.75, Face::Sans, "This Mac");
+    draw_text(
+        &mut canvas,
+        36.0,
+        108.0,
+        66.0,
+        bone,
+        1.0,
+        Face::SansSemiBold,
+        &format!("{} free", size_text(disk.root.bytes)),
+    );
+    // Meter: cream free, burgundy used, bright cleanup at used end.
+    let meter = Rect::new(36.0, 196.0, 620.0, 24.0);
+    canvas.rounded_rect(meter, 12.0, hex_col(0xfff7f2), 1.0);
+    let used_w = meter.w * 0.72;
+    canvas.gradient_rect(Rect::new(meter.x, meter.y, used_w, 24.0), 12.0, hex_col(0x571328), hex_col(0x9c354b), true, 1.0);
+    let clean_w = (meter.w * 0.08).min(used_w);
+    canvas.gradient_rect(
+        Rect::new(meter.x + used_w - clean_w, meter.y, clean_w, 24.0),
+        4.0,
+        hex_col(0xef0730),
+        hex_col(0xff6655),
+        true,
+        1.0,
+    );
+    draw_text(&mut canvas, 36.0, 234.0, 26.0, hex_col(0xd4c9cc), 1.0, Face::Sans, "Used of total");
+    draw_text(&mut canvas, 36.0, 292.0, 26.0, hex_col(0xff5366), 1.0, Face::SansSemiBold, "●");
+    draw_text(&mut canvas, 72.0, 290.0, 30.0, bone, 1.0, Face::SansSemiBold, "Cleanup estimate");
+    draw_text_right(&mut canvas, 656.0, 288.0, 36.0, bone, 1.0, Face::SansSemiBold, &size_text(cleanup));
+    draw_text(&mut canvas, 36.0, 336.0, 24.0, bone, 0.72, Face::Sans, "Scanned just now");
+    draw_text(&mut canvas, 36.0, 386.0, 26.0, bone, 0.88, Face::Sans, "Already in Trash");
+    draw_text_right(&mut canvas, 656.0, 386.0, 26.0, bone, 0.88, Face::Sans, &size_text(trash));
+    let _ = scale;
+    // Scan now / Review buttons.
+    canvas.rounded_rect(Rect::new(32.0, 512.0, 260.0, 72.0), 16.0, hex_col(0x44373c), 1.0);
+    draw_text(&mut canvas, 92.0, 534.0, 26.0, bone, 1.0, Face::SansSemiBold, "Scan now");
+    canvas.rounded_rect(Rect::new(302.0, 512.0, 358.0, 72.0), 16.0, hex_col(0xbf193b), 1.0);
+    draw_text(&mut canvas, 356.0, 534.0, 26.0, bone, 1.0, Face::SansSemiBold, "Review in Leech ↗");
+    canvas.stroke_rounded_rect(Rect::new(36.0, 616.0, 28.0, 28.0), 6.0, bone, 0.7);
+    draw_text(&mut canvas, 80.0, 618.0, 26.0, bone, 0.92, Face::Sans, "Start at login");
+    draw_text_right(&mut canvas, 656.0, 620.0, 24.0, bone, 0.8, Face::Sans, "Quit menu bar");
+    (692, 688, canvas.pixels)
+}
+
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = 0xffff_ffffu32;
@@ -2251,6 +2640,36 @@ mod tests {
                 pixels
             );
         }
+    }
+
+    #[test]
+    fn shot_modes_have_reference_dimensions_and_no_drop_blob() {
+        for (mode, dims) in [
+            (ShotMode::Review, (1200, 750)),
+            (ShotMode::Updates, (900, 784)),
+            (ShotMode::MenuBar, (692, 688)),
+        ] {
+            let (w, h, pixels) = render_shot_mode(&fixture(), mode, 1_800_000_000, 0.0);
+            assert_eq!((w, h), dims, "{mode:?}");
+            assert_eq!(pixels.len(), (w * h * 4) as usize);
+            assert_eq!(render_shot_mode(&fixture(), mode, 1_800_000_000, 0.0).2, pixels);
+            let red = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] > 110 && u16::from(px[0]) > u16::from(px[1]) * 3)
+                .count();
+            assert!(red > 500, "{mode:?} only {red} red pixels");
+        }
+        assert_eq!(parse_shot_mode("review"), ShotMode::Review);
+        assert_eq!(parse_shot_mode("menu-bar"), ShotMode::MenuBar);
+        // Drop gauge at low share: no light disc in dark glass
+        // above the surface (grey-blob regression).
+        let mut canvas = Canvas::new(88, 101, hex_col(BG_HEX));
+        paint_drop(&mut canvas, Rect::new(0.0, 0.0, 88.0, 101.0), Some(0.22));
+        let at = ((101.0 * 0.60) as usize * 88 + 31) * 4;
+        let px = &canvas.pixels[at..at + 4];
+        assert!(px[0] < 90 && px[1] < 60, "blob pixel {px:?}");
     }
 
     #[test]

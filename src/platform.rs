@@ -487,3 +487,609 @@ mod system_trash_tests {
         assert!(!trash_path_is_safe(Path::new(&lossy)));
     }
 }
+
+// ---------------------------------------------------------------------
+// macOS This Mac root mapping (upstream `real_root` / `usual_path`
+// in `main.blood`), the `~/Applications/Leech.app` link
+// (`--link-app` / `--unlink-app`), and the menu-bar LaunchAgent
+// (`packaging/macos/com.github.turjaun985123.leech-rs.menu.plist`).
+// The pure decisions take the platform as a parameter so they are
+// tested on every CI runner; only the filesystem actions are
+// macOS-shaped, and they are written to be harmless elsewhere
+// (the flags that call them refuse to run off macOS in `main`).
+
+/// Where the files of `root` really are. On macOS `/` shows the
+/// user's files through links into the data volume, so a scan of
+/// This Mac walks `/System/Volumes/Data` instead and finds
+/// everything outside macOS itself once, under its usual path.
+/// The display root stays `/`; this mapping is applied at scan
+/// entry points only. Every other root is itself.
+pub fn real_root(root: &Path) -> PathBuf {
+    real_root_on(root, cfg!(target_os = "macos"))
+}
+
+/// [`real_root`] with the platform spelled out for tests.
+pub fn real_root_on(root: &Path, macos: bool) -> PathBuf {
+    if macos && root == Path::new("/") {
+        PathBuf::from(crate::engine::menu_summary::DATA_VOLUME)
+    } else {
+        root.to_path_buf()
+    }
+}
+
+/// The path other tools expect for a path found on the data
+/// volume: `/System/Volumes/Data/Users/me` is `/Users/me` when
+/// that usual path exists (upstream `usual_path`). Clipboard,
+/// reveal and Trash hand-offs use this form; scan-internal paths
+/// keep the data-volume form. On Windows the usual form is the
+/// backslash spelling, as upstream. The UI lane is the caller.
+#[allow(dead_code)]
+pub fn usual_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(path.to_string_lossy().replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        usual_path_on(path, cfg!(target_os = "macos"), |short| short.exists())
+    }
+}
+
+/// [`usual_path`] with platform and existence spelled out for
+/// tests. The data volume root itself is not shortened: upstream
+/// requires the `/System/Volumes/Data/` prefix, so the volume
+/// keeps its real name.
+pub fn usual_path_on(path: &Path, macos: bool, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    if !macos {
+        return path.to_path_buf();
+    }
+    let data = Path::new(crate::engine::menu_summary::DATA_VOLUME);
+    if let Ok(rest) = path.strip_prefix(data) {
+        if !rest.as_os_str().is_empty() {
+            let short = Path::new("/").join(rest);
+            if exists(&short) {
+                return short;
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// The `Leech.app` bundle a `--link-app` should point at, given
+/// the running executable: the bundle the executable already lives
+/// in (`…/Leech.app/Contents/MacOS/leech-rs`), else a `Leech.app`
+/// beside the executable, else the Homebrew layout
+/// `../opt/leech-rs/Leech.app` relative to a `bin/` executable.
+/// `exists` judges the beside/opt candidates; the enclosing
+/// bundle needs no check, we are running from it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn resolve_app_bundle(exe: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    for ancestor in exe.ancestors().skip(1) {
+        if ancestor.extension().is_some_and(|ext| ext == "app") {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    let dir = exe.parent()?;
+    let sibling = dir.join("Leech.app");
+    if exists(&sibling) {
+        return Some(sibling);
+    }
+    let opt = dir.parent()?.join("opt").join("leech-rs").join("Leech.app");
+    if exists(&opt) {
+        return Some(opt);
+    }
+    None
+}
+
+/// Whether a symlink target is one of ours: the bundle we would
+/// link now, or a `Leech.app` under a leech-named install prefix
+/// (an older Homebrew cellar/opt path) that either still holds
+/// our executable or dangles after an uninstall. A symlink to
+/// some other `Leech.app` — upstream's, say, in `/Applications` —
+/// is foreign and never touched.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_our_link_target(target: &Path, expected: Option<&Path>) -> bool {
+    if expected.is_some_and(|bundle| bundle == target) {
+        return true;
+    }
+    if target.file_name().is_none_or(|name| name != "Leech.app") {
+        return false;
+    }
+    let under_leech_prefix = target
+        .parent()
+        .into_iter()
+        .flat_map(|parent| parent.components())
+        .any(|component| {
+            component
+                .as_os_str()
+                .to_string_lossy()
+                .to_lowercase()
+                .contains("leech")
+        });
+    if !under_leech_prefix {
+        return false;
+    }
+    !target.exists()
+        || target.join("Contents/MacOS/leech-rs").exists()
+        || target.join("Contents/MacOS/Leech").exists()
+}
+
+/// What [`link_app`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum LinkOutcome {
+    /// The link was created.
+    Linked,
+    /// Our link already pointed at this bundle; nothing changed.
+    AlreadyLinked,
+    /// Our link pointed at an older bundle and now follows this
+    /// one (the upgrade path).
+    Updated,
+}
+
+/// `~/Applications/Leech.app` under `home`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn app_link_path(home: &Path) -> PathBuf {
+    home.join("Applications").join("Leech.app")
+}
+
+/// Create the `~/Applications/Leech.app` symlink to the bundle
+/// `exe` belongs to, so Leech opens from Applications, Raycast
+/// and Spotlight and the link follows upgrades. Never replaces
+/// an existing real app or a foreign symlink; re-running is a
+/// no-op, and our own stale link is repointed.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn link_app(home: &Path, exe: &Path) -> Result<LinkOutcome, String> {
+    if !crate::engine::menu_summary::valid_home(home) {
+        return Err("leech: HOME is not a usable home directory".to_string());
+    }
+    let bundle = resolve_app_bundle(exe, |path| path.is_dir()).ok_or_else(|| {
+        "leech: could not find Leech.app beside this executable".to_string()
+    })?;
+    let dest = app_link_path(home);
+    // Running through the link itself: already linked by
+    // definition, whatever the target spelling.
+    if bundle == dest {
+        return Ok(LinkOutcome::AlreadyLinked);
+    }
+    let applications = home.join("Applications");
+    std::fs::create_dir_all(&applications)
+        .map_err(|error| format!("leech: cannot create {}: {error}", applications.display()))?;
+    match std::fs::symlink_metadata(&dest) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::os::unix::fs::symlink(&bundle, &dest)
+                .map_err(|error| format!("leech: cannot link {}: {error}", dest.display()))?;
+            Ok(LinkOutcome::Linked)
+        }
+        Err(error) => Err(format!("leech: cannot inspect {}: {error}", dest.display())),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let target = std::fs::read_link(&dest)
+                .map_err(|error| format!("leech: cannot read {}: {error}", dest.display()))?;
+            if target == bundle {
+                Ok(LinkOutcome::AlreadyLinked)
+            } else if is_our_link_target(&target, Some(&bundle)) {
+                std::fs::remove_file(&dest)
+                    .and_then(|()| std::os::unix::fs::symlink(&bundle, &dest))
+                    .map_err(|error| {
+                        format!("leech: cannot update {}: {error}", dest.display())
+                    })?;
+                Ok(LinkOutcome::Updated)
+            } else {
+                Err(format!(
+                    "leech: {} already links to {}, leaving it alone",
+                    dest.display(),
+                    target.display()
+                ))
+            }
+        }
+        Ok(_) => Err(format!(
+            "leech: {} already exists and is not a link, leaving it alone",
+            dest.display()
+        )),
+    }
+}
+
+/// [`link_app`] off Unix: there is no `~/Applications` symlink
+/// convention to make, and `main` refuses the flag before here.
+#[cfg(not(unix))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn link_app(_home: &Path, _exe: &Path) -> Result<LinkOutcome, String> {
+    Err("leech: --link-app is macOS only".to_string())
+}
+
+/// What [`unlink_app`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum UnlinkOutcome {
+    /// Our link was removed.
+    Unlinked,
+    /// There was no link; already the desired state.
+    Absent,
+}
+
+/// Remove the `~/Applications/Leech.app` link, but only when it
+/// is ours (see [`is_our_link_target`]; `exe` names the bundle we
+/// would link now, when it can be resolved). Absent is success;
+/// a real app or foreign symlink is an error and stays put.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn unlink_app(home: &Path, exe: Option<&Path>) -> Result<UnlinkOutcome, String> {
+    if !crate::engine::menu_summary::valid_home(home) {
+        return Err("leech: HOME is not a usable home directory".to_string());
+    }
+    let dest = app_link_path(home);
+    let metadata = match std::fs::symlink_metadata(&dest) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(UnlinkOutcome::Absent);
+        }
+        Err(error) => {
+            return Err(format!("leech: cannot inspect {}: {error}", dest.display()));
+        }
+        Ok(metadata) => metadata,
+    };
+    if !metadata.file_type().is_symlink() {
+        return Err(format!(
+            "leech: {} is not a link, leaving it alone",
+            dest.display()
+        ));
+    }
+    let target = std::fs::read_link(&dest)
+        .map_err(|error| format!("leech: cannot read {}: {error}", dest.display()))?;
+    let expected = exe.and_then(|exe| resolve_app_bundle(exe, |path| path.is_dir()));
+    // A link pointing at itself through ~/Applications is ours
+    // when we are running through it.
+    if target == dest || is_our_link_target(&target, expected.as_deref()) {
+        std::fs::remove_file(&dest)
+            .map_err(|error| format!("leech: cannot remove {}: {error}", dest.display()))?;
+        Ok(UnlinkOutcome::Unlinked)
+    } else {
+        Err(format!(
+            "leech: {} links to {}, which is not ours, leaving it alone",
+            dest.display(),
+            target.display()
+        ))
+    }
+}
+
+/// [`unlink_app`] off Unix; `main` refuses the flag before here.
+#[cfg(not(unix))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn unlink_app(_home: &Path, _exe: Option<&Path>) -> Result<UnlinkOutcome, String> {
+    Err("leech: --unlink-app is macOS only".to_string())
+}
+
+/// LaunchAgent label for the menu-bar helper; also the plist
+/// file name in the bundle (`Contents/Library/LaunchAgents/`)
+/// and in `~/Library/LaunchAgents/` when the panel enables
+/// start-at-login outside the packaged service.
+pub const MENU_AGENT_LABEL: &str = "com.github.turjaun985123.leech-rs.menu";
+
+/// `~/Library/LaunchAgents/<label>.plist` under `home`.
+pub fn launch_agent_path(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("LaunchAgents")
+        .join(format!("{MENU_AGENT_LABEL}.plist"))
+}
+
+/// The LaunchAgent plist that starts `exe --menu-bar` at login.
+/// The bundled copy in `packaging/macos/` uses `BundleProgram`
+/// instead (ServiceManagement registers it from inside the app);
+/// this user-level copy names the executable directly, which is
+/// what the panel writes when start-at-login is toggled there.
+pub fn launch_agent_plist(exe: &Path) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+         \t<key>Label</key>\n\
+         \t<string>{MENU_AGENT_LABEL}</string>\n\
+         \t<key>ProgramArguments</key>\n\
+         \t<array>\n\
+         \t\t<string>{}</string>\n\
+         \t\t<string>--menu-bar</string>\n\
+         \t</array>\n\
+         \t<key>RunAtLoad</key>\n\
+         \t<true/>\n\
+         \t<key>LimitLoadToSessionType</key>\n\
+         \t<string>Aqua</string>\n\
+         </dict>\n\
+         </plist>\n",
+        xml_escape(&exe.to_string_lossy()),
+    )
+}
+
+/// Escape the five XML specials for plist string content.
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Whether start-at-login is on: our LaunchAgent plist is in
+/// place under `home`. Content is checked, not just presence, so
+/// a same-named foreign file does not read as ours.
+pub fn start_at_login_enabled(home: &Path) -> bool {
+    std::fs::read_to_string(launch_agent_path(home))
+        .is_ok_and(|text| text.contains(MENU_AGENT_LABEL))
+}
+
+/// Turn start-at-login on or off by writing or removing the
+/// user LaunchAgent plist. Removal only deletes a plist that
+/// carries our label. Note this writes the file launchd reads at
+/// next login; it does not `launchctl bootstrap` the current
+/// session (the running panel is already the current session).
+pub fn set_start_at_login(home: &Path, exe: &Path, enabled: bool) -> Result<(), String> {
+    if !crate::engine::menu_summary::valid_home(home) {
+        return Err("leech: HOME is not a usable home directory".to_string());
+    }
+    let path = launch_agent_path(home);
+    if enabled {
+        let dir = path.parent().expect("launch agent path has a parent");
+        std::fs::create_dir_all(dir)
+            .map_err(|error| format!("leech: cannot create {}: {error}", dir.display()))?;
+        std::fs::write(&path, launch_agent_plist(exe))
+            .map_err(|error| format!("leech: cannot write {}: {error}", path.display()))
+    } else {
+        match std::fs::read_to_string(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("leech: cannot read {}: {error}", path.display())),
+            Ok(text) if text.contains(MENU_AGENT_LABEL) => std::fs::remove_file(&path)
+                .map_err(|error| format!("leech: cannot remove {}: {error}", path.display())),
+            Ok(_) => Err(format!(
+                "leech: {} is not our LaunchAgent, leaving it alone",
+                path.display()
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod macos_root_tests {
+    use super::*;
+
+    #[test]
+    fn real_root_maps_only_macos_slash() {
+        assert_eq!(
+            real_root_on(Path::new("/"), true),
+            PathBuf::from("/System/Volumes/Data")
+        );
+        assert_eq!(real_root_on(Path::new("/"), false), PathBuf::from("/"));
+        assert_eq!(
+            real_root_on(Path::new("/Users/me"), true),
+            PathBuf::from("/Users/me")
+        );
+        assert_eq!(
+            real_root_on(Path::new("/System/Volumes/Data"), true),
+            PathBuf::from("/System/Volumes/Data")
+        );
+    }
+
+    #[test]
+    fn usual_path_shortens_only_existing_usual_paths() {
+        let exists = |path: &Path| path == Path::new("/Users/me");
+        assert_eq!(
+            usual_path_on(
+                Path::new("/System/Volumes/Data/Users/me"),
+                true,
+                exists
+            ),
+            PathBuf::from("/Users/me")
+        );
+        // The usual path does not exist: keep the real one.
+        assert_eq!(
+            usual_path_on(
+                Path::new("/System/Volumes/Data/Users/ghost"),
+                true,
+                exists
+            ),
+            PathBuf::from("/System/Volumes/Data/Users/ghost")
+        );
+        // The volume root itself keeps its name.
+        assert_eq!(
+            usual_path_on(Path::new("/System/Volumes/Data"), true, |_| true),
+            PathBuf::from("/System/Volumes/Data")
+        );
+        // Off macOS nothing is shortened; ordinary paths never are.
+        assert_eq!(
+            usual_path_on(Path::new("/System/Volumes/Data/Users/me"), false, exists),
+            PathBuf::from("/System/Volumes/Data/Users/me")
+        );
+        assert_eq!(
+            usual_path_on(Path::new("/Users/me"), true, exists),
+            PathBuf::from("/Users/me")
+        );
+    }
+
+    #[test]
+    fn resolve_app_bundle_prefers_enclosing_then_sibling_then_opt() {
+        let never = |_: &Path| false;
+        assert_eq!(
+            resolve_app_bundle(
+                Path::new("/Applications/Leech.app/Contents/MacOS/leech-rs"),
+                never
+            ),
+            Some(PathBuf::from("/Applications/Leech.app"))
+        );
+        assert_eq!(
+            resolve_app_bundle(Path::new("/opt/homebrew/bin/leech-rs"), |path| {
+                path == Path::new("/opt/homebrew/bin/Leech.app")
+            }),
+            Some(PathBuf::from("/opt/homebrew/bin/Leech.app"))
+        );
+        assert_eq!(
+            resolve_app_bundle(Path::new("/opt/homebrew/bin/leech-rs"), |path| {
+                path == Path::new("/opt/homebrew/opt/leech-rs/Leech.app")
+            }),
+            Some(PathBuf::from("/opt/homebrew/opt/leech-rs/Leech.app"))
+        );
+        assert_eq!(
+            resolve_app_bundle(Path::new("/usr/local/bin/leech-rs"), never),
+            None
+        );
+    }
+
+    #[test]
+    fn our_link_target_recognition() {
+        let bundle = Path::new("/opt/homebrew/opt/leech-rs/Leech.app");
+        assert!(is_our_link_target(bundle, Some(bundle)));
+        // A foreign Leech.app, e.g. upstream's in /Applications.
+        assert!(!is_our_link_target(
+            Path::new("/Applications/Leech.app"),
+            Some(bundle)
+        ));
+        assert!(!is_our_link_target(
+            Path::new("/Users/me/Elsewhere.app"),
+            Some(bundle)
+        ));
+        assert!(!is_our_link_target(
+            Path::new("/opt/homebrew/opt/other/Leech.app"),
+            None
+        ));
+    }
+
+    #[test]
+    fn launch_agent_plist_names_exe_and_label() {
+        let plist = launch_agent_plist(Path::new(
+            "/Applications/Leech.app/Contents/MacOS/leech-rs",
+        ));
+        assert!(plist.contains("<string>com.github.turjaun985123.leech-rs.menu</string>"));
+        assert!(plist.contains(
+            "<string>/Applications/Leech.app/Contents/MacOS/leech-rs</string>"
+        ));
+        assert!(plist.contains("<string>--menu-bar</string>"));
+        // Paths with XML specials are escaped, never raw.
+        let plist = launch_agent_plist(Path::new("/Users/a&b/<Leech>/leech-rs"));
+        assert!(plist.contains("/Users/a&amp;b/&lt;Leech&gt;/leech-rs"));
+        assert_eq!(
+            launch_agent_path(Path::new("/Users/me")),
+            PathBuf::from(
+                "/Users/me/Library/LaunchAgents/com.github.turjaun985123.leech-rs.menu.plist"
+            )
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod app_link_tests {
+    use super::*;
+
+    fn temp_home(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "leech-rs-app-link-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp home");
+        dir
+    }
+
+    /// A fake install: `<prefix>/opt/leech-rs/Leech.app/Contents/
+    /// MacOS/leech-rs` plus `<prefix>/bin/leech-rs`.
+    fn fake_install(home: &Path) -> PathBuf {
+        let macos = home.join("prefix/opt/leech-rs/Leech.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).expect("bundle");
+        std::fs::write(macos.join("leech-rs"), b"").expect("exe in bundle");
+        let bin = home.join("prefix/bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let exe = bin.join("leech-rs");
+        std::fs::write(&exe, b"").expect("bin exe");
+        exe
+    }
+
+    #[test]
+    fn link_unlink_round_trip_is_idempotent() {
+        let home = temp_home("round-trip");
+        let exe = fake_install(&home);
+        let bundle = home.join("prefix/opt/leech-rs/Leech.app");
+        let dest = app_link_path(&home);
+
+        assert_eq!(link_app(&home, &exe), Ok(LinkOutcome::Linked));
+        assert_eq!(std::fs::read_link(&dest).expect("link"), bundle);
+        assert_eq!(link_app(&home, &exe), Ok(LinkOutcome::AlreadyLinked));
+
+        assert_eq!(unlink_app(&home, Some(&exe)), Ok(UnlinkOutcome::Unlinked));
+        assert!(std::fs::symlink_metadata(&dest).is_err());
+        assert_eq!(unlink_app(&home, Some(&exe)), Ok(UnlinkOutcome::Absent));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn link_never_replaces_real_app_or_foreign_link() {
+        let home = temp_home("never-replace");
+        let exe = fake_install(&home);
+        let dest = app_link_path(&home);
+        std::fs::create_dir_all(&dest).expect("real app dir");
+        assert!(link_app(&home, &exe).is_err());
+        assert!(dest.is_dir() && !dest.is_symlink());
+        assert!(unlink_app(&home, Some(&exe)).is_err());
+        assert!(dest.is_dir());
+
+        std::fs::remove_dir_all(&dest).expect("clear real app");
+        let foreign = home.join("Elsewhere.app");
+        std::fs::create_dir_all(&foreign).expect("foreign app");
+        std::os::unix::fs::symlink(&foreign, &dest).expect("foreign link");
+        assert!(link_app(&home, &exe).is_err());
+        assert_eq!(std::fs::read_link(&dest).expect("link"), foreign);
+        assert!(unlink_app(&home, Some(&exe)).is_err());
+        assert_eq!(std::fs::read_link(&dest).expect("link"), foreign);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn stale_our_link_is_repointed_and_removable() {
+        let home = temp_home("stale");
+        let exe = fake_install(&home);
+        let dest = app_link_path(&home);
+        std::fs::create_dir_all(home.join("Applications")).expect("Applications");
+        // An older cellar path that no longer exists.
+        let stale = home.join("prefix/Cellar/leech-rs/0.1.0/Leech.app");
+        std::os::unix::fs::symlink(&stale, &dest).expect("stale link");
+        assert_eq!(link_app(&home, &exe), Ok(LinkOutcome::Updated));
+        assert_eq!(
+            std::fs::read_link(&dest).expect("link"),
+            home.join("prefix/opt/leech-rs/Leech.app")
+        );
+        // And a stale link unlinks without a resolvable exe.
+        std::fs::remove_file(&dest).expect("clear");
+        std::os::unix::fs::symlink(&stale, &dest).expect("stale link again");
+        assert_eq!(unlink_app(&home, None), Ok(UnlinkOutcome::Unlinked));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn start_at_login_writes_and_removes_only_ours() {
+        let home = temp_home("login");
+        let exe = Path::new("/Applications/Leech.app/Contents/MacOS/leech-rs");
+        assert!(!start_at_login_enabled(&home));
+        set_start_at_login(&home, exe, true).expect("enable");
+        assert!(start_at_login_enabled(&home));
+        set_start_at_login(&home, exe, false).expect("disable");
+        assert!(!start_at_login_enabled(&home));
+        set_start_at_login(&home, exe, false).expect("disable again is fine");
+
+        // A foreign plist with our file name is left alone.
+        let path = launch_agent_path(&home);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("LaunchAgents");
+        std::fs::write(&path, "foreign").expect("foreign plist");
+        assert!(!start_at_login_enabled(&home));
+        assert!(set_start_at_login(&home, exe, false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).expect("kept"), "foreign");
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

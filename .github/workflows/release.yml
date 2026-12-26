@@ -224,8 +224,15 @@ jobs:
         run: |
           set -eu
           app="dist/Leech.app"
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" \
+            "$app/Contents/Library/LaunchAgents"
           cp target/release/leech-rs "$app/Contents/MacOS/leech-rs"
+          # Menu-bar LaunchAgent for Start at login
+          # (ServiceManagement registers it from inside the bundle).
+          cp packaging/macos/com.github.turjaun985123.leech-rs.menu.plist \
+            "$app/Contents/Library/LaunchAgents/"
+          plutil -lint \
+            "$app/Contents/Library/LaunchAgents/com.github.turjaun985123.leech-rs.menu.plist"
           strip "$app/Contents/MacOS/leech-rs"
           chmod +x "$app/Contents/MacOS/leech-rs"
           build_version="${VERSION%%[-+]*}"

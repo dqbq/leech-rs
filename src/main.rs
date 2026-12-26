@@ -2,7 +2,11 @@
 //!
 //! Usage: `leech-rs [ROOT] [--time]`
 //!        `leech-rs ROOT --render FROM TO [SPEED [EVERY [MODE]]]`
-//! Without arguments it scans the home directory in a window.
+//!        `leech-rs --menu-bar | --menu-scan | --link-app |
+//!                   --unlink-app` (macOS only, exact single arg)
+//! Without arguments it scans This Mac on macOS (root `/`, walked
+//! as `/System/Volumes/Data`; see `platform::real_root`), the home
+//! directory elsewhere, in a window.
 //! `--time` prints scan statistics without opening a window,
 //! matching the upstream output shape. `--render` writes BGRA
 //! treemap frames to stdout on a 60 fps clock, as upstream does;
@@ -24,6 +28,8 @@
 
 mod engine;
 mod fonts;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod menu_bar;
 mod platform;
 mod ui;
 mod volumes;
@@ -31,14 +37,16 @@ mod volumes;
 use std::io::Write;
 use std::path::PathBuf;
 #[cfg(any(windows, test))]
-use std::path::{Component, Path};
+use std::path::Component;
+#[cfg(any(windows, target_os = "macos", test))]
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use engine::format::{count_text, size_text};
 use engine::render::{
     FrameSpec, cell_count_mode, encode_png, parse_render_mode, playback_progress, render_at_mode,
-    render_shot,
+    parse_shot_mode, render_shot_mode,
 };
 use engine::scan::{kinds_in_order, scan};
 
@@ -57,13 +65,29 @@ fn main() -> ExitCode {
             }
         }
     }
+    // macOS helper flags, upstream shape: exact single argument
+    // (`main.blood` checks `args.len() == 1` on macOS). With other
+    // arguments they are not a mode at all; refuse rather than let
+    // the flag fall through to root parsing and open a window.
+    if let Some(flag) = args.first().filter(|arg| is_macos_flag(arg)) {
+        if args.len() != 1 {
+            eprintln!("leech: {flag} takes no other arguments");
+            return ExitCode::from(2);
+        }
+        return run_macos_flag(flag);
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("Usage: leech-rs [ROOT] [--time]");
         println!("       leech-rs ROOT --render FROM TO [SPEED [EVERY [MODE]]]");
-        println!("       leech-rs ROOT --shot OUT.png [flat|3d]");
+        println!("       leech-rs ROOT --shot OUT.png [flat|3d|review|updates|menu-bar]");
+        println!("       leech-rs --menu-bar | --menu-scan | --link-app | --unlink-app");
         println!();
-        println!("Scan ROOT (default: your home directory) and show what is");
+        println!("Scan ROOT (default: This Mac on macOS, your home directory");
+        println!("elsewhere) and show what is");
         println!("taking space. --time prints scan statistics, no window.");
+        println!("On macOS, --menu-bar runs the menu bar helper, --menu-scan");
+        println!("scans This Mac once and stores the menu summary, and");
+        println!("--link-app / --unlink-app manage the ~/Applications link.");
         println!("--shot writes a 1440x900 PNG of the full window layout");
         println!("(header, sidebar, marble tiles) without opening a window;");
         println!("--render writes 2880x1800 BGRA treemap frames to stdout");
@@ -133,28 +157,39 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // Scan entry choke point: the display root stays what the
+    // user named (`/` for This Mac), the walked root is where
+    // the files really are (`/System/Volumes/Data` on macOS).
+    // The window receives the display root and applies
+    // `platform::real_root` at its own scan entry.
+    let scan_root = platform::real_root(&root);
     if let Some(render_args) = render_args {
-        return render_scan(&root, render_args);
+        return render_scan(&scan_root, render_args);
     }
     if let Some(shot_args) = shot_args {
-        return shot_scan(&root, shot_args);
+        return shot_scan(&scan_root, shot_args);
     }
     if time_mode {
-        return time_scan(&root);
+        return time_scan(&scan_root);
     }
 
     ui::run(root);
     ExitCode::SUCCESS
 }
 
-/// The folder scanned with no argument: the home directory when it
-/// is a real folder. On Windows that is `%USERPROFILE%`, falling
-/// back to the system drive root (`%SystemDrive%`, upstream
-/// `windows_start`) when the profile is missing or unreadable as a
-/// folder; elsewhere `$HOME`, falling back to `/`.
+/// The folder scanned with no argument. On macOS that is This
+/// Mac: `/`, displayed as `/` and walked as the data volume
+/// (upstream `main.blood`: no argument means `"/"` there, home
+/// is never the default). On Windows `%USERPROFILE%` when it is
+/// a real folder, falling back to the system drive root
+/// (`%SystemDrive%`, upstream `windows_start`) when the profile
+/// is missing; on Linux `$HOME`, falling back to `/`.
 fn default_root() -> PathBuf {
-    if let Some(home) = platform::home_dir().filter(|home| home.is_dir()) {
-        return home;
+    if let Some(root) = no_arg_root(
+        cfg!(target_os = "macos"),
+        platform::home_dir().filter(|home| home.is_dir()),
+    ) {
+        return root;
     }
     #[cfg(windows)]
     {
@@ -169,6 +204,144 @@ fn default_root() -> PathBuf {
     #[cfg(not(windows))]
     {
         PathBuf::from("/")
+    }
+}
+
+/// The no-argument root before platform fallbacks: This Mac on
+/// macOS regardless of home, the home folder elsewhere when it
+/// is usable. `None` lets `default_root` apply its Windows-drive
+/// or `/` fallback. Pure, so the macOS rule is tested on Linux CI.
+fn no_arg_root(macos: bool, home: Option<PathBuf>) -> Option<PathBuf> {
+    if macos {
+        Some(PathBuf::from("/"))
+    } else {
+        home
+    }
+}
+
+/// The exact single-argument macOS helper flags.
+fn is_macos_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--menu-bar" | "--menu-scan" | "--link-app" | "--unlink-app"
+    )
+}
+
+/// Run one macOS helper flag. Off macOS every one refuses the
+/// same way and never opens a window.
+#[cfg(not(target_os = "macos"))]
+fn run_macos_flag(flag: &str) -> ExitCode {
+    eprintln!("leech: {flag} is macOS only");
+    ExitCode::FAILURE
+}
+
+/// Run one macOS helper flag (exact single argument, checked by
+/// the caller).
+#[cfg(target_os = "macos")]
+fn run_macos_flag(flag: &str) -> ExitCode {
+    match flag {
+        "--menu-bar" => ExitCode::from(menu_bar::run_menu_bar()),
+        "--menu-scan" => menu_scan(),
+        "--link-app" => link_app(),
+        "--unlink-app" => unlink_app(),
+        _ => ExitCode::FAILURE,
+    }
+}
+
+/// `--menu-scan` (upstream `time_scan(real_root("/"), now, true)`
+/// then `save_summary`): scan the data volume once, store the
+/// summary, print nothing. Exit 2 for an unusable `HOME` (unset,
+/// relative, or `/`), 1 when capacity is unavailable, the scan
+/// came back empty-incomplete, or the summary cannot be written;
+/// 0 when stored — or when the support directory does not exist
+/// and nothing was kept, as upstream reports success there too.
+#[cfg(target_os = "macos")]
+fn menu_scan() -> ExitCode {
+    let Some(home) = platform::home_dir()
+        .filter(|home| engine::menu_summary::valid_home(home))
+    else {
+        return ExitCode::from(2);
+    };
+    let disk = scan(&platform::real_root(Path::new("/")));
+    let space = volumes::space_of(Path::new("/"));
+    if space.total == 0 {
+        return ExitCode::FAILURE;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let Some(summary) = engine::menu_summary::summary_for_disk(&disk, space.free, now) else {
+        return ExitCode::FAILURE;
+    };
+    match engine::menu_summary::save_summary(&home, &summary) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+/// `--link-app`: link `~/Applications/Leech.app` to the bundle
+/// this executable belongs to. Never replaces a real app or a
+/// foreign link (see `platform::link_app`).
+#[cfg(target_os = "macos")]
+fn link_app() -> ExitCode {
+    let Some(home) = platform::home_dir()
+        .filter(|home| engine::menu_summary::valid_home(home))
+    else {
+        eprintln!("leech: HOME is not a usable home directory");
+        return ExitCode::FAILURE;
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            eprintln!("leech: cannot find this executable: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match platform::link_app(&home, &exe) {
+        Ok(outcome) => {
+            let dest = platform::app_link_path(&home);
+            match outcome {
+                platform::LinkOutcome::Linked => {
+                    println!("Linked {} to Leech.app", dest.display())
+                }
+                platform::LinkOutcome::AlreadyLinked => {
+                    println!("{} already links to Leech.app", dest.display())
+                }
+                platform::LinkOutcome::Updated => {
+                    println!("Updated {} to this Leech.app", dest.display())
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--unlink-app`: remove our `~/Applications/Leech.app` link.
+/// Absent is success; a real app or foreign link stays.
+#[cfg(target_os = "macos")]
+fn unlink_app() -> ExitCode {
+    let Some(home) = platform::home_dir()
+        .filter(|home| engine::menu_summary::valid_home(home))
+    else {
+        eprintln!("leech: HOME is not a usable home directory");
+        return ExitCode::FAILURE;
+    };
+    let exe = std::env::current_exe().ok();
+    match platform::unlink_app(&home, exe.as_deref()) {
+        Ok(platform::UnlinkOutcome::Unlinked) => {
+            println!("Removed {}", platform::app_link_path(&home).display());
+            ExitCode::SUCCESS
+        }
+        Ok(platform::UnlinkOutcome::Absent) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -306,10 +479,10 @@ fn fixed1(value: f64) -> String {
 /// without an output path, 5 when writing fails.
 fn shot_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
     let Some(out) = args.first() else {
-        eprintln!("usage: leech ROOT --shot OUT.png [flat|3d]");
+        eprintln!("usage: leech ROOT --shot OUT.png [flat|3d|review|updates|menu-bar]");
         return ExitCode::from(2);
     };
-    let three_d = matches!(args.get(1).map(String::as_str), Some("3d" | "three-d"));
+    let mode = parse_shot_mode(args.get(1).map(String::as_str).unwrap_or("flat"));
     let scan_start = Instant::now();
     let disk = scan(root);
     let scan_seconds = scan_start.elapsed().as_secs_f64();
@@ -317,7 +490,7 @@ fn shot_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let (width, height, pixels) = render_shot(&disk, three_d, now, scan_seconds);
+    let (width, height, pixels) = render_shot_mode(&disk, mode, now, scan_seconds);
     let png = encode_png(width, height, &pixels);
     match std::fs::write(out, &png) {
         Ok(()) => {
@@ -388,6 +561,32 @@ fn time_scan(root: &std::path::Path) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_flags_are_exact_single_arguments() {
+        for flag in ["--menu-bar", "--menu-scan", "--link-app", "--unlink-app"] {
+            assert!(is_macos_flag(flag), "{flag}");
+        }
+        for other in ["--menu", "--menu-bar=x", "menu-bar", "--time", "/"] {
+            assert!(!is_macos_flag(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn no_arg_root_is_this_mac_on_macos_home_elsewhere() {
+        // macOS: `/` even with a perfectly good home.
+        assert_eq!(
+            no_arg_root(true, Some(PathBuf::from("/Users/me"))),
+            Some(PathBuf::from("/"))
+        );
+        assert_eq!(no_arg_root(true, None), Some(PathBuf::from("/")));
+        // Elsewhere: home when usable, fallback when not.
+        assert_eq!(
+            no_arg_root(false, Some(PathBuf::from("/home/me"))),
+            Some(PathBuf::from("/home/me"))
+        );
+        assert_eq!(no_arg_root(false, None), None);
+    }
 
     #[test]
     fn normalize_root_collapses_dot_and_dotdot() {

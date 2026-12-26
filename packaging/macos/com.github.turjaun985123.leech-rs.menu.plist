@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Menu-bar LaunchAgent, copied by the release workflow into
+  Leech.app/Contents/Library/LaunchAgents/ so ServiceManagement
+  (SMAppService agentServiceWithPlistName:) can register it for
+  Start at login, as upstream packaging/com.github.cyriltovena.leech.menu.plist
+  does. BundleProgram is relative to the bundle root; our
+  executable is leech-rs, upstream's is Leech. The panel's own
+  Start at login toggle currently writes the user-level copy in
+  ~/Library/LaunchAgents/ (platform::launch_agent_plist, same
+  label, absolute ProgramArguments) because GPUI has no verified
+  ServiceManagement route; this bundled copy is what a native
+  registration would use and must keep the same label.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.github.turjaun985123.leech-rs.menu</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/leech-rs</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>leech-rs</string>
+		<string>--menu-bar</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+</dict>
+</plist>
