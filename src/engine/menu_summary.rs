@@ -630,22 +630,21 @@ mod tests {
 
     #[test]
     fn support_dir_guards_home() {
-        assert_eq!(
-            support_dir(Path::new("/Users/me")),
-            Some(PathBuf::from(
-                "/Users/me/Library/Application Support/com.github.turjaun985123.leech-rs"
-            ))
-        );
+        let home = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\me")
+        } else {
+            PathBuf::from("/Users/me")
+        };
+        let expected = home
+            .join("Library")
+            .join("Application Support")
+            .join("com.github.turjaun985123.leech-rs");
+        assert_eq!(support_dir(&home), Some(expected.clone()));
         assert_eq!(support_dir(Path::new("/")), None);
         assert_eq!(support_dir(Path::new("relative/home")), None);
         assert_eq!(support_dir(Path::new("")), None);
         assert_eq!(summary_path(Path::new("/")), None);
-        assert_eq!(
-            lock_path(Path::new("/Users/me")),
-            Some(PathBuf::from(
-                "/Users/me/Library/Application Support/com.github.turjaun985123.leech-rs/menu.lock"
-            ))
-        );
+        assert_eq!(lock_path(&home), Some(expected.join("menu.lock")));
     }
 
     #[test]
