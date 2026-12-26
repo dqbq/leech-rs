@@ -1094,7 +1094,7 @@ impl LeechView {
                     enter_path,
                     faces: None,
                     is_item: kind.is_some(),
-                    hero_title: hero_title,
+                    hero_title,
                     hero_detail: kind.map(|kind| kind.label().to_string()).unwrap_or_default(),
                 }
             })
@@ -3107,82 +3107,84 @@ impl Render for LeechView {
             let rows: Vec<AnyElement> = matched_rows[start..end]
                 .iter()
                 .enumerate()
-                .map(|(index, (path, title, kind_label, bytes, newest, eligible))| {
-                    let path = path.clone();
-                    let path_display = path.to_string_lossy().into_owned();
-                    let checked = self.selection.contains(&path);
-                    let eligible = *eligible;
-                    div()
-                        .id(("cleanup-row", start + index))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .px_4()
-                        .py_2()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(LIFTED_HEX)))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            if eligible {
-                                this.selection.toggle(&path);
-                                this.armed = false;
-                                cx.notify();
-                            }
-                        }))
-                        .child(
-                            div()
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(rgb(if checked { FRESH_HEX } else { 0x726065 }))
-                                .bg(rgb(if checked { FRESH_HEX } else { SOLID_HEX }))
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(if !eligible {
-                                    "—"
-                                } else if checked {
-                                    "✓"
-                                } else {
-                                    ""
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .overflow_hidden()
-                                .child(div().truncate().child(title.clone()))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(bone(0.55))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis_start()
-                                        .child(path_display),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(rgb(0xff8a7a))
-                                .child(kind_label.clone()),
-                        )
-                        .child(div().child(size_text(*bytes)))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(bone(0.62))
-                                .child(age_text(now.saturating_sub(*newest) / 86_400)),
-                        )
-                        .into_any_element()
-                })
+                .map(
+                    |(index, (path, title, kind_label, bytes, newest, eligible))| {
+                        let path = path.clone();
+                        let path_display = path.to_string_lossy().into_owned();
+                        let checked = self.selection.contains(&path);
+                        let eligible = *eligible;
+                        div()
+                            .id(("cleanup-row", start + index))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(LIFTED_HEX)))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                if eligible {
+                                    this.selection.toggle(&path);
+                                    this.armed = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(if checked { FRESH_HEX } else { 0x726065 }))
+                                    .bg(rgb(if checked { FRESH_HEX } else { SOLID_HEX }))
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if !eligible {
+                                        "—"
+                                    } else if checked {
+                                        "✓"
+                                    } else {
+                                        ""
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .child(div().truncate().child(title.clone()))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(bone(0.55))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis_start()
+                                            .child(path_display),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(0xff8a7a))
+                                    .child(kind_label.clone()),
+                            )
+                            .child(div().child(size_text(*bytes)))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(bone(0.62))
+                                    .child(age_text(now.saturating_sub(*newest) / 86_400)),
+                            )
+                            .into_any_element()
+                    },
+                )
                 .collect();
             div()
                 .flex_1()
@@ -3661,7 +3663,7 @@ fn paint_drop_logo(bounds: Bounds<Pixels>, level: Option<f64>, window: &mut Wind
             .filter(|point| point.y >= surface_y)
             .copied()
             .collect();
-        if fill > 0.001 && !below.is_empty() {
+        if fill_level > 0.001 && !below.is_empty() {
             liquid.extend(below);
             paint_polygon(
                 window,
@@ -4148,9 +4150,7 @@ fn paint_tiles_3d(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, c
         }
         if let Some(anchor_tile) = tiles
             .iter()
-            .filter(|tile| {
-                tile.depth as usize == layer && (tile.is_item || tile.level > 0.5)
-            })
+            .filter(|tile| tile.depth as usize == layer && (tile.is_item || tile.level > 0.5))
             .max_by_key(|tile| tile.bytes)
             .or_else(|| {
                 tiles
