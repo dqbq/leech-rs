@@ -96,6 +96,7 @@ struct Tile {
     rect: Rect,
     label: String,
     bytes: u64,
+    #[allow(dead_code)]
     color: Hsla,
     /// Base colour as `0xRRGGBB`, for liquid/3D shading.
     hex: u32,
@@ -1095,7 +1096,9 @@ impl LeechView {
                     faces: None,
                     is_item: kind.is_some(),
                     hero_title,
-                    hero_detail: kind.map(|kind| kind.label().to_string()).unwrap_or_default(),
+                    hero_detail: kind
+                        .map(|kind| kind.label().to_string())
+                        .unwrap_or_default(),
                 }
             })
             .collect();
@@ -3329,7 +3332,7 @@ impl Render for LeechView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key))
             .child(left_column)
-            .children((!in_cleanup).then(|| panel))
+            .children((!in_cleanup).then_some(panel))
             .children(self.menu.clone().map(|(x, y, path, is_dir)| {
                 let enter = path.clone();
                 let open = path.clone();
@@ -4241,7 +4244,8 @@ fn paint_tiles_3d(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, c
         for (index, node_point) in path.iter().enumerate() {
             if index % 7 == 3 {
                 let node = Bounds {
-                    origin: origin + point(px(node_point.x as f32 - 2.6), px(node_point.y as f32 - 2.6)),
+                    origin: origin
+                        + point(px(node_point.x as f32 - 2.6), px(node_point.y as f32 - 2.6)),
                     size: size(px(5.2), px(5.2)),
                 };
                 window.paint_quad(

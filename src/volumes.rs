@@ -182,6 +182,7 @@ impl Space {
     /// when the size is unknown; clamped to `0.0..=1.0` so a `free`
     /// larger than `total` (reserved-block accounting) reads as empty
     /// rather than negative.
+    #[allow(dead_code)]
     pub fn used_fraction(&self) -> Option<f64> {
         if self.total == 0 {
             return None;

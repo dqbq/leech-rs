@@ -136,6 +136,7 @@ pub fn can_trash(item: &Item, root: &Path) -> bool {
 
 /// Why `item` cannot move to the Trash, for display beside it, or
 /// `None` when [`can_trash`] holds.
+#[allow(dead_code)]
 pub fn trash_block_reason(item: &Item, root: &Path) -> Option<&'static str> {
     if can_trash(item, root) {
         None

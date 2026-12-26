@@ -41,6 +41,7 @@ use super::worktrees::linked_gitdir;
 
 #[derive(Debug, Clone)]
 pub struct FileNode {
+    #[allow(dead_code)]
     pub name: String,
     pub path: PathBuf,
     pub bytes: u64,
@@ -85,6 +86,7 @@ pub struct Node {
     /// This folder itself could not be read.
     pub denied: bool,
     /// This folder or a descendant was denied or skipped (mount).
+    #[allow(dead_code)]
     pub incomplete: bool,
     pub modified: u64,
     pub newest: u64,
@@ -108,6 +110,7 @@ pub struct Node {
     /// Inside (or the root of) a managed/protected Linux tree.
     pub managed_data: bool,
     /// This folder or a descendant is managed/protected data.
+    #[allow(dead_code)]
     pub contains_managed: bool,
     /// A configured Cargo target (renamed cache item).
     pub configured: bool,
@@ -181,6 +184,7 @@ pub struct Disk {
     /// Linked git worktrees found (upstream `--time` count).
     pub linked_worktrees: u64,
     /// The scan was cancelled before it finished; totals are partial.
+    #[allow(dead_code)]
     pub cancelled: bool,
 }
 
