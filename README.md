@@ -11,7 +11,7 @@ This is a Rust port of [cyriltovena/leech](https://github.com/cyriltovena/leech)
 
 ## Status
 
-Wave 4 — **not parity yet** (42 DONE / 23 PARTIAL / 13 MISSING of 78
+Wave 4 — **not parity yet** (43 DONE / 22 PARTIAL / 13 MISSING of 78
 rows). What works:
 
 - Parallel scan with upstream semantics: allocated blocks, mounted

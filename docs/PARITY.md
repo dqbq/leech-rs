@@ -125,7 +125,7 @@ need a real-window verdict on a desktop.
 | Automatic updates when idle, restart flow | yes | MISSING | `updates.blood` |
 | Menu bar helper (free space, scan now, estimate, start at login) | macOS | MISSING | `desktop.blood` |
 | App bundle / Homebrew formula + cask | macOS | PARTIAL — release workflow builds unsigned arm64 `Leech.app` zip; no Homebrew, not notarized | `scripts/package-macos.sh` |
-| Single-file Linux binary release | fork PR cyriltovena/leech#52 | PARTIAL — release workflow, one executable per arch (glibc 2.39 floor); first release pending verification | — |
+| Single-file Linux binary release | fork PR cyriltovena/leech#52 | DONE — v0.1.0 release, one executable per arch (glibc 2.39 floor, fresh-download SHA256 verified) | — |
 | Windows preview build | Blood IR + PowerShell link | MISSING (no Windows CI) | `windows.blood`, `direct3d.blood` |
 
 ## Platform / build
@@ -142,4 +142,4 @@ need a real-window verdict on a desktop.
 78 rows: wave 1 **26 DONE, 10 PARTIAL, 42 MISSING** → wave 2
 **36 DONE, 14 PARTIAL, 28 MISSING** → wave 3
 **40 DONE, 18 PARTIAL, 20 MISSING** → wave 4
-**42 DONE, 23 PARTIAL, 13 MISSING**. Recount when rows move.
+**43 DONE, 22 PARTIAL, 13 MISSING**. Recount when rows move.
