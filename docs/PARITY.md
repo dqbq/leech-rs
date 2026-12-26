@@ -9,14 +9,15 @@ Status meanings: **DONE** = implemented and CI-proven in the port;
 a row only moves to DONE with CI evidence, and the GUI rows additionally
 need a real-window verdict on a desktop.
 
-Wave 6–7 evidence (recorded at wave 8 packaging, version 0.3.0):
-CI run 51959210205 Linux + Windows green; run 51961878277 Linux +
-Windows green, macOS clippy fix pending at packaging time (HEAD
-carries the fix, verdict owed before the 0.3.0 tag). Linux test
-count 215. Rows whose only missing proof is that macOS run say so;
-if it goes red they revert to PARTIAL. The Xvfb + llvmpipe window
-smoke added in wave 8 proves the GPUI window opens and paints on
-Linux CI; it does not replace the real-desktop verdict.
+Wave 6–8 evidence (version 0.3.0): CI 51959210205 Linux+Windows
+green; 51962346863 all-OS green (tests 228 Linux / 225 macOS /
+194 Windows; APFS clone fixture
+`apfs_clones_count_once_and_protect_the_folder` passed on the
+macOS runner); 51964605829 Linux+Windows green incl. Xvfb +
+llvmpipe real-window smoke (`window-proof` artifact: GPUI window
+opens, maps, paints; fake zenity/gdbus/gio/gh on PATH) and
+visual-proof shots flat/3d/review/updates/menu-bar. That proves
+paint, not desktop feel; the real-desktop verdict is the user's.
 
 ## CLI
 
@@ -39,7 +40,7 @@ Linux CI; it does not replace the real-desktop verdict.
 | Logical sizes on Windows | file lengths, with disclaimer line | DONE — logical lengths + disclaimer in `--time` and UI, Windows CI smoke asserts it | `windows.blood` |
 | Mounted subdirectories skipped | statx mount-root + device change | DONE — device change + statx `STATX_ATTR_MOUNT_ROOT` (bind mounts) on Linux | `scan.blood` |
 | Directory symlinks not followed | yes | DONE | `scan.blood` |
-| Hard links / clones counted once | shared inode/clone-id dedupe | PARTIAL — hard links deduped everywhere; macOS APFS clones deduped on `(device, clone_id)` via `getattrlistbulk`, clone-containing folders protected; record decode is unit-tested on all platforms, but no CI fixture creates real APFS clones, so a live clone scan is unverified | `scan.blood`, `disk.blood` |
+| Hard links / clones counted once | shared inode/clone-id dedupe | DONE — hard links deduped everywhere; macOS APFS clones deduped on `(device, clone_id)` via `getattrlistbulk`, clone-containing folders protected; decoder unit-tested everywhere and a real `clonefile` fixture counts once on macOS CI (51962346863) | `scan.blood`, `disk.blood` |
 | Unreadable folders | counted "private", ancestors incomplete | DONE | `scan.blood`, `disk.blood` |
 | Node/file counting | nodes = folders + files ≥1,000,000 bytes; files = every non-directory entry; folders contribute 0 bytes | DONE |
 | Parallel scan, live drawing while scanning | batches merge into the map as they arrive | PARTIAL — partial snapshots + tile fade/glide flow animation (engine CI-tested; Xvfb window smoke proves paint, live feel unverified on a desktop) | `scan.blood`, `flow.blood` |
@@ -144,7 +145,7 @@ Linux CI; it does not replace the real-desktop verdict.
 | Linux build + test in CI | Nix flake | DONE (cargo, ubuntu-24.04) | `flake.nix` |
 | macOS build + test in CI | Xcode/Metal | DONE (cargo, runtime_shaders) — window unverified | `package.blood` |
 | Windows build in CI | windows-2025 job | DONE — windows-latest clippy/test/release/CLI smoke, own rust-cache key | `.github/workflows/windows.yml` |
-| Test suite | `blood test` (1,761-line suite + desktop/Linux suites) | PARTIAL — 215 Linux unit tests (scan/classify/treemap/format/filter/inspect/cleanup/cargo/worktrees/trash/render/material/flow/menu-summary/updates/visit/platform/volumes/fonts) + CLI/render/shot/window/helper smokes; upstream suite not ported line-for-line, GUI interaction untested | `leech_tests.blood` |
+| Test suite | `blood test` (1,761-line suite + desktop/Linux suites) | PARTIAL — 228 Linux / 225 macOS / 194 Windows unit tests (scan/classify/treemap/format/filter/inspect/cleanup/cargo/worktrees/trash/render/material/flow/menu-summary/updates/visit/platform/volumes/fonts) + CLI/render/shot/window/helper smokes; upstream suite not ported line-for-line, GUI interaction untested | `leech_tests.blood` |
 
 ## Visual fidelity
 
@@ -183,7 +184,7 @@ adds 7 PARTIAL rows the earlier counts never measured:
 Waves 6–7 (menu bar + link-app, updates/Homebrew, Bengali, APFS
 clones, cargo-exact, scripted visit, UI wiring) move the four
 MISSING rows to PARTIAL and two PARTIAL rows (default root, cargo
-configured target) to DONE: **85 rows total, 47 DONE, 38 PARTIAL,
+configured target) to DONE: **85 rows total, 48 DONE, 37 PARTIAL,
 0 MISSING** at 0.3.0 packaging. Every remaining PARTIAL names its
 exact blocker in its row: GPUI 0.3 platform limits (no custom
 shaders, no verified status-item API), unpublished Homebrew tap /
