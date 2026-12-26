@@ -45,7 +45,8 @@ jobs:
             libwayland-dev \
             libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libxkbcommon-x11-dev \
-            libvulkan1
+            libvulkan1 \
+            xvfb mesa-vulkan-drivers imagemagick
       - uses: rui314/setup-mold@v1
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -180,6 +181,93 @@ jobs:
           name: visual-proof
           path: visual-proof/
           if-no-files-found: error
+      # Real GPUI window, headless: Xvfb display + Mesa llvmpipe
+      # Vulkan. This proves the window opens, maps and paints real
+      # pixels (unique-colour count), which --shot cannot. It does
+      # not prove feel, Wayland, or a hardware GPU; see PARITY.md.
+      # Fake zenity/gdbus/gio/gh/xdg-open sit first on PATH and log
+      # every call: opening the window must not shell out to any of
+      # them. (No headless entry point reaches the picker/reveal/
+      # trash/PR paths themselves; those argv shapes are covered by
+      # engine unit tests with fakes, not by this smoke.)
+      - name: Window smoke (Xvfb + llvmpipe, fake desktop tools)
+        run: |
+          set -eu
+          fakebin="$RUNNER_TEMP/fakebin"
+          mkdir -p "$fakebin" window-proof
+          : > "$RUNNER_TEMP/tool-calls.log"
+          for tool in zenity gdbus gio gh xdg-open; do
+            cat > "$fakebin/$tool" <<EOF
+          #!/bin/sh
+          echo "$tool \$@" >> "$RUNNER_TEMP/tool-calls.log"
+          exit 1
+          EOF
+            chmod +x "$fakebin/$tool"
+          done
+          sample="$RUNNER_TEMP/window-fixture"
+          mkdir -p "$sample/app/node_modules/pkg" "$sample/proj/target"
+          printf '{}' > "$sample/app/package.json"
+          head -c 2000000 /dev/zero > "$sample/app/node_modules/pkg/bundle.js"
+          printf '[package]' > "$sample/proj/Cargo.toml"
+          head -c 65536 /dev/zero > "$sample/proj/target/build"
+          export DISPLAY=:99
+          unset WAYLAND_DISPLAY || true
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-runtime"
+          mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+          # llvmpipe is the only Vulkan device on the runner; pin its
+          # ICD so a stray loader entry cannot pick a dead device.
+          for icd in /usr/share/vulkan/icd.d/lvp_icd*.json; do
+            [ -f "$icd" ] && export VK_ICD_FILENAMES="$icd"
+          done
+          echo "VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-unset}"
+          Xvfb :99 -screen 0 1440x900x24 >"$RUNNER_TEMP/xvfb.log" 2>&1 &
+          xvfb_pid=$!
+          PATH="$fakebin:$PATH" ./target/release/leech-rs "$sample" \
+            >"$RUNNER_TEMP/window.log" 2>&1 &
+          app_pid=$!
+          cleanup() {
+            kill "$app_pid" 2>/dev/null || true
+            kill "$xvfb_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          # Poll for a painted frame: screenshot until the root
+          # window has many unique colours (the near-black layout,
+          # bone text, red bloat tile) or the app dies / 60s pass.
+          ok=""
+          for i in $(seq 1 30); do
+            if ! kill -0 "$app_pid" 2>/dev/null; then
+              echo "app exited before painting; log:" >&2
+              cat "$RUNNER_TEMP/window.log" >&2
+              exit 1
+            fi
+            sleep 2
+            if import -window root window-proof/window.png 2>/dev/null; then
+              colors="$(identify -format '%k' window-proof/window.png 2>/dev/null || echo 0)"
+              echo "attempt $i: $colors unique colours"
+              if [ "$colors" -gt 100 ]; then ok=1; break; fi
+            fi
+          done
+          if [ -z "$ok" ]; then
+            echo "window never painted >100 colours; logs:" >&2
+            cat "$RUNNER_TEMP/window.log" >&2
+            cat "$RUNNER_TEMP/xvfb.log" >&2
+            exit 1
+          fi
+          test "$(stat -c%s window-proof/window.png)" -gt 10000
+          cp "$RUNNER_TEMP/window.log" window-proof/window.log || true
+          if [ -s "$RUNNER_TEMP/tool-calls.log" ]; then
+            echo "window open shelled out to desktop tools:" >&2
+            cat "$RUNNER_TEMP/tool-calls.log" >&2
+            exit 1
+          fi
+          echo "window painted, no desktop-tool calls on open"
+      - name: Upload window proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: window-proof
+          path: window-proof/
+          if-no-files-found: warn
 
   macos:
     name: macOS (clippy, test, build)
@@ -203,6 +291,51 @@ jobs:
         run: cargo test --locked --all-targets
       - name: Build release
         run: cargo build --locked --release
+      # macOS helper flags against a temp HOME and a throwaway
+      # bundle: --link-app/--unlink-app round-trip, and --menu-bar
+      # singleton (first instance holds the lock and stays up,
+      # second exits 0 as the duplicate). The panel window itself
+      # is not screenshotted here; --shot menu-bar covers its
+      # layout headless on Linux.
+      - name: Helper smoke (--link-app, --unlink-app, --menu-bar)
+        run: |
+          set -eu
+          home="$RUNNER_TEMP/leech-home"
+          bundle="$RUNNER_TEMP/Leech.app"
+          mkdir -p "$home" "$bundle/Contents/MacOS"
+          cp target/release/leech-rs "$bundle/Contents/MacOS/leech-rs"
+          bin="$bundle/Contents/MacOS/leech-rs"
+          HOME="$home" "$bin" --link-app | grep -q 'Linked'
+          test -L "$home/Applications/Leech.app"
+          test "$(readlink "$home/Applications/Leech.app")" = "$bundle"
+          HOME="$home" "$bin" --link-app | grep -q 'already links'
+          HOME="$home" "$bin" --unlink-app | grep -q 'Removed'
+          test ! -e "$home/Applications/Leech.app"
+          # Unlink when absent is success (desired state already).
+          HOME="$home" "$bin" --unlink-app
+          # Menu-bar singleton: first instance prepares the support
+          # dir + lock and keeps running; a second launch must exit
+          # 0 promptly instead of opening another panel.
+          HOME="$home" "$bin" --menu-bar >"$RUNNER_TEMP/menu-bar.log" 2>&1 &
+          menu_pid=$!
+          trap 'kill "$menu_pid" 2>/dev/null || true' EXIT
+          lock="$home/Library/Application Support/com.github.turjaun985123.leech-rs/menu.lock"
+          for i in $(seq 1 20); do
+            [ -e "$lock" ] && break
+            if ! kill -0 "$menu_pid" 2>/dev/null; then
+              echo "menu-bar exited early; log:" >&2
+              cat "$RUNNER_TEMP/menu-bar.log" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          test -e "$lock"
+          kill -0 "$menu_pid"
+          # No GNU timeout on macOS; perl alarm bounds the duplicate.
+          HOME="$home" perl -e 'alarm shift; exec @ARGV' 15 "$bin" --menu-bar
+          echo "duplicate --menu-bar exited 0 as expected"
+          kill "$menu_pid"
+          trap - EXIT
 
   windows:
     name: Windows (clippy, test, build, smoke)

@@ -737,27 +737,43 @@ fn fbm(seed: u64, x: f32, y: f32) -> f32 {
 }
 
 /// Marble vein field for one tile: `0.0` in the pools between
-/// veins, approaching `1.0` on a vein crest. Domain-warped fbm
-/// contours (`|sin|` bands of a warped coordinate) give the
-/// branching, wavy bright filaments of the upstream shader's
-/// caustic web, deterministically per tile seed. `x`/`y` are
+/// veins, approaching `1.0` on a vein crest. This follows the
+/// upstream dry-glass web (`liquid.blood` vessel shader) rather
+/// than contour bands of one field: a domain-warped trunk field
+/// and a turned branch field, each bright only where the noise
+/// crosses a level, with a soft haze around the trunk. The
+/// result is sparse, broad caustic ridges instead of a dense
+/// topographic map. Deterministic per tile seed. `x`/`y` are
 /// points from the tile's top-left; `scale` is points per noise
-/// cell (larger = broader veins).
+/// cell (larger = broader veins; ~100 matches upstream's
+/// absolute `pos * 0.010` density).
 pub fn marble_vein(seed: u64, x: f32, y: f32, scale: f32) -> f32 {
     let scale = scale.max(4.0);
-    let (u, v) = (x / scale, y / scale);
-    // Warp the domain by a second noise field so contours bend
-    // and branch instead of running in parallel bands.
-    let warp_x = fbm(seed ^ 0x9e37_79b9, u * 0.9 + 31.0, v * 0.9 + 17.0) - 0.5;
-    let warp_y = fbm(seed ^ 0x85eb_ca6b, u * 0.9 + 47.0, v * 0.9 + 23.0) - 0.5;
-    let field = fbm(seed, u + warp_x * 2.4, v + warp_y * 2.4);
-    // Contour bands of the field: crests where the sine crosses
-    // zero, sharpened so veins stay thin against darker pools.
-    let band = (field * std::f32::consts::TAU * 2.2).sin().abs();
-    let vein = (1.0 - band).powf(6.0);
-    // A second, finer web at lower strength fills the pools.
-    let fine = (1.0 - (field * std::f32::consts::TAU * 5.7 + 1.3).sin().abs()).powf(10.0);
-    (vein + 0.35 * fine).clamp(0.0, 1.0)
+    // Per-tile offset like the shader's `seed` (bits & 31), so
+    // neighbouring tiles do not share a web phase.
+    let offset = (seed % 32) as f32;
+    let (gx, gy) = (x / scale + offset, y / scale + offset * 0.61);
+    // Warp by haze/mist fields so ridges bend and branch.
+    let haze = value_noise(seed ^ 0x9e37_79b9, gx, gy);
+    let turned = |px: f32, py: f32| (0.8 * px + 0.6 * py, 0.8 * py - 0.6 * px);
+    let (tx, ty) = turned(gx, gy);
+    let mist = value_noise(seed ^ 0x85eb_ca6b, tx * 2.1 + 0.6 * haze, ty * 2.1);
+    let (vx, vy) = (gx + 0.74 * (haze - 0.5), gy + 0.74 * (mist - 0.5));
+    // Trunk: level crossing of the warped field plus a fine
+    // octave; branch: crossing of the turned field, suppressed
+    // where the trunk already runs.
+    let trunk = (fbm(seed, vx * 1.52, vy * 1.52)
+        + 0.13 * value_noise(seed ^ 0x27d4_eb2f, vx * 4.8, vy * 4.8)
+        - 0.565)
+        .abs();
+    let (bx, by) = turned(vx, vy);
+    let branch = (value_noise(seed ^ 0x51_7c_c1_b7, bx * 2.78, by * 2.78) - 0.46).abs();
+    let web = (-trunk * 34.0).exp()
+        + 0.47 * (-branch * 52.0).exp() * (1.0 - 3.8 * trunk).clamp(0.0, 1.0);
+    // Soft caustic haze around the trunk keeps crests from
+    // reading as hard contour lines.
+    let glow = 0.20 * (-trunk * 8.0).exp();
+    (web * 0.88 + glow).clamp(0.0, 1.0)
 }
 
 /// Pool shading of the same field: `0.0..1.0`, darker where the

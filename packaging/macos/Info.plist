@@ -3,7 +3,9 @@
 <!--
   Leech.app bundle metadata. The release workflow substitutes
   __VERSION__ (full release version, e.g. 0.2.0 or 0.2.0-alpha.1) and
-  __BUILD_VERSION__ (numeric core only, e.g. 0.2.0) at packaging time.
+  __BUILD_VERSION__ (integer build number derived from the numeric
+  core, e.g. 0.3.0 -> 300) at packaging time. CFBundleVersion must
+  be an integer string for LaunchServices/Homebrew version checks.
   LSMinimumSystemVersion must match MACOSX_DEPLOYMENT_TARGET in
   .github/workflows/release.yml.
 -->
@@ -25,6 +27,8 @@
 	<string>__VERSION__</string>
 	<key>CFBundleVersion</key>
 	<string>__BUILD_VERSION__</string>
+	<key>CFBundleIconFile</key>
+	<string>Leech</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>LSApplicationCategoryType</key>

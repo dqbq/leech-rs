@@ -7,13 +7,20 @@
 # with `brew info --json=v2` and upgrades with `brew upgrade`.
 #
 # Binary formula: installs the prebuilt release asset for the platform.
-# macOS is arm64-only (no Intel asset is published); the zip contains
-# Leech.app, whose executable is linked into bin so the running copy
-# classifies as a Homebrew formula install (Cellar/opt path).
+# macOS is a universal (x86_64 + arm64) CLI tarball; the app bundle
+# itself is the cask. The running copy classifies as a Homebrew
+# formula install from its Cellar/opt path.
+#
+# RELEASE BUMP: version below is 0.3.0 but the sha256 values are
+# PLACEHOLDERS, not real checksums. After the v0.3.0 release is
+# published, replace each REPLACE_ME_* string with the matching
+# line from the release's SHA256SUMS before copying to the tap.
+# Publishing with a placeholder fails `brew audit`/checksum, by
+# design: a wrong-but-plausible hash must never ship.
 class LeechRs < Formula
   desc "Disk explorer that maps what is eating your disk"
   homepage "https://github.com/turjaun985123/leech-rs"
-  version "0.2.1"
+  version "0.3.0"
   license "MIT"
 
   livecheck do
@@ -22,28 +29,27 @@ class LeechRs < Formula
   end
 
   on_macos do
-    depends_on arch: :arm64
     depends_on macos: :ventura
 
-    url "https://github.com/turjaun985123/leech-rs/releases/download/v#{version}/leech-rs-#{version}-macos-arm64.zip"
-    sha256 "fe9bb0c8d9123ed2197e56a6dc851ed20e5664060d12c702ac36501d8298489d"
+    url "https://github.com/turjaun985123/leech-rs/releases/download/v#{version}/leech-rs-#{version}-macos-universal.tar.gz"
+    sha256 "REPLACE_ME_WITH_SHA256SUMS_leech-rs-0.3.0-macos-universal.tar.gz"
   end
 
   on_linux do
     on_intel do
       url "https://github.com/turjaun985123/leech-rs/releases/download/v#{version}/leech-rs-#{version}-linux-x86_64"
-      sha256 "e8f9f701f581a4f62cf5fa531a2b3a21a2c44b7e60bb9b4cff051db5f818f47b"
+      sha256 "REPLACE_ME_WITH_SHA256SUMS_leech-rs-0.3.0-linux-x86_64"
     end
 
     on_arm do
       url "https://github.com/turjaun985123/leech-rs/releases/download/v#{version}/leech-rs-#{version}-linux-arm64"
-      sha256 "08d6c9f5ef0a80e4b26a623c56ad8037b65918bbc8f8f8592d9e41b295c424a0"
+      sha256 "REPLACE_ME_WITH_SHA256SUMS_leech-rs-0.3.0-linux-arm64"
     end
   end
 
   def install
     if OS.mac?
-      bin.install "Leech.app/Contents/MacOS/leech-rs" => "leech-rs"
+      bin.install "leech-rs"
     else
       binary = Dir["leech-rs-#{version}-linux-*"].first
       odie "no Linux binary in release asset" if binary.nil?
@@ -53,6 +59,6 @@ class LeechRs < Formula
   end
 
   test do
-    assert_match "leech", shell_output("#{bin}/leech-rs --help 2>&1", 0..255).downcase
+    assert_match "Usage: leech-rs", shell_output("#{bin}/leech-rs --help")
   end
 end

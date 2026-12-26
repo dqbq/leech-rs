@@ -190,13 +190,14 @@ jobs:
           retention-days: 30
 
   macos:
-    name: macOS arm64 (Leech.app zip)
+    name: macOS universal (Leech.app zip + CLI tarball)
     needs: meta
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       VERSION: ${{ needs.meta.outputs.version }}
-      ASSET: leech-rs-${{ needs.meta.outputs.version }}-macos-arm64.zip
+      ASSET: leech-rs-${{ needs.meta.outputs.version }}-macos-universal.zip
+      CLI_ASSET: leech-rs-${{ needs.meta.outputs.version }}-macos-universal.tar.gz
       # Without this the binary's minimum OS is whatever the runner
       # happens to run. 13.0 must match LSMinimumSystemVersion in
       # packaging/macos/Info.plist.
@@ -205,9 +206,15 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Assert arm64 runner (asset name must not lie)
+      - name: Assert arm64 runner (native smoke slice must be arm64)
         run: test "$(uname -m)" = "arm64"
+      # Universal binary: x86_64 is cross-compiled on the arm64
+      # runner and lipo-merged; the arm64 slice is what the smoke
+      # below executes. The x86_64 slice is verified structurally
+      # (lipo -info, otool) but cannot run here without Rosetta.
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
       # Same save-if reasoning as the Linux job: no PRs ever run this.
       # Deliberately NOT CI's "macos" key: CI builds without
       # MACOSX_DEPLOYMENT_TARGET, and cargo fingerprints do not track
@@ -218,24 +225,59 @@ jobs:
           shared-key: macos-release
           cache-on-failure: "true"
           save-if: "true"
-      - name: Build release
-        run: cargo build --locked --release
+      - name: Build release (both architectures)
+        run: |
+          set -eu
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+          # Strip each slice before lipo; stripping a fat binary is
+          # not reliable across Xcode versions.
+          strip target/aarch64-apple-darwin/release/leech-rs
+          strip target/x86_64-apple-darwin/release/leech-rs
+          mkdir -p dist
+          lipo -create \
+            target/aarch64-apple-darwin/release/leech-rs \
+            target/x86_64-apple-darwin/release/leech-rs \
+            -output dist/leech-rs-universal
+          chmod +x dist/leech-rs-universal
+          lipo -info dist/leech-rs-universal
+          lipo -info dist/leech-rs-universal | grep -q 'x86_64'
+          lipo -info dist/leech-rs-universal | grep -q 'arm64'
+          file dist/leech-rs-universal
+      - name: Generate app icon (drop rasterizer + iconutil)
+        run: |
+          set -eu
+          # Stdlib-only rasterizer draws the in-app blood drop at
+          # every iconset size; iconutil packs the .icns. See
+          # packaging/macos/ICON.md for what this is and is not.
+          python3 packaging/macos/make_icon.py /tmp/Leech.iconset
+          ls -l /tmp/Leech.iconset
+          iconutil -c icns /tmp/Leech.iconset -o /tmp/Leech.icns
+          test -s /tmp/Leech.icns
+          file /tmp/Leech.icns
       - name: Assemble Leech.app
         run: |
           set -eu
           app="dist/Leech.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" \
             "$app/Contents/Library/LaunchAgents"
-          cp target/release/leech-rs "$app/Contents/MacOS/leech-rs"
+          cp dist/leech-rs-universal "$app/Contents/MacOS/leech-rs"
+          cp /tmp/Leech.icns "$app/Contents/Resources/Leech.icns"
           # Menu-bar LaunchAgent for Start at login
           # (ServiceManagement registers it from inside the bundle).
           cp packaging/macos/com.github.turjaun985123.leech-rs.menu.plist \
             "$app/Contents/Library/LaunchAgents/"
           plutil -lint \
             "$app/Contents/Library/LaunchAgents/com.github.turjaun985123.leech-rs.menu.plist"
-          strip "$app/Contents/MacOS/leech-rs"
           chmod +x "$app/Contents/MacOS/leech-rs"
-          build_version="${VERSION%%[-+]*}"
+          # CFBundleVersion is an integer build number derived from
+          # the semver core (0.3.0 -> 300, 1.2.3 -> 10203), never
+          # the dotted string: LaunchServices and Homebrew compare
+          # it numerically.
+          core="${VERSION%%[-+]*}"
+          build_version="$(printf '%s' "$core" | awk -F. '{printf "%d", $1*10000 + $2*100 + $3}')"
+          printf '%s' "$build_version" | grep -Eq '^[0-9]+$'
+          echo "CFBundleVersion: $build_version (from $core)"
           sed -e "s/__VERSION__/$VERSION/g" \
               -e "s/__BUILD_VERSION__/$build_version/g" \
               packaging/macos/Info.plist > "$app/Contents/Info.plist"
@@ -245,8 +287,15 @@ jobs:
           # is NOT Developer ID signing or notarization; Gatekeeper
           # will still quarantine the downloaded zip (see notes).
           codesign --force --sign - "$app"
-          codesign --verify --verbose "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign --display --verbose=2 "$app" 2>&1 | grep -E 'Signature=adhoc|TeamIdentifier=not set'
+          lipo -info "$app/Contents/MacOS/leech-rs"
           otool -L "$app/Contents/MacOS/leech-rs"
+          # The icon and LaunchAgent must be inside the signed bundle.
+          test -s "$app/Contents/Resources/Leech.icns"
+          test -s "$app/Contents/Library/LaunchAgents/com.github.turjaun985123.leech-rs.menu.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$app/Contents/Info.plist" | grep -qx 'Leech'
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist" | grep -Eq '^[0-9]+$'
       - name: Smoke inside bundle (--help, --time fixture, --render frames)
         run: |
           set -eu
@@ -269,23 +318,41 @@ jobs:
           test "$size" -gt 0
           test $((size % frame)) -eq 0
           rm -f /tmp/render.bgra
-      - name: Zip bundle and report size and hash
+      - name: Package app zip + CLI tarball, report sizes and hashes
         run: |
           set -eu
           # ditto preserves the bundle structure and signature.
           ditto -c -k --keepParent dist/Leech.app "dist/$ASSET"
           rm -rf dist/Leech.app
-          bytes="$(stat -f %z "dist/$ASSET")"
-          sha="$(shasum -a 256 "dist/$ASSET" | cut -d' ' -f1)"
+          # CLI tarball: the same universal binary for the Homebrew
+          # formula and shell users, ad-hoc signed standalone (the
+          # bundle signature does not cover this copy).
+          mkdir -p dist/cli
+          cp dist/leech-rs-universal dist/cli/leech-rs
+          cp LICENSE dist/cli/LICENSE
+          codesign --force --sign - dist/cli/leech-rs
+          codesign --verify --strict --verbose=2 dist/cli/leech-rs
+          tar -czf "dist/$CLI_ASSET" -C dist/cli leech-rs LICENSE
+          rm -rf dist/cli dist/leech-rs-universal
           {
             echo "| Asset | Bytes | SHA-256 |"
             echo "| --- | ---: | --- |"
-            echo "| $ASSET | $bytes | \`$sha\` |"
+            for asset in "$ASSET" "$CLI_ASSET"; do
+              bytes="$(stat -f %z "dist/$asset")"
+              sha="$(shasum -a 256 "dist/$asset" | cut -d' ' -f1)"
+              echo "| $asset | $bytes | \`$sha\` |"
+            done
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ env.ASSET }}
           path: dist/${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ env.CLI_ASSET }}
+          path: dist/${{ env.CLI_ASSET }}
           if-no-files-found: error
           retention-days: 30
 
@@ -426,7 +493,8 @@ jobs:
           for asset in \
             "leech-rs-$VERSION-linux-x86_64" \
             "leech-rs-$VERSION-linux-arm64" \
-            "leech-rs-$VERSION-macos-arm64.zip" \
+            "leech-rs-$VERSION-macos-universal.zip" \
+            "leech-rs-$VERSION-macos-universal.tar.gz" \
             "leech-rs-$VERSION-windows-x64.exe"; do
             test -s "dist/$asset" || { echo "missing or empty: $asset" >&2; exit 1; }
           done
@@ -448,21 +516,66 @@ jobs:
         run: |
           set -eu
           notes=/tmp/release-notes.md
-          if [ -f docs/release-notes.md ]; then
-            # Coordinator-authored notes win as the top section; the
-            # asset/requirements block below is still appended.
-            cat docs/release-notes.md > "$notes"
-          else
-            {
-              echo "Leech (Rust + GPUI port) $VERSION."
-              echo ""
-              echo "This is not yet 1:1 parity with upstream Leech, and"
-              echo "the GUI has not been verified on real hardware for"
-              echo "this build. Feature-by-feature status:"
-              echo "https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/PARITY.md"
-            } > "$notes"
-          fi
+          # Notes are generated here, not read from docs/: the
+          # checked-in docs/release-notes.md predates waves 5-7 and
+          # must not ship as current. Update this block per release.
           {
+            echo "Leech (Rust + GPUI port) $VERSION — the 1:1 closure"
+            echo "release. Feature-by-feature status, with the exact"
+            echo "remaining limits, is in docs/PARITY.md at this tag:"
+            echo "https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/PARITY.md"
+            echo ""
+            echo "## What's new since 0.2.1"
+            echo ""
+            echo "- **Menu-bar helper (macOS):** \`--menu-bar\` panel with"
+            echo "  free-space meter, cleanup estimate from the last This"
+            echo "  Mac scan, Scan now / Review in Leech, Start at login;"
+            echo "  \`--menu-scan\`, \`--link-app\` / \`--unlink-app\` manage"
+            echo "  the summary and the ~/Applications link. The panel is"
+            echo "  a small window, not a native status item (GPUI 0.3 has"
+            echo "  no verified status-item API); see PARITY.md."
+            echo "- **Updates + Homebrew:** full update panel state machine"
+            echo "  (check / cancel / install / restart, automatic opt-in"
+            echo "  with daily throttle). Homebrew installs are classified"
+            echo "  from the executable path and upgraded with"
+            echo "  \`brew upgrade\` once the tap is published:"
+            echo "  \`brew install turjaun985123/tap/leech-rs\` (formula) or"
+            echo "  \`brew install --cask turjaun985123/tap/leech-rs\` (app)."
+            echo "  Direct downloads have no in-app installer yet."
+            echo "- **Bengali folder names** render in the window and in"
+            echo "  \`--shot\`/\`--render\`: bundled Noto Sans Bengali"
+            echo "  (Regular + SemiBold, OFL) joins Source Serif 4 + Inter."
+            echo "- **APFS clones counted once (macOS):** folders are"
+            echo "  enumerated with \`getattrlistbulk\`; hard links and"
+            echo "  clones dedupe on clone ID, and a folder containing a"
+            echo "  clone is protected from cleanup suggestions."
+            echo "- **Cargo configured targets, exact:** the Windows"
+            echo "  \`build.target-dir\` rules (legacy config precedence,"
+            echo "  size cap, case-insensitive proof, handle-validated"
+            echo "  CACHEDIR.TAG) match upstream; Unix renames nothing,"
+            echo "  also as upstream."
+            echo "- **Scripted \`--render\` visit:** default / intro / flow"
+            echo "  scripts over the full-window layout, scan playback,"
+            echo "  hover trace, review and 3D cutaway, on the 60 fps BGRA"
+            echo "  clock. Sidebar totals under script overlays are the"
+            echo "  unfiltered focus totals; see PARITY.md."
+            echo "- **Visual pass:** near-black/bone/blood layout to the"
+            echo "  upstream reference (drop logo, serif wordmark/total,"
+            echo "  340pt sidebar, marble-vein tiles, 3D slabs with vein"
+            echo "  tube and LEVEL labels, review panel with selected"
+            echo "  outlines), proven by the CI \`visual-proof\` artifact."
+            echo "  GPUI 0.3 has no custom shaders, so the liquid marble"
+            echo "  is a CPU/canvas approximation, not pixel-identical."
+            echo "- **macOS universal binary** (x86_64 + arm64, lipo) in"
+            echo "  both the Leech.app zip and a CLI tarball, with a"
+            echo "  generated drop app icon and integer CFBundleVersion."
+            echo ""
+            echo "Honest limits: the real-window GUI on a physical"
+            echo "desktop is still the maintainer's verdict to give; CI"
+            echo "proves build, tests, CLI/render smoke and headless"
+            echo "shots. Nothing is ever emptied — moves go to Trash,"
+            echo "after whole-selection revalidation. On Windows Leech"
+            echo "never deletes: cleanup candidates are review-only."
             echo ""
             echo "## Assets"
             echo ""
@@ -489,9 +602,10 @@ jobs:
             echo "  to see exactly what your system is missing."
             echo "  \`chmod +x leech-rs-$VERSION-linux-x86_64\`, then run it"
             echo "  with a folder path (default: your home directory)."
-            echo "- **macOS arm64**: unzip and move \`Leech.app\` to"
-            echo "  Applications. Requires macOS 13 or newer, Apple"
-            echo "  Silicon only. The bundle is ad-hoc signed but **not**"
+            echo "- **macOS universal (Apple Silicon + Intel)**: unzip and"
+            echo "  move \`Leech.app\` to Applications, or use the CLI"
+            echo "  tarball / Homebrew tap above. Requires macOS 13 or"
+            echo "  newer. The bundle is ad-hoc signed but **not**"
             echo "  Developer ID signed or notarized, so Gatekeeper will"
             echo "  block the first launch: right-click the app and choose"
             echo "  Open, or run"
@@ -510,7 +624,7 @@ jobs:
             echo "Check each path before you move it to Trash: cleanup"
             echo "candidates are identified by name and can contain files"
             echo "you need."
-          } >> "$notes"
+          } > "$notes"
           cat "$notes"
       - name: Create or update release
         run: |

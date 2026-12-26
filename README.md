@@ -11,21 +11,33 @@ This is a Rust port of [cyriltovena/leech](https://github.com/cyriltovena/leech)
 
 ## Status
 
-Wave 5 — **not parity yet** (45 DONE / 36 PARTIAL / 4 MISSING of 85
-rows; the missing four are the macOS menu-bar helper, `--link-app`,
-Homebrew-verified update install, and automatic idle updates). The
-last seven rows are visual fidelity, added when it became clear the
-earlier counts measured behaviour, not look: the window now follows
-the upstream near-black/bone/blood layout (drop logo, serif
+Version 0.3.0, wave 8 — **no missing rows, not 1:1 yet**
+(47 DONE / 38 PARTIAL / 0 MISSING of 85 parity rows). Waves 6–7
+closed the last missing features as working subsets: the macOS
+menu-bar helper panel (`--menu-bar`, `--menu-scan`, `--link-app` /
+`--unlink-app`), the full update panel with Homebrew-verified
+install, Bengali folder names (bundled Noto Sans Bengali), APFS
+clone dedupe, upstream-exact Cargo configured targets, and the
+scripted `--render` visit (default/intro/flow). Every remaining
+PARTIAL names its exact blocker in [docs/PARITY.md](docs/PARITY.md):
+GPUI 0.3.0 platform limits (no custom shaders, so the liquid
+marble is a CPU/canvas approximation; no verified status-item API,
+so the menu panel is a small window, not a native status item),
+the Homebrew tap not yet published, no Sparkle provider for
+direct downloads, and real-desktop verdicts still owed. The last
+seven parity rows are visual fidelity: the window follows the
+upstream near-black/bone/blood layout (drop logo, serif
 wordmark/total, search pill, 340pt sidebar with drop gauge, tube,
 segmented filters, category bars and bulk checklist, marble-vein
-tiles, 3D slabs with vein tube and LEVEL labels, review panel), but
-every visual row is PARTIAL until a human compares the CI
-`visual-proof` artifact and a real window against the upstream
-screenshots. Typography uses bundled custom OFL fonts embedded in
-the binary — Source Serif 4 Display (stand-in for upstream's New
-York) and Inter Regular/Medium/SemiBold — in the window and in the
-CPU `--shot`/`--render` paths; no system-font dependence. What works:
+tiles, 3D slabs with vein tube and LEVEL labels, review panel),
+proven by the CI `visual-proof` artifact and an Xvfb + llvmpipe
+real-window smoke, but PARTIAL until a human compares a real
+window against the upstream screenshots. Typography uses bundled
+custom OFL fonts embedded in the binary — Source Serif 4 Display
+(stand-in for upstream's New York), Inter Regular/Medium/SemiBold
+and Noto Sans Bengali Regular/SemiBold — in the window and in the
+CPU `--shot`/`--render` paths; no system-font dependence. What
+works:
 
 - Parallel scan with upstream semantics: allocated blocks, mounted
   subdirectories skipped (device change + `statx` mount-root, so bind
@@ -75,24 +87,34 @@ CPU `--shot`/`--render` paths; no system-font dependence. What works:
   their contents are), Delete arms, Delete again moves to Trash after
   whole-selection revalidation. Right-click a tile for
   Enter/Open/Reveal/Copy Path.
-- Update check against this repo's GitHub releases (daily throttle,
-  **Updates** button forces): banner with a release link when a newer
-  version exists; offline failure is quiet. No in-app install.
+- Update panel against this repo's GitHub releases: check / cancel /
+  install / restart state machine, automatic opt-in with a 24h
+  throttle, Homebrew installs classified from the executable path
+  and upgraded with `brew upgrade` once the tap is published.
+  Direct downloads have no in-app installer (no Sparkle provider).
 - Volume free/total gauge in the header and Volumes list; volume
   navigation validates the kernel mount id on Linux.
+- macOS menu-bar helper: `leech-rs --menu-bar` opens the panel
+  (free-space meter, cleanup estimate from the last This Mac scan,
+  Scan now, Review in Leech, Start at login); `--menu-scan` stores
+  a fresh estimate, `--link-app` / `--unlink-app` manage the
+  `~/Applications/Leech.app` link. No argument on macOS scans This
+  Mac (`/`, walked as the data volume). APFS clones and hard links
+  are counted once; a folder containing a clone is protected.
 - `leech-rs ROOT --time` prints scan statistics without a window, in the
   upstream output shape.
-- `leech-rs ROOT --shot OUT.png [flat|3d]` writes a 1440x900 PNG
+- `leech-rs ROOT --shot OUT.png [flat|3d|review|updates|menu-bar]` writes a 1440x900 PNG
   of the full window layout without opening a window (CI uploads it
   as the `visual-proof` artifact, text in the bundled fonts).
 - `leech-rs ROOT --render FROM TO [SPEED [EVERY [MODE]]]` writes
   2880×1800 BGRA frames to stdout at 60 fps (CPU rasterizer, no
   window/GPU), e.g. piped to `ffmpeg -f rawvideo -pix_fmt bgra
-  -s 2880x1800 -r 60`. MODE is `flat`, `liquid` or `3d` (CPU
-  approximations); no scripted scenes yet.
+  -s 2880x1800 -r 60`. With no MODE (or `flow` / `intro`) it plays
+  the scripted visit over the full-window layout; `flat`, `liquid`
+  and `3d` select the treemap material instead (CPU approximations).
 
-The full feature-by-feature contract, including everything still missing
-(menu-bar helper, Homebrew update install, automatic updates), is in
+The full feature-by-feature contract, including every remaining
+partial row and its exact blocker, is in
 [docs/PARITY.md](docs/PARITY.md). The measured Blood-vs-Rust comparison
 plan for the final gate is in
 [docs/COMPARISON-PLAN.md](docs/COMPARISON-PLAN.md).
@@ -108,9 +130,16 @@ Prebuilt binaries are on the
   libxkbcommon-x11-0 libvulkan1 libfontconfig1 libx11-xcb1 libxcb1
   libxcb-randr0 libxcb-xfixes0` (Debian/Ubuntu names).
   `chmod +x leech-rs-*-linux-*` and run it with a folder path.
-- **macOS arm64** — unzip `Leech.app` into Applications. macOS 13+,
-  Apple Silicon only. Not notarized: right-click → Open on first
-  launch, or `xattr -dr com.apple.quarantine /Applications/Leech.app`.
+- **macOS universal (Apple Silicon + Intel)** — unzip `Leech.app`
+  into Applications, or take the `macos-universal.tar.gz` CLI
+  tarball. macOS 13+. Ad-hoc signed, not notarized: right-click →
+  Open on first launch, or
+  `xattr -dr com.apple.quarantine /Applications/Leech.app`.
+- **Homebrew** (once the tap is published):
+  `brew install turjaun985123/tap/leech-rs` for the CLI formula,
+  `brew install --cask turjaun985123/tap/leech-rs` for `Leech.app`.
+  The formula/cask sources live in `packaging/homebrew/`; their
+  0.3.0 checksums are marked placeholders until the release exists.
 - **Windows x64** — single `.exe`, Windows 10/11. Unsigned
   (SmartScreen: More info → Run anyway), needs the VC++ 2015–2022
   x64 runtime, and opens a console window beside the GUI. Sizes are
@@ -128,7 +157,7 @@ cargo run --release -- "$HOME"
 cargo run --release -- "$HOME" --time
 ```
 
-Without a path it scans your home directory.
+Without a path it scans This Mac on macOS, your home directory elsewhere.
 
 ## Requirements
 
@@ -151,6 +180,8 @@ you need.
 ## Development
 
 Verification is GitHub Actions CI only: `cargo fmt --check`,
-`cargo clippy -- -D warnings`, `cargo test`, release build, and a CLI
-smoke test on Linux; clippy/test/build on macOS; clippy/test/build/
-smoke on Windows.
+`cargo clippy -- -D warnings`, `cargo test` (215 tests on Linux),
+release build, CLI smoke, `--shot` visual proof and an Xvfb +
+llvmpipe real-window smoke on Linux; clippy/test/build plus
+`--link-app`/`--menu-bar` helper smoke on macOS;
+clippy/test/build/smoke on Windows.
