@@ -11,7 +11,7 @@ This is a Rust port of [cyriltovena/leech](https://github.com/cyriltovena/leech)
 
 ## Status
 
-Wave 3 — **not parity yet** (40 DONE / 18 PARTIAL / 20 MISSING of 78
+Wave 4 — **not parity yet** (42 DONE / 23 PARTIAL / 13 MISSING of 78
 rows). What works:
 
 - Parallel scan with upstream semantics: allocated blocks, mounted
@@ -42,17 +42,52 @@ rows). What works:
   (`.var/app`, package-manager databases…) offers no cleanup at all.
 - Linked git worktrees are detected during the scan, listed in
   Worktrees mode, counted by `--time`, and can be checked locally
-  (branch, dirty, ahead/behind from cached refs — never fetches).
+  (branch, dirty, ahead/behind from cached refs — never fetches) plus
+  an optional GitHub PR lookup via `gh` (read-only; merged/open/closed
+  verdicts). Without `gh` or a GitHub origin it says so.
+- Manual cleanup selection: Ctrl/Cmd-click personal files/folders on
+  the map (standard home folders themselves are never selectable,
+  their contents are), Delete arms, Delete again moves to Trash after
+  whole-selection revalidation. Right-click a tile for
+  Enter/Open/Reveal/Copy Path.
+- Update check against this repo's GitHub releases (daily throttle,
+  **Updates** button forces): banner with a release link when a newer
+  version exists; offline failure is quiet. No in-app install.
 - Volume free/total gauge in the header and Volumes list; volume
   navigation validates the kernel mount id on Linux.
 - `leech-rs ROOT --time` prints scan statistics without a window, in the
   upstream output shape.
+- `leech-rs ROOT --render FROM TO [SPEED [EVERY [MODE]]]` writes
+  2880×1800 BGRA frames to stdout at 60 fps (CPU flat-tile rasterizer,
+  no window/GPU), e.g. piped to `ffmpeg -f rawvideo -pix_fmt bgra
+  -s 2880x1800 -r 60`. No liquid shader or scripted scenes yet.
 
 The full feature-by-feature contract, including everything still missing
-(3D/liquid view, updates, menu bar, Windows, single-binary release), is in
-[docs/PARITY.md](docs/PARITY.md).
+(3D/liquid view, menu bar, Windows, drag-folder, nested frames), is in
+[docs/PARITY.md](docs/PARITY.md). The measured Blood-vs-Rust comparison
+plan for the final gate is in
+[docs/COMPARISON-PLAN.md](docs/COMPARISON-PLAN.md).
 
-## Run
+## Install
+
+Prebuilt binaries are on the
+[releases page](https://github.com/turjaun985123/leech-rs/releases):
+
+- **Linux x86_64 / arm64** — single-file executable. Needs glibc 2.39+
+  (Ubuntu 24.04 or newer), a Vulkan driver, Wayland or X11, and the
+  runtime libraries `libwayland-client0 libxkbcommon0
+  libxkbcommon-x11-0 libvulkan1 libfontconfig1 libx11-xcb1 libxcb1
+  libxcb-randr0 libxcb-xfixes0` (Debian/Ubuntu names).
+  `chmod +x leech-rs-*-linux-*` and run it with a folder path.
+- **macOS arm64** — unzip `Leech.app` into Applications. macOS 13+,
+  Apple Silicon only. Not notarized: right-click → Open on first
+  launch, or `xattr -dr com.apple.quarantine /Applications/Leech.app`.
+
+Verify downloads with `sha256sum -c SHA256SUMS`. Optional tools:
+`gio` (Linux Trash), `git` (worktree checks), `gh` (GitHub PR check
+and update check), Zenity (Linux folder picker).
+
+## Run from source
 
 ```sh
 cargo run --release -- "$HOME"

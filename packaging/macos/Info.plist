@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Leech.app bundle metadata. The release workflow substitutes
+  __VERSION__ (full release version, e.g. 0.2.0 or 0.2.0-alpha.1) and
+  __BUILD_VERSION__ (numeric core only, e.g. 0.2.0) at packaging time.
+  LSMinimumSystemVersion must match MACOSX_DEPLOYMENT_TARGET in
+  .github/workflows/release.yml.
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Leech</string>
+	<key>CFBundleDisplayName</key>
+	<string>Leech</string>
+	<key>CFBundleExecutable</key>
+	<string>leech-rs</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.github.turjaun985123.leech-rs</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>__VERSION__</string>
+	<key>CFBundleVersion</key>
+	<string>__BUILD_VERSION__</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>

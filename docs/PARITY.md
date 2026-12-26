@@ -18,7 +18,7 @@ need a real-window verdict on a desktop.
 | `--time` scan summary, no window | files/nodes/private/size/bloat/items, read+finish ms, worktrees, per-kind lines | DONE — real linked-worktree count | `main.blood` |
 | Missing root error | `leech: ROOT does not exist`, exit 1 | DONE | `main.blood` |
 | File as root | Windows: `leech: ROOT is not a folder`, exit 1; Unix: scan denied/empty, still runs | DONE | `main.blood` |
-| `--render FROM TO …` BGRA frames to stdout | scripted visit recording | MISSING | `shots.blood` |
+| `--render FROM TO …` BGRA frames to stdout | scripted visit recording | PARTIAL — CPU flat-tile rasterizer, growth playback, 2880×1800 BGRA; no liquid shader, scripted actions or flow/intro scenes | `shots.blood` |
 | `--link-app` / `--unlink-app` / `--menu-bar` | macOS packaging helpers | MISSING | `main.blood`, `desktop.blood` |
 | `--help` | — | DONE (port addition) | — |
 
@@ -53,7 +53,7 @@ need a real-window verdict on a desktop.
 | Item age (touched = project or own newest) | age filter + labels | DONE — age filter + inspect/list labels | `disk.blood`, `app.blood` |
 | Item removal at finish (checkout inside a cache, incomplete draining item) | dropped from suggestions; Trash/worktrees exempt | DONE | `disk.blood` |
 | Root-boundary quirk (grandparent unknown below scan root) | location rules fail one level below root (e.g. scanning `~` misses `~/.Trash`) | DONE (same structure) | `disk.blood` |
-| Protected folders (system, standard home folders, app bundles, checkouts, incomplete) | cleanup eligibility rules | PARTIAL — `can_trash` + `personal_name` + identity revalidation; manual selection not yet | `bulk.blood`, `disk.blood` |
+| Protected folders (system, standard home folders, app bundles, checkouts, incomplete) | cleanup eligibility rules | DONE — `can_trash` + `personal_name` + identity revalidation + manual-selection rules | `bulk.blood`, `disk.blood` |
 
 ## Map / treemap
 
@@ -94,7 +94,7 @@ need a real-window verdict on a desktop.
 | Open in file manager (⌘O) | Finder/Explorer/xdg-open | PARTIAL — xdg-open / macOS `open` wired, compile-only | `desktop.blood` |
 | Reveal / Show parent | select in parent folder | PARTIAL — FileManager1 D-Bus via gdbus, xdg-open parent fallback; compile-only | `desktop.blood` |
 | Copy Path (⌥⌘C) | yes | PARTIAL — GPUI clipboard wired, compile-only | `app.blood` |
-| Context menu | macOS right-click | MISSING | `app.blood` |
+| Context menu | macOS right-click | PARTIAL — right-click Enter/Open/Reveal/Copy Path wired, compile-only | `app.blood` |
 
 ## Cleanup
 
@@ -104,7 +104,7 @@ need a real-window verdict on a desktop.
 | Multi-select across pages, combined size | yes | DONE | `bulk.blood` |
 | Review screen, Back to edit, final confirmation | yes | DONE — review + Back + arm/confirm Trash | `bulk.blood` |
 | Move to Trash (per-item success/failure, never empties) | macOS Trash, GIO Trash on Linux, none on Windows | PARTIAL — `gio trash` / `/usr/bin/trash`, whole-selection revalidation, per-item results; real move unverified on a desktop | `bulk.blood`, `desktop.blood` |
-| Manual selection (⌘-click files/folders, Delete key) | macOS All-files map | MISSING | `bulk.blood` |
+| Manual selection (⌘-click files/folders, Delete key) | macOS All-files map | PARTIAL — Ctrl/Cmd-click + Delete arm/confirm wired (Unix-wide, upstream macOS-only); feel unverified | `bulk.blood` |
 | Cleanup estimate in menu bar | burgundy/red/white meter | MISSING | `desktop.blood` |
 
 ## Git worktrees
@@ -113,19 +113,19 @@ need a real-window verdict on a desktop.
 |---|---|---|---|
 | Linked worktree detection | `.git` file → gitdir | DONE — scan detection, Tree items, trees filter mode, `--time` count | `worktrees.blood` |
 | Local checks (cached remote info) | branch, dirty, ahead/behind | PARTIAL — local check engine + inspect button; real-repo run unverified on a desktop | `worktrees.blood` |
-| Optional GitHub check via `gh` | commit + PR lookup | MISSING | `worktrees.blood` |
-| Inspection only (no fetch/push/remove) | yes | PARTIAL — worktrees review-only, git run with no-lazy-fetch/no hooks; GitHub check still missing | README |
+| Optional GitHub check via `gh` | commit + PR lookup | PARTIAL — slug/PR/verdict engine fake-tested, wired to inspect button; real `gh` run unverified | `worktrees.blood` |
+| Inspection only (no fetch/push/remove) | yes | DONE — worktrees review-only, git no-lazy-fetch/no hooks, `gh` read-only API | README |
 
 ## Updates and desktop integration
 
 | Feature | Upstream | Port | Source |
 |---|---|---|---|
-| Check for Updates panel (GitHub release + notes) | macOS, via Transfusion | MISSING | `updates.blood` |
+| Check for Updates panel (GitHub release + notes) | macOS, via Transfusion | PARTIAL — checks this repo's releases via `gh`/`curl`, daily throttle, banner + release link; no in-app install | `updates.blood` |
 | Homebrew-verified Install Update | formula/cask match checks | MISSING | `updates.blood` |
 | Automatic updates when idle, restart flow | yes | MISSING | `updates.blood` |
 | Menu bar helper (free space, scan now, estimate, start at login) | macOS | MISSING | `desktop.blood` |
-| App bundle / Homebrew formula + cask | macOS | MISSING | `scripts/package-macos.sh` |
-| Single-file Linux binary release | fork PR cyriltovena/leech#52 | MISSING (port has no release workflow yet) | — |
+| App bundle / Homebrew formula + cask | macOS | PARTIAL — release workflow builds unsigned arm64 `Leech.app` zip; no Homebrew, not notarized | `scripts/package-macos.sh` |
+| Single-file Linux binary release | fork PR cyriltovena/leech#52 | PARTIAL — release workflow, one executable per arch (glibc 2.39 floor); first release pending verification | — |
 | Windows preview build | Blood IR + PowerShell link | MISSING (no Windows CI) | `windows.blood`, `direct3d.blood` |
 
 ## Platform / build
@@ -141,4 +141,5 @@ need a real-window verdict on a desktop.
 
 78 rows: wave 1 **26 DONE, 10 PARTIAL, 42 MISSING** → wave 2
 **36 DONE, 14 PARTIAL, 28 MISSING** → wave 3
-**40 DONE, 18 PARTIAL, 20 MISSING**. Recount when rows move.
+**40 DONE, 18 PARTIAL, 20 MISSING** → wave 4
+**42 DONE, 23 PARTIAL, 13 MISSING**. Recount when rows move.

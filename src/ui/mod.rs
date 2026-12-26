@@ -22,9 +22,17 @@ use crate::engine::filter::{AGE_LABELS, Filter, SIZE_LABELS};
 use crate::engine::format::{age_text, count_text, size_text};
 use crate::engine::inspect::{Inspect, inspect_file, inspect_item, inspect_node, item_title};
 use crate::engine::scan::{Disk, Node, ProgressFn, scan_with};
-use crate::engine::trash::{can_trash, move_selection, trash_block_reason};
+use crate::engine::trash::{
+    ManualItem, ManualNode, can_trash, manual_selection_conflicts, manual_trash_eligibility,
+    move_manual_selection, move_selection, trash_block_reason,
+};
+use crate::engine::updates::{
+    CURRENT_VERSION, SystemReleaseSource, UpdatePanel, UpdateStatus, check_latest, load_default_cache,
+    now_unix as update_now_unix, panel as update_panel, record_check, save_default_cache,
+    should_check,
+};
 use crate::engine::treemap::{Rect, squarify};
-use crate::engine::worktrees::{Review, SystemGit, review_tree};
+use crate::engine::worktrees::{Review, SystemGh, SystemGit, review_tree_online};
 use crate::volumes::{Space, Volume, list_volumes, space_of, validate_mount};
 
 const HEADER_H: f32 = 64.0;
@@ -53,6 +61,7 @@ enum TileTarget {
 
 #[derive(Clone)]
 struct Tile {
+    selected: bool,
     rect: Rect,
     label: String,
     bytes: u64,
@@ -89,9 +98,18 @@ pub struct LeechView {
     /// Review screen: first Trash press arms, second moves.
     armed: bool,
     busy: bool,
-    /// Last worktree local check, keyed by path.
+    /// Last worktree check (local + GitHub), keyed by path.
     review: Option<(PathBuf, Review)>,
     checking: bool,
+    /// Ctrl/Cmd-click manual cleanup selection (personal folders).
+    manual: Vec<ManualItem>,
+    /// Delete pressed once with a manual selection: press again.
+    manual_armed: bool,
+    /// Updates panel state; None until first check completes.
+    update: Option<UpdatePanel>,
+    update_checking: bool,
+    /// Right-click context menu: (x, y, path, is_dir).
+    menu: Option<(f32, f32, PathBuf, bool)>,
     focus_handle: FocusHandle,
 }
 
@@ -142,9 +160,15 @@ impl LeechView {
             busy: false,
             review: None,
             checking: false,
+            manual: Vec::new(),
+            manual_armed: false,
+            update: None,
+            update_checking: false,
+            menu: None,
             focus_handle: cx.focus_handle(),
         };
         view.start_scan(cx);
+        view.check_updates(false, cx);
         view
     }
 
@@ -218,6 +242,9 @@ impl LeechView {
         self.review = None;
         self.stack.clear();
         self.inspect = None;
+        self.manual.clear();
+        self.manual_armed = false;
+        self.menu = None;
         self.selection.clear();
         self.filter.reset();
         self.matches_only = false;
@@ -333,8 +360,10 @@ impl LeechView {
         .detach();
     }
 
-    /// Local worktree check (branch/dirty/ahead-behind from cached
-    /// refs; never fetches) for the inspected linked worktree.
+    /// Worktree check for the inspected linked worktree: local
+    /// branch/dirty/ahead-behind from cached refs (never fetches)
+    /// plus the optional GitHub PR leg via `gh` (upstream online
+    /// review). Read-only; nothing is fetched, pushed or removed.
     fn check_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.checking {
             return;
@@ -343,7 +372,7 @@ impl LeechView {
         let check_path = path.clone();
         cx.spawn(async move |this, cx| {
             let review = cx
-                .background_spawn(async move { review_tree(&check_path, &SystemGit) })
+                .background_spawn(async move { review_tree_online(&check_path, &SystemGit, &SystemGh) })
                 .await;
             this.update(cx, |this, cx| {
                 this.checking = false;
@@ -353,6 +382,201 @@ impl LeechView {
             .ok();
         })
         .detach();
+    }
+
+    /// Ancestor chain root-first down to the folder being shown,
+    /// for manual-selection eligibility.
+    fn ancestor_chain<'a>(&self, disk: &'a Disk) -> Vec<&'a Node> {
+        let mut chain = vec![&disk.root];
+        let mut node = &disk.root;
+        for path in &self.stack {
+            match node.children.iter().find(|child| &child.path == path) {
+                Some(child) => {
+                    chain.push(child);
+                    node = child;
+                }
+                None => break,
+            }
+        }
+        chain
+    }
+
+    /// Ctrl/Cmd-click: toggle a tile in the manual cleanup
+    /// selection. Eligibility and disjointness are engine rules;
+    /// the hint text is upstream's.
+    fn toggle_manual(&mut self, tile: &Tile) {
+        let Some(disk) = self.disk.clone() else {
+            return;
+        };
+        let path = match &tile.target {
+            TileTarget::Dir(path) => path.clone(),
+            TileTarget::File(_, path, _, _) => path.clone(),
+            TileTarget::Rest => return,
+        };
+        if let Some(index) = self.manual.iter().position(|item| item.path == path) {
+            self.manual.remove(index);
+            self.manual_armed = false;
+            self.note = Some(self.manual_note());
+            return;
+        }
+        if manual_selection_conflicts(&self.manual, &path) {
+            self.note = Some("Select the folder or its contents.".to_string());
+            return;
+        }
+        let ancestors = self.ancestor_chain(&disk);
+        let focus = ancestors
+            .last()
+            .map(|node| node.path.clone())
+            .unwrap_or_else(|| disk.root.path.clone());
+        let home = crate::platform::home_dir()
+            .unwrap_or_else(|| PathBuf::from("/nonexistent-home"));
+        let current = self.current(&disk);
+        let result = match &tile.target {
+            TileTarget::Dir(_) => find_node(&disk.root, &path).map(|node| {
+                manual_trash_eligibility(
+                    ManualNode::Folder(node),
+                    &ancestors,
+                    &disk.root.path,
+                    &focus,
+                    &home,
+                )
+            }),
+            TileTarget::File(_, _, _, _) => current
+                .loose
+                .iter()
+                .find(|file| file.path == path)
+                .map(|file| {
+                    manual_trash_eligibility(
+                        ManualNode::File(file),
+                        &ancestors,
+                        &disk.root.path,
+                        &focus,
+                        &home,
+                    )
+                }),
+            TileTarget::Rest => None,
+        };
+        match result {
+            Some(Ok(item)) => {
+                self.manual.push(item);
+                self.manual_armed = false;
+                self.note = Some(self.manual_note());
+            }
+            Some(Err(hint)) => self.note = Some(hint.to_string()),
+            None => {}
+        }
+    }
+
+    fn manual_note(&self) -> String {
+        if self.manual.is_empty() {
+            "Manual selection cleared.".to_string()
+        } else {
+            format!(
+                "{} manually selected · {} · Delete moves to Trash",
+                count_text(self.manual.len() as u64),
+                size_text(self.manual.iter().map(|item| item.bytes).sum())
+            )
+        }
+    }
+
+    /// Delete key with a manual selection: first press arms with
+    /// the exact total, second press moves (whole selection
+    /// revalidated engine-side before the first move).
+    fn delete_manual(&mut self, cx: &mut Context<Self>) {
+        if self.manual.is_empty() || self.busy || self.scanning {
+            return;
+        }
+        if !self.manual_armed {
+            self.manual_armed = true;
+            self.note = Some(format!(
+                "Press Delete again to move {} · {} to the Trash. Nothing is emptied.",
+                count_text(self.manual.len() as u64),
+                size_text(self.manual.iter().map(|item| item.bytes).sum::<u64>())
+            ));
+            cx.notify();
+            return;
+        }
+        self.manual_armed = false;
+        self.busy = true;
+        self.note = Some("Moving to Trash…".to_string());
+        let items = std::mem::take(&mut self.manual);
+        cx.spawn(async move |this, cx| {
+            let outcomes = cx
+                .background_spawn(async move {
+                    let home = crate::platform::home_dir()
+                        .unwrap_or_else(|| PathBuf::from("/nonexistent-home"));
+                    #[cfg(target_os = "linux")]
+                    let extra = crate::engine::classify::linux_extra_roots();
+                    #[cfg(not(target_os = "linux"))]
+                    let extra: Vec<PathBuf> = Vec::new();
+                    move_manual_selection(&items, &home, &extra, &crate::platform::SystemTrash)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                let moved: u64 = outcomes
+                    .iter()
+                    .filter(|outcome| outcome.result.is_ok())
+                    .map(|outcome| outcome.bytes)
+                    .sum();
+                let failed = outcomes
+                    .iter()
+                    .filter(|outcome| outcome.result.is_err())
+                    .count();
+                this.note = Some(if failed == 0 {
+                    format!("{} moved to Trash.", size_text(moved))
+                } else if moved == 0 {
+                    outcomes
+                        .first()
+                        .and_then(|outcome| outcome.result.as_ref().err().cloned())
+                        .unwrap_or_else(|| "Nothing moved.".to_string())
+                } else {
+                    format!("{} moved · {failed} failed.", size_text(moved))
+                });
+                this.space = space_of(&this.root_path);
+                this.start_scan(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Check for updates (throttled to once a day unless forced by
+    /// the header button). Offline failure is a quiet panel, never
+    /// a blocker. Runs off the window thread.
+    fn check_updates(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.update_checking {
+            return;
+        }
+        if !force {
+            let cache = load_default_cache();
+            if !should_check(cache.last_check_unix, update_now_unix()) {
+                return;
+            }
+        }
+        self.update_checking = true;
+        self.update = Some(update_panel(&UpdateStatus::Checking, CURRENT_VERSION));
+        cx.spawn(async move |this, cx| {
+            let check = cx
+                .background_spawn(async move {
+                    let result = check_latest(&SystemReleaseSource);
+                    let mut cache = load_default_cache();
+                    record_check(&mut cache, &result);
+                    save_default_cache(&cache);
+                    result
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.update_checking = false;
+                this.update = Some(update_panel(&check.status, CURRENT_VERSION));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     fn build_tiles(&mut self, area: Rect) {
@@ -437,13 +661,25 @@ impl LeechView {
         self.tiles = kept
             .into_iter()
             .zip(rects)
-            .map(|((label, bytes, color, target, hover), rect)| Tile {
-                rect,
+            .map(|((label, bytes, color, target, hover), rect)| {
+                let selected = match &target {
+                    TileTarget::Dir(path) => {
+                        self.manual.iter().any(|item| &item.path == path)
+                    }
+                    TileTarget::File(_, path, _, _) => {
+                        self.manual.iter().any(|item| &item.path == path)
+                    }
+                    TileTarget::Rest => false,
+                };
+                Tile {
+                    selected,
+                    rect,
                 label,
                 bytes,
                 color,
-                target,
-                hover,
+                    target,
+                    hover,
+                }
             })
             .collect();
     }
@@ -464,9 +700,15 @@ impl LeechView {
     fn on_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
         self.search_focused = false;
+        self.menu = None;
         let Some(tile) = self.tile_at(event.position) else {
             return;
         };
+        if event.modifiers.control || event.modifiers.platform {
+            self.toggle_manual(&tile);
+            cx.notify();
+            return;
+        }
         let now = now_secs();
         match tile.target {
             TileTarget::Dir(path) => {
@@ -490,6 +732,23 @@ impl LeechView {
         let hover = self.tile_at(event.position).map(|tile| tile.hover);
         if hover != self.hover {
             self.hover = hover;
+            cx.notify();
+        }
+    }
+
+    fn on_right_click(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if let Some(tile) = self.tile_at(event.position) {
+            let (path, is_dir) = match &tile.target {
+                TileTarget::Dir(path) => (path.clone(), true),
+                TileTarget::File(_, path, _, _) => (path.clone(), false),
+                TileTarget::Rest => return,
+            };
+            self.menu = Some((
+                f32::from(event.position.x),
+                f32::from(event.position.y),
+                path,
+                is_dir,
+            ));
             cx.notify();
         }
     }
@@ -554,11 +813,18 @@ impl LeechView {
         }
         match event.keystroke.key.as_str() {
             "escape" => {
-                if self.inspect.take().is_some() || self.stack.pop().is_some() {
+                if self.menu.take().is_some() {
+                    cx.notify();
+                    cx.stop_propagation();
+                } else if self.inspect.take().is_some() || self.stack.pop().is_some() {
                     self.hover = None;
                     cx.notify();
                     cx.stop_propagation();
                 }
+            }
+            "delete" => {
+                self.delete_manual(cx);
+                cx.stop_propagation();
             }
             "backspace" => {
                 if self.stack.pop().is_some() {
@@ -1076,7 +1342,7 @@ impl Render for LeechView {
                                         if checking {
                                             "Checking…".to_string()
                                         } else {
-                                            "Check local state".to_string()
+                                            "Check local + GitHub".to_string()
                                         },
                                         checking,
                                     )
@@ -1109,6 +1375,12 @@ impl Render for LeechView {
                                     this.on_hover(event, cx);
                                 },
                             ))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                                    this.on_right_click(event, cx);
+                                }),
+                            )
                             .child(
                                 canvas(
                                     |_bounds, _window, _cx| {},
@@ -1403,6 +1675,7 @@ impl Render for LeechView {
         let in_cleanup = self.view != View::Map;
 
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1494,6 +1767,20 @@ impl Render for LeechView {
                     }))
                     .child(
                         button(
+                            "updates",
+                            if self.update_checking {
+                                "Checking…".to_string()
+                            } else {
+                                "Updates".to_string()
+                            },
+                            self.update.is_some(),
+                        )
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.check_updates(true, cx);
+                        })),
+                    )
+                    .child(
+                        button(
                             "rescan",
                             if self.scanning {
                                 "Scanning…".to_string()
@@ -1511,7 +1798,103 @@ impl Render for LeechView {
             )
             .child(toolbar)
             .children(volumes_row)
+            .children(self.update.clone().map(|panel| {
+                let url = panel.url.clone();
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .bg(rgb(0x422006))
+                    .child(div().child(panel.heading.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(rgb(0xfde68a))
+                            .child(panel.detail.clone()),
+                    )
+                    .children((!url.is_empty()).then(|| {
+                        button("update-open", "View release".to_string(), false).on_click(
+                            cx.listener(move |_this, _event, _window, _cx| {
+                                let url = url.clone();
+                                std::thread::spawn(move || {
+                                    crate::platform::open_path(std::path::Path::new(&url));
+                                });
+                            }),
+                        )
+                    }))
+                    .child(
+                        button("update-dismiss", "Dismiss".to_string(), false).on_click(
+                            cx.listener(|this, _event, _window, cx| {
+                                this.update = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .into_any_element()
+            }))
             .child(main)
+            .children(self.menu.clone().map(|(x, y, path, is_dir)| {
+                let enter = path.clone();
+                let open = path.clone();
+                let reveal = path.clone();
+                let copy = path.clone();
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(200.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0x1e293b))
+                    .border_1()
+                    .border_color(rgb(0x475569))
+                    .children(is_dir.then(|| {
+                        button("menu-enter", "Enter".to_string(), false).on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.menu = None;
+                                this.enter_path(&enter);
+                                cx.notify();
+                            },
+                        ))
+                    }))
+                    .child(button("menu-open", "Open".to_string(), false).on_click(
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.menu = None;
+                            let path = open.clone();
+                            std::thread::spawn(move || {
+                                crate::platform::open_path(&path);
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(button("menu-reveal", "Reveal".to_string(), false).on_click(
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.menu = None;
+                            let path = reveal.clone();
+                            std::thread::spawn(move || {
+                                crate::platform::reveal_path(&path);
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(button("menu-copy", "Copy Path".to_string(), false).on_click(
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.menu = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                copy.to_string_lossy().into_owned(),
+                            ));
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element()
+            }))
             .child(
                 div()
                     .h(px(FOOTER_H))
@@ -1538,6 +1921,13 @@ fn paint_tiles(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, cx: 
         };
         if rect.size.width <= px(0.0) || rect.size.height <= px(0.0) {
             continue;
+        }
+        if tile.selected {
+            let outline = Bounds {
+                origin: origin + point(px(tile.rect.x as f32), px(tile.rect.y as f32)),
+                size: size(px(tile.rect.w as f32), px(tile.rect.h as f32)),
+            };
+            window.paint_quad(fill(outline, rgb(0xf8fafc)).corner_radii(px(4.0)));
         }
         window.paint_quad(fill(rect, tile.color).corner_radii(px(3.0)));
         if tile.rect.w > 72.0 && tile.rect.h > 34.0 {

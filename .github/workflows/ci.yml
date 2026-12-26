@@ -66,7 +66,7 @@ jobs:
       # Release build proves the optimized binary; CLI smoke runs it.
       - name: Build release
         run: cargo build --locked --release
-      - name: CLI smoke (--time, missing root)
+      - name: CLI smoke (--time, --render, missing root)
         run: |
           set -eu
           sample="$(mktemp -d)"
@@ -83,6 +83,13 @@ jobs:
           grep -q 'node_modules' /tmp/time.txt
           grep -q 'Rust builds' /tmp/time.txt
           grep -q '  1 linked worktrees' /tmp/time.txt
+          # --render 0 0.05 at 60fps emits whole 2880x1800 BGRA frames.
+          ./target/release/leech-rs "$sample" --render 0 0.05 > /tmp/frames.bgra 2>/tmp/render.log
+          bytes=$(stat -c%s /tmp/frames.bgra)
+          frame=$((2880 * 1800 * 4))
+          test "$bytes" -gt 0
+          test $((bytes % frame)) -eq 0
+          grep -q 'cells, slowest frame' /tmp/render.log
           if ./target/release/leech-rs "$sample/does-not-exist" --time; then
             echo "missing root unexpectedly succeeded" >&2
             exit 1

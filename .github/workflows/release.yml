@@ -1,0 +1,408 @@
+name: Release
+
+# Tag push (v*) builds and publishes a GitHub release.
+# Manual dispatch is a dry run: same builds, same smoke, artifacts
+# uploaded to the run, but nothing is published.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Dry-run version label (no leading v). Empty = Cargo.toml version. Ignored on tag pushes."
+        required: false
+        type: string
+
+# Build jobs are read-only; only the publish job may write, and it
+# only runs on a tag push.
+permissions:
+  contents: read
+
+# Never cancel a release build halfway; queue per ref instead.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          elif [ -n "$INPUT_VERSION" ]; then
+            version="${INPUT_VERSION#v}"
+          else
+            version="$cargo_version"
+          fi
+          # The version lands in asset names and Info.plist; keep it to
+          # plain semver so nothing can smuggle a path or shell syntax.
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
+            echo "not a semver version: $version" >&2
+            exit 1
+          fi
+          if [ "$version" != "$cargo_version" ]; then
+            echo "::warning::release version $version != Cargo.toml version $cargo_version; asset names and bundle metadata use $version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Release version: **$version** (Cargo.toml: $cargo_version)" >> "$GITHUB_STEP_SUMMARY"
+
+  linux:
+    name: Linux ${{ matrix.arch }} (single-file binary)
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      # Same linker setup as CI, so the shared cache stays valid.
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      VERSION: ${{ needs.meta.outputs.version }}
+      ASSET: leech-rs-${{ needs.meta.outputs.version }}-linux-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            # Same shared-key as CI: release reuses CI's warm cache.
+            cache-key: linux
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            cache-key: linux-arm64
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # GPUI links Wayland/X11/xkbcommon/fontconfig/Vulkan dynamically,
+      # so a static musl binary is not feasible. The asset is a glibc
+      # binary built on Ubuntu 24.04: floor is glibc 2.39, and the
+      # runtime libraries below must exist on the user's machine.
+      - name: Install GPUI Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libvulkan1
+      - uses: rui314/setup-mold@v1
+      - uses: dtolnay/rust-toolchain@stable
+      # save-if is unconditionally true here, unlike CI's main-only
+      # rule: this workflow never runs for pull requests, only for
+      # maintainer-pushed tags and manual dispatches, so there is no
+      # untrusted cache poisoning. Tag refs are not main, so CI's
+      # condition would never save the arm64 cache and every rerun or
+      # re-tag would start cold.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: ${{ matrix.cache-key }}
+          cache-on-failure: "true"
+          save-if: "true"
+      - name: Build release
+        run: cargo build --locked --release
+      - name: Package single-file asset
+        run: |
+          set -eu
+          mkdir -p dist
+          cp target/release/leech-rs "dist/$ASSET"
+          strip "dist/$ASSET"
+          chmod +x "dist/$ASSET"
+          file "dist/$ASSET"
+      - name: Dynamic library check (ldd, glibc floor)
+        run: |
+          set -eu
+          ldd "dist/$ASSET" | tee /tmp/ldd.txt
+          if grep -q 'not found' /tmp/ldd.txt; then
+            echo "unresolved shared libraries" >&2
+            exit 1
+          fi
+          echo "NEEDED:"
+          readelf -d "dist/$ASSET" | grep NEEDED || true
+          glibc_max="$(objdump -T "dist/$ASSET" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)"
+          echo "Highest required glibc symbol: $glibc_max (Ubuntu 24.04 floor is GLIBC_2.39)"
+          {
+            echo "### $ASSET"
+            echo ""
+            echo "Highest required glibc symbol: \`$glibc_max\`"
+            echo ""
+            echo '```'
+            cat /tmp/ldd.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Smoke (--help, --time fixture, --render frames)
+        run: |
+          set -eu
+          "./dist/$ASSET" --help | grep -q 'Usage: leech-rs'
+          sample="$(mktemp -d)"
+          mkdir -p "$sample/app/node_modules/pkg" "$sample/proj/target"
+          printf '{}' > "$sample/app/package.json"
+          head -c 2000000 /dev/zero > "$sample/app/node_modules/pkg/bundle.js"
+          printf '[package]' > "$sample/proj/Cargo.toml"
+          head -c 65536 /dev/zero > "$sample/proj/target/build"
+          "./dist/$ASSET" "$sample" --time | tee /tmp/time.txt
+          grep -Eq '^[0-9]+ files, [0-9]+ nodes, 0 private,' /tmp/time.txt
+          grep -q 'node_modules' /tmp/time.txt
+          grep -q 'Rust builds' /tmp/time.txt
+          # --render START DURATION writes raw BGRA frames
+          # (2880x1800x4 bytes each) to stdout. 0.05s is ~3 frames at
+          # 60fps (~62 MB); assert a non-zero whole number of frames
+          # rather than an exact count, so inclusive/exclusive end
+          # semantics cannot flake the release.
+          timeout 120 "./dist/$ASSET" "$sample" --render 0 0.05 > /tmp/render.bgra
+          size="$(stat -c %s /tmp/render.bgra)"
+          frame=$((2880 * 1800 * 4))
+          echo "render: $size bytes = $((size / frame)) frame(s) of $frame bytes"
+          test "$size" -gt 0
+          test $((size % frame)) -eq 0
+          rm -f /tmp/render.bgra
+      - name: Report asset size and hash
+        run: |
+          set -eu
+          bytes="$(stat -c %s "dist/$ASSET")"
+          sha="$(sha256sum "dist/$ASSET" | cut -d' ' -f1)"
+          {
+            echo "| Asset | Bytes | SHA-256 |"
+            echo "| --- | ---: | --- |"
+            echo "| $ASSET | $bytes | \`$sha\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ env.ASSET }}
+          path: dist/${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 30
+
+  macos:
+    name: macOS arm64 (Leech.app zip)
+    needs: meta
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      ASSET: leech-rs-${{ needs.meta.outputs.version }}-macos-arm64.zip
+      # Without this the binary's minimum OS is whatever the runner
+      # happens to run. 13.0 must match LSMinimumSystemVersion in
+      # packaging/macos/Info.plist.
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Assert arm64 runner (asset name must not lie)
+        run: test "$(uname -m)" = "arm64"
+      - uses: dtolnay/rust-toolchain@stable
+      # Same save-if reasoning as the Linux job: no PRs ever run this.
+      # Deliberately NOT CI's "macos" key: CI builds without
+      # MACOSX_DEPLOYMENT_TARGET, and cargo fingerprints do not track
+      # that variable, so CI-cached objects could silently carry a
+      # higher minimum macOS into the release bundle.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: macos-release
+          cache-on-failure: "true"
+          save-if: "true"
+      - name: Build release
+        run: cargo build --locked --release
+      - name: Assemble Leech.app
+        run: |
+          set -eu
+          app="dist/Leech.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp target/release/leech-rs "$app/Contents/MacOS/leech-rs"
+          strip "$app/Contents/MacOS/leech-rs"
+          chmod +x "$app/Contents/MacOS/leech-rs"
+          build_version="${VERSION%%[-+]*}"
+          sed -e "s/__VERSION__/$VERSION/g" \
+              -e "s/__BUILD_VERSION__/$build_version/g" \
+              packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          # Ad-hoc signature only: arm64 macOS refuses to run unsigned
+          # code, and strip invalidates the linker's signature. This
+          # is NOT Developer ID signing or notarization; Gatekeeper
+          # will still quarantine the downloaded zip (see notes).
+          codesign --force --sign - "$app"
+          codesign --verify --verbose "$app"
+          otool -L "$app/Contents/MacOS/leech-rs"
+      - name: Smoke inside bundle (--help, --time fixture, --render frames)
+        run: |
+          set -eu
+          bin="dist/Leech.app/Contents/MacOS/leech-rs"
+          "$bin" --help | grep -q 'Usage: leech-rs'
+          sample="$(mktemp -d)"
+          mkdir -p "$sample/app/node_modules/pkg"
+          printf '{}' > "$sample/app/package.json"
+          head -c 2000000 /dev/zero > "$sample/app/node_modules/pkg/bundle.js"
+          "$bin" "$sample" --time | tee /tmp/time.txt
+          grep -Eq '^[0-9]+ files, [0-9]+ nodes, 0 private,' /tmp/time.txt
+          grep -q 'node_modules' /tmp/time.txt
+          # No GNU timeout on macOS; perl alarm bounds a hung render.
+          # Frame contract as in the Linux smoke: whole BGRA frames.
+          perl -e 'alarm shift; exec @ARGV' 120 \
+            "$bin" "$sample" --render 0 0.05 > /tmp/render.bgra
+          size="$(stat -f %z /tmp/render.bgra)"
+          frame=$((2880 * 1800 * 4))
+          echo "render: $size bytes = $((size / frame)) frame(s) of $frame bytes"
+          test "$size" -gt 0
+          test $((size % frame)) -eq 0
+          rm -f /tmp/render.bgra
+      - name: Zip bundle and report size and hash
+        run: |
+          set -eu
+          # ditto preserves the bundle structure and signature.
+          ditto -c -k --keepParent dist/Leech.app "dist/$ASSET"
+          rm -rf dist/Leech.app
+          bytes="$(stat -f %z "dist/$ASSET")"
+          sha="$(shasum -a 256 "dist/$ASSET" | cut -d' ' -f1)"
+          {
+            echo "| Asset | Bytes | SHA-256 |"
+            echo "| --- | ---: | --- |"
+            echo "| $ASSET | $bytes | \`$sha\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ env.ASSET }}
+          path: dist/${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish GitHub release
+    needs: [meta, linux, macos]
+    # Tag pushes only. A manual dispatch is always a dry run, even if
+    # it is dispatched from a tag ref.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify assets and write SHA256SUMS
+        run: |
+          set -eu
+          ls -la dist
+          for asset in \
+            "leech-rs-$VERSION-linux-x86_64" \
+            "leech-rs-$VERSION-linux-arm64" \
+            "leech-rs-$VERSION-macos-arm64.zip"; do
+            test -s "dist/$asset" || { echo "missing or empty: $asset" >&2; exit 1; }
+          done
+          (cd dist && sha256sum leech-rs-* > SHA256SUMS)
+          cat dist/SHA256SUMS
+          {
+            echo "## Release $VERSION assets"
+            echo ""
+            echo "| Asset | Bytes | SHA-256 |"
+            echo "| --- | ---: | --- |"
+            for f in dist/leech-rs-* dist/SHA256SUMS; do
+              name="$(basename "$f")"
+              bytes="$(stat -c %s "$f")"
+              sha="$(sha256sum "$f" | cut -d' ' -f1)"
+              echo "| $name | $bytes | \`$sha\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Generate release notes
+        run: |
+          set -eu
+          notes=/tmp/release-notes.md
+          if [ -f docs/release-notes.md ]; then
+            # Coordinator-authored notes win as the top section; the
+            # asset/requirements block below is still appended.
+            cat docs/release-notes.md > "$notes"
+          else
+            {
+              echo "Leech (Rust + GPUI port) $VERSION."
+              echo ""
+              echo "This is not yet 1:1 parity with upstream Leech, and"
+              echo "the GUI has not been verified on real hardware for"
+              echo "this build. Feature-by-feature status:"
+              echo "https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/PARITY.md"
+            } > "$notes"
+          fi
+          {
+            echo ""
+            echo "## Assets"
+            echo ""
+            echo "| Asset | Bytes | SHA-256 |"
+            echo "| --- | ---: | --- |"
+            for f in dist/leech-rs-*; do
+              name="$(basename "$f")"
+              bytes="$(stat -c %s "$f")"
+              sha="$(sha256sum "$f" | cut -d' ' -f1)"
+              echo "| $name | $bytes | \`$sha\` |"
+            done
+            echo ""
+            echo "Verify downloads against \`SHA256SUMS\` (\`sha256sum -c SHA256SUMS\`)."
+            echo ""
+            echo "## Requirements"
+            echo ""
+            echo "- **Linux x86_64 / arm64**: single-file executable, no"
+            echo "  installer. Built on Ubuntu 24.04, needs glibc 2.39 or"
+            echo "  newer, a Vulkan driver, and a Wayland or X11 session."
+            echo "  Runtime libraries (Debian/Ubuntu package names):"
+            echo "  \`libwayland-client0 libxkbcommon0 libxkbcommon-x11-0"
+            echo "  libvulkan1 libfontconfig1 libx11-xcb1 libxcb1"
+            echo "  libxcb-randr0 libxcb-xfixes0\`. Run \`ldd\` on the binary"
+            echo "  to see exactly what your system is missing."
+            echo "  \`chmod +x leech-rs-$VERSION-linux-x86_64\`, then run it"
+            echo "  with a folder path (default: your home directory)."
+            echo "- **macOS arm64**: unzip and move \`Leech.app\` to"
+            echo "  Applications. Requires macOS 13 or newer, Apple"
+            echo "  Silicon only. The bundle is ad-hoc signed but **not**"
+            echo "  Developer ID signed or notarized, so Gatekeeper will"
+            echo "  block the first launch: right-click the app and choose"
+            echo "  Open, or run"
+            echo "  \`xattr -dr com.apple.quarantine /Applications/Leech.app\`."
+            echo ""
+            echo "Check each path before you move it to Trash: cleanup"
+            echo "candidates are identified by name and can contain files"
+            echo "you need."
+          } >> "$notes"
+          cat "$notes"
+      - name: Create or update release
+        run: |
+          set -eu
+          extra=""
+          case "$VERSION" in
+            *-*) extra="--prerelease" ;;
+          esac
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # Rerun after a partial publish: replace assets, keep the
+            # release. Notes are left as-is on rerun.
+            echo "release $GITHUB_REF_NAME exists; uploading assets with --clobber"
+            gh release upload "$GITHUB_REF_NAME" dist/leech-rs-* dist/SHA256SUMS --clobber
+          else
+            # $extra is intentionally unquoted (empty or one flag).
+            # shellcheck disable=SC2086
+            gh release create "$GITHUB_REF_NAME" \
+              dist/leech-rs-* dist/SHA256SUMS \
+              --title "leech-rs $VERSION" \
+              --notes-file /tmp/release-notes.md \
+              --verify-tag $extra
+          fi
