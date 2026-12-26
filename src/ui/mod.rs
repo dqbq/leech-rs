@@ -1340,7 +1340,7 @@ impl Render for LeechView {
                                         cx.notify();
                                     }
                                 }))
-                            })),
+                            })))
                     .children(reviewing.then(|| {
                         div()
                             .px_4()
