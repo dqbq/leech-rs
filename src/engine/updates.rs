@@ -880,7 +880,7 @@ mod tests {
         // Nested author fields come first and must not shadow the
         // top-level ones; the body carries escaped quotes, a fake
         // tag_name, \n, \/ and \u escapes.
-        let json = r#"{
+        let json = r##"{
             "url": "https://api.github.com/repos/turjaun985123/leech-rs/releases/1",
             "author": {
                 "login": "turjaun985123",
@@ -896,7 +896,7 @@ mod tests {
             "published_at": "2026-12-26T10:00:00Z",
             "html_url": "https://github.com/turjaun985123/leech-rs/releases/tag/v0.2.0",
             "body": "## Changes\n- Said \"tag_name\": \"v9.9.9\" in prose\n- Path a\/b, dash \u2014, emoji \ud83e\udd80, tab\tend"
-        }"#;
+        }"##;
         let release = parse_release_json(json).expect("fixture parses");
         assert_eq!(release.version, "0.2.0");
         assert_eq!(release.tag, "v0.2.0");
