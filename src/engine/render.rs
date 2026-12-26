@@ -1379,7 +1379,21 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
     for (layer, node) in chain.iter().enumerate() {
         let projection = layer_projection(full, layer, layers, 1.0, DEFAULT_TURN);
         let cells = layout_frames(node, full, FrameOptions::detail());
-        let branch = chain.get(layer + 1).map(|next| &next.path);
+        // Branch region: next layer's root, or on the top layer
+        // the heaviest bloat cell (upstream traces the largest
+        // cleanup folder; without this the top slab stays grey).
+        let branch_owned;
+        let branch = match chain.get(layer + 1) {
+            Some(next) => Some(&next.path),
+            None => {
+                branch_owned = cells
+                    .iter()
+                    .filter(|cell| cell.depth == 0 && cell.bloat_bytes > 0)
+                    .max_by_key(|cell| cell.bloat_bytes)
+                    .map(|cell| cell.path.clone());
+                branch_owned.as_ref()
+            }
+        };
         let mut anchor: Option<Point> = None;
         for cell in &cells {
             let corners = projection.project_rect(full, cell.rect);
@@ -1387,9 +1401,13 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
             let depth = if cell.depth == 0 { 13.0 } else { 5.0 };
             let faces = extrude_polygon(corners, depth, DEFAULT_TURN);
             let on_branch = cell.is_item
-                || branch.is_some_and(|path| cell.path == *path || path.starts_with(&cell.path));
+                || branch.is_some_and(|path| {
+                    cell.path == *path
+                        || path.starts_with(&cell.path)
+                        || cell.path.starts_with(path)
+                });
             let base = if on_branch {
-                hex_col(0x9d0d22)
+                hex_col(0xc40f27)
             } else if cell.is_group {
                 hex_col(0x241b1e)
             } else {
