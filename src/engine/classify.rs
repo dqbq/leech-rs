@@ -790,6 +790,7 @@ mod tests {
         assert_eq!(linux_cleanup_start(Path::new("/"), &extra), Cleanup::Normal);
     }
 
+    #[cfg(unix)]
     fn roots_from(pairs: &[(&str, &str)]) -> Vec<PathBuf> {
         let pairs: Vec<(String, String)> = pairs
             .iter()
@@ -803,6 +804,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     fn paths(list: &[&str]) -> Vec<PathBuf> {
         list.iter().map(PathBuf::from).collect()
     }

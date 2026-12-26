@@ -96,7 +96,7 @@ fn main() -> ExitCode {
                 // directory, falling back to home when there is none.
                 let cwd = std::env::current_dir()
                     .ok()
-                    .or_else(|| platform::home_dir())
+                    .or_else(platform::home_dir)
                     .unwrap_or_else(|| PathBuf::from("/"));
                 cwd.join(path)
             };

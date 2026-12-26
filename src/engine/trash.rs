@@ -161,6 +161,7 @@ pub fn trash_block_reason(item: &Item, root: &Path) -> Option<&'static str> {
 /// A file at least this large gets its own tile and may be manually
 /// selected (upstream `BIG_FILE` in `scan.blood`); smaller files are
 /// only ever moved as part of a selected folder.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const MANUAL_BIG_FILE_BYTES: u64 = 1_000_000;
 
 /// Upstream's selection hint for a node manual cleanup refuses.
@@ -172,6 +173,7 @@ const PROTECTED_HINT: &str = "Protected item or outside your home folder.";
 /// upstream `TrashTarget.Folder { bytes, files }`) or one large file
 /// (upstream `TrashTarget.File`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub enum ManualTarget {
     Folder { files: u64 },
     File,
@@ -959,6 +961,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn fixture(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("leech-rs-trash-test-{}-{tag}", std::process::id()));

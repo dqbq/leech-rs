@@ -3000,9 +3000,7 @@ fn paint_tiles(
             if body.size.width <= px(0.0) || body.size.height <= px(0.0) {
                 continue;
             }
-            window.paint_quad(
-                fill(body, with_alpha(tile.color, tile.alpha)).corner_radii(px(3.0)),
-            );
+            window.paint_quad(fill(body, with_alpha(tile.color, tile.alpha)).corner_radii(px(3.0)));
             paint_label(tile, origin, window, cx);
         }
     }

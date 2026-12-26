@@ -49,6 +49,7 @@ pub struct FileNode {
     /// manual-cleanup revalidation. Recorded on Unix from the same
     /// metadata the size came from; the default (zero) identity
     /// elsewhere, which never revalidates.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub identity: EntryId,
 }
 
@@ -189,6 +190,7 @@ pub type ProgressFn = Arc<dyn Fn(Disk) + Send + Sync>;
 
 struct Context {
     root_dev: u64,
+    #[cfg_attr(not(unix), allow(dead_code))]
     seen_links: Mutex<HashSet<(u64, u64)>>,
     cancel: Arc<AtomicBool>,
     progress: Option<ProgressFn>,
