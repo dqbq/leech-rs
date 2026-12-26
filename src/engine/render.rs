@@ -1039,7 +1039,9 @@ fn segmented(canvas: &mut Canvas, x: f64, y: f64, width: f64, labels: &[&str], s
         }
         draw_text(
             canvas,
-            x + 3.0 + each * index as f64 + (each - text_width(Face::SansSemiBold, label, 12.0)) / 2.0,
+            x + 3.0
+                + each * index as f64
+                + (each - text_width(Face::SansSemiBold, label, 12.0)) / 2.0,
             y + 9.5,
             12.0,
             hex_col(BONE_HEX),
@@ -1454,7 +1456,16 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
 
     // Header: drop logo, serif wordmark, breadcrumb, view pills.
     paint_drop(&mut canvas, Rect::new(16.0, 10.0, 30.0, 34.0), None);
-    draw_text(&mut canvas, 54.0, 10.0, 32.0, bone, 1.0, Face::Serif, "Leech");
+    draw_text(
+        &mut canvas,
+        54.0,
+        10.0,
+        32.0,
+        bone,
+        1.0,
+        Face::Serif,
+        "Leech",
+    );
     draw_text(
         &mut canvas,
         196.0,

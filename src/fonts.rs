@@ -139,13 +139,25 @@ mod tests {
 
     #[test]
     fn bundled_faces_parse_and_cover_ui_text() {
-        for face in [Face::Serif, Face::Sans, Face::SansMedium, Face::SansSemiBold] {
+        for face in [
+            Face::Serif,
+            Face::Sans,
+            Face::SansMedium,
+            Face::SansSemiBold,
+        ] {
             let mut covered = 0usize;
-            let width = draw(face, 0.0, 0.0, 32.0, "Leech 129 MB · node_modules ›", &mut |_, _, c| {
-                if c > 0.0 {
-                    covered += 1;
-                }
-            });
+            let width = draw(
+                face,
+                0.0,
+                0.0,
+                32.0,
+                "Leech 129 MB · node_modules ›",
+                &mut |_, _, c| {
+                    if c > 0.0 {
+                        covered += 1;
+                    }
+                },
+            );
             assert!(width > 100.0, "{face:?} width {width}");
             assert!(covered > 200, "{face:?} covered {covered}");
         }
@@ -167,7 +179,12 @@ mod tests {
 
     #[test]
     fn fit_ellipsizes_by_measured_width() {
-        let fitted = fit(Face::SansSemiBold, "a very long folder name here", 12.0, 60.0);
+        let fitted = fit(
+            Face::SansSemiBold,
+            "a very long folder name here",
+            12.0,
+            60.0,
+        );
         assert!(fitted.ends_with('…'));
         assert!(measure(Face::SansSemiBold, &fitted, 12.0) <= 60.0);
         assert_eq!(fit(Face::Sans, "Leech", 12.0, 200.0), "Leech");
