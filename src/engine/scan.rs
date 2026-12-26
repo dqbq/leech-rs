@@ -473,7 +473,9 @@ mod tests {
         write_file(&root.join("real/big.bin"), 50_000);
         std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
         let disk = scan(&root);
-        assert_eq!(disk.files, 1);
+        // Upstream counts every non-directory entry as a file, symlink
+        // included; its target's bytes are not counted again.
+        assert_eq!(disk.files, 2);
         assert!(disk.root.bytes < 100_000, "bytes {}", disk.root.bytes);
         let _ = fs::remove_dir_all(&root);
     }

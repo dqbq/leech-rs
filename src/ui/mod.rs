@@ -324,10 +324,8 @@ impl Render for LeechView {
                         item.kind.remedy()
                     )
                 }
-                None => {
-                    "Click a folder to enter it · Esc/Backspace goes up · Ctrl+R rescans"
-                        .to_string()
-                }
+                None => "Click a folder to enter it · Esc/Backspace goes up · Ctrl+R rescans"
+                    .to_string(),
             },
             None => "Scanning…".to_string(),
         });
