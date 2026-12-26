@@ -802,7 +802,7 @@ mod tests {
 
     #[test]
     fn scan_age_boundaries() {
-        let now = 1_000_000;
+        let now = 10_000_000;
         assert_eq!(scan_age(now, now), "just now");
         assert_eq!(scan_age(now - 59, now), "just now");
         assert_eq!(scan_age(now - 60, now), "1 min ago");
