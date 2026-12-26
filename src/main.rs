@@ -23,6 +23,7 @@
 //! to verify against.
 
 mod engine;
+mod fonts;
 mod platform;
 mod ui;
 mod volumes;

@@ -60,17 +60,12 @@ const TOOLBAR_H: f32 = 48.0;
 const VOLUMES_H: f32 = 36.0;
 const FOOTER_H: f32 = 40.0;
 const SIDEBAR_W: f32 = 340.0;
-/// Serif family per platform: upstream loads New York on macOS
-/// (`SERIF_FILE`); GPUI resolves family names against the system
-/// collection, so Georgia/DejaVu Serif are the Windows/Linux
-/// system-serif equivalents. No font is embedded or downloaded;
-/// a missing family falls back to GPUI's default stack.
-#[cfg(target_os = "macos")]
-const SERIF_FAMILY: &str = "New York";
-#[cfg(windows)]
-const SERIF_FAMILY: &str = "Georgia";
-#[cfg(not(any(target_os = "macos", windows)))]
-const SERIF_FAMILY: &str = "DejaVu Serif";
+/// Bundled custom fonts (see `crate::fonts`): Source Serif 4
+/// Display for wordmark/total/hero numbers, Inter for UI text.
+/// Registered with the GPUI text system in `run`; no system-font
+/// dependence for primary text on any platform.
+const SERIF_FAMILY: &str = crate::fonts::SERIF_FAMILY;
+const SANS_FAMILY: &str = crate::fonts::SANS_FAMILY;
 const MAX_TILES: usize = 160;
 /// Smallest tile area worth drawing, square points (upstream MIN_AREA).
 const MIN_TILE_AREA: f64 = 70.0;
@@ -3327,6 +3322,7 @@ impl Render for LeechView {
             .size_full()
             .flex()
             .flex_row()
+            .font_family(SANS_FAMILY)
             .bg(rgb(BG_HEX))
             .text_color(rgb(BONE_HEX))
             .track_focus(&self.focus_handle)
@@ -3534,8 +3530,8 @@ fn paint_text(
     paint_text_styled(window, cx, position, text, font_px, color, false, false);
 }
 
-/// Canvas text; `serif` swaps the family to the platform serif
-/// (New York / Georgia / DejaVu Serif), `semibold` the weight.
+/// Canvas text in the bundled faces; `serif` swaps to Source
+/// Serif 4 Display, `semibold` the Inter weight.
 #[allow(clippy::too_many_arguments)]
 fn paint_text_styled(
     window: &mut Window,
@@ -3552,9 +3548,7 @@ fn paint_text_styled(
     }
     let shared: SharedString = text.to_string().into();
     let mut font = window.text_style().font();
-    if serif {
-        font.family = SERIF_FAMILY.into();
-    }
+    font.family = if serif { SERIF_FAMILY } else { SANS_FAMILY }.into();
     if semibold {
         font.weight = FontWeight::SEMIBOLD;
     }
@@ -4322,6 +4316,8 @@ pub fn run(root_path: PathBuf) {
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            // Bundled custom fonts for all window text.
+            let _ = cx.text_system().add_fonts(crate::fonts::embedded());
             let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
             cx.open_window(
                 WindowOptions {

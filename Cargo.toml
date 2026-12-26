@@ -1,12 +1,13 @@
 [package]
 name = "leech-rs"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 description = "Leech disk explorer ported to Rust with GPUI"
 repository = "https://github.com/turjaun985123/leech-rs"
 
 [dependencies]
+ab_glyph = "0.2.33"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 

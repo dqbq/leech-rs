@@ -163,8 +163,9 @@ jobs:
           shot-3d.png: 3D cutaway + largest-files sidebar.
           Compare visually against upstream docs/treemap.jpg and
           docs/leech.png (not included; upstream files stay upstream).
-          Known gaps: stroke-font text in the shot (window uses system
-          serif/sans), marble veins are procedural approximation, no
+          Text uses the bundled custom fonts (Source Serif 4 Display
+          + Inter, OFL), same faces as the window. Known gaps:
+          marble veins are procedural approximation, no
           shader caustics. See docs/PARITY.md Visual fidelity.
           EOF
           ls -l visual-proof

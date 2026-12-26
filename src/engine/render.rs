@@ -50,6 +50,7 @@ use super::material::{
 };
 use super::scan::{Disk, Node};
 use super::treemap::{Rect, squarify};
+use crate::fonts::Face;
 
 /// Upstream logical window size, in points (`shots.blood` W/H).
 pub const LOGICAL_WIDTH: f64 = 1440.0;
@@ -632,9 +633,9 @@ fn fill_rect(pixels: &mut [u8], spec: FrameSpec, rect: Rect, inset: f64, color: 
 /// header, search, pills, sidebar, marble tiles, footer — painted
 /// on the CPU from the same tokens, frame layout and marble field
 /// as the GPUI view, so CI can upload a visual-proof artifact
-/// without a window. Text is a small stroke font (no font crate):
-/// shapes and proportions match the window, glyphs do not pretend
-/// to be New York/system sans. That gap is stated in PARITY.md.
+/// without a window. Text rasterizes the same bundled custom
+/// fonts as the window (Source Serif 4 Display + Inter, OFL;
+/// see `crate::fonts`), so glyphs match the GPUI view.
 pub const SHOT_WIDTH: u32 = 1440;
 pub const SHOT_HEIGHT: u32 = 900;
 
@@ -827,115 +828,13 @@ impl Canvas {
     }
 }
 
-/// Stroke glyphs on a 4x6 grid (x 0..4, y 0..6, y down): each
-/// stroke is digit pairs `xy xy ...`, strokes split by `|`.
-/// Lowercase without its own form reuses the capital at x-height.
-/// Unknown characters render as `?`.
-fn glyph(ch: char) -> &'static str {
-    match ch {
-        'A' => "06 20 46|14 34",
-        'B' => "00 06|00 30 41 42 31 33|33 42 45 46 06",
-        'C' => "41 30 10 01 05 16 36 45",
-        'D' => "00 06|00 30 42 44 36 06",
-        'E' => "40 00 06 46|03 33",
-        'F' => "40 00 06|03 33",
-        'G' => "41 30 10 01 05 16 36 46 43 23",
-        'H' => "00 06|40 46|03 43",
-        'I' => "20 26|10 30|16 36",
-        'J' => "40 45 36 16 05",
-        'K' => "00 06|40 13 03|14 46",
-        'L' => "00 06 46",
-        'M' => "06 00 23 40 46",
-        'N' => "06 00 46 40",
-        'O' | '0' => "10 30 41 45 36 16 01 05 10",
-        'P' => "06 00 30 41 42 33 03",
-        'Q' => "10 30 41 45 36 16 01 05 10|24 46",
-        'R' => "06 00 30 41 42 33 03|23 46",
-        'S' => "41 30 10 02 13 33 44 45 36 16 05",
-        'T' => "00 40|20 26",
-        'U' => "00 05 16 36 45 40",
-        'V' => "00 26 40",
-        'W' => "00 16 23 36 40",
-        'X' => "00 46|40 06",
-        'Y' => "00 23 40|23 26",
-        'Z' => "00 40 06 46",
-        'a' => "42 32 22 13 14 15 26 46|42 46",
-        'b' => "00 06|02 33 44 45 36 16 06",
-        'd' => "40 46|42 13 04 05 16 36 46",
-        'e' => "04 44|44 42 31 13 14 25 36 46",
-        'f' => "42 31 20 26|03 33",
-        'g' => "42 13 04 05 16 36 46|40 45 36 16",
-        'h' => "00 06|02 32 42 46",
-        'i' => "22 26|20 21",
-        'j' => "42 46 36 16|40 41",
-        'k' => "00 06|42 13 03|14 46",
-        'l' => "20 25 36",
-        'm' => "02 06|02 22 26|22 42 46",
-        'n' => "02 06|02 32 42 46",
-        'p' => "02 06|02 32 43 44 35 15 05",
-        'q' => "42 46|42 12 03 04 15 35 45",
-        'r' => "02 06|02 32 42",
-        't' => "20 25 36|03 33",
-        'u' => "02 05 16 36 45 42|42 46",
-        'y' => "02 24 42|24 26 16",
-        '1' => "12 20 26|16 36",
-        '2' => "01 10 30 41 42 06 46",
-        '3' => "01 30 41 32 23 33 44 45 36 16 05",
-        '4' => "30 03 43|30 36",
-        '5' => "40 00 03 33 44 45 36 16 05",
-        '6' => "41 20 01 04 15 36 45 44 33 13 04",
-        '7' => "00 40 26",
-        '8' => "10 30 41 42 33 23 12 01 02 13 33 44 45 36 16 05 04 13",
-        '9' => "05 24 45 42 31 10 01 02 13 33 43 42",
-        '.' => "26 26",
-        ',' => "26 15",
-        ':' => "22 22|25 25",
-        ';' => "22 22|25 15",
-        '-' | '–' => "03 33",
-        '—' => "03 43",
-        '_' => "06 46",
-        '+' => "13 33|22 24",
-        '=' => "02 42|04 44",
-        '(' => "31 12 13 14 35",
-        ')' => "11 32 33 34 15",
-        '[' => "31 11 16 36",
-        ']' => "11 31 36 16",
-        '%' => "01 12 21 10 01|40 06|35 46 45 34 35",
-        '\'' => "20 21",
-        '"' => "10 11|30 31",
-        '!' => "20 24|26 26",
-        '?' => "01 10 30 41 42 23 24|26 26",
-        '/' => "06 40",
-        '\\' => "00 46",
-        '|' => "20 26",
-        '›' => "12 24 16",
-        '‹' => "32 24 36",
-        '·' | '•' => "23 23",
-        '✓' => "03 15 40",
-        '≥' => "41 03 45|06 46",
-        '×' => "01 45|41 05",
-        '~' => "03 12 23 34 43",
-        '#' => "10 16|30 36|02 42|04 44",
-        '$' => "41 30 10 02 13 33 44 45 36 16 05|20 26",
-        '*' => "20 26|03 43|01 45|41 05",
-        '<' => "42 03 44",
-        '>' => "02 43 04",
-        '…' => "26 26|16 16|36 36",
-        _ => "",
-    }
+/// Text width by real bundled-font advances (`crate::fonts`).
+fn text_width(face: Face, text: &str, size: f64) -> f64 {
+    crate::fonts::measure(face, text, size)
 }
 
-fn glyph_advance(ch: char, size: f64) -> f64 {
-    if ch == ' ' { size * 0.34 } else { size * 0.62 }
-}
-
-fn text_width(text: &str, size: f64) -> f64 {
-    text.chars().map(|ch| glyph_advance(ch, size)).sum()
-}
-
-/// Draw stroke text with its cap top at `y`; returns the width.
+/// Draw bundled-font text with its cap top at `y`; returns width.
 #[allow(clippy::too_many_arguments)]
-/// `weight` scales the stroke (1.0 regular, ~1.5 semibold).
 fn draw_text(
     canvas: &mut Canvas,
     x: f64,
@@ -943,46 +842,12 @@ fn draw_text(
     size: f64,
     color: Col,
     alpha: f32,
-    weight: f64,
+    face: Face,
     text: &str,
 ) -> f64 {
-    let unit = size / 6.0;
-    let stroke = (size * 0.085 * weight).max(0.8);
-    let mut cursor = x;
-    for ch in text.chars() {
-        let advance = glyph_advance(ch, size);
-        if ch != ' ' {
-            let (form, x_height) = if ch.is_ascii_lowercase() && glyph(ch).is_empty() {
-                (glyph(ch.to_ascii_uppercase()), true)
-            } else if glyph(ch).is_empty() {
-                (glyph('?'), false)
-            } else {
-                (glyph(ch), false)
-            };
-            for stroke_def in form.split('|') {
-                let points: Vec<Point> = stroke_def
-                    .split_whitespace()
-                    .filter_map(|pair| {
-                        let bytes = pair.as_bytes();
-                        if bytes.len() != 2 {
-                            return None;
-                        }
-                        let gx = f64::from(bytes[0] - b'0');
-                        let gy = f64::from(bytes[1] - b'0');
-                        let gy = if x_height { 2.0 + gy * 4.0 / 6.0 } else { gy };
-                        Some(Point::new(cursor + gx * unit * 0.92, y + gy * unit))
-                    })
-                    .collect();
-                if points.len() == 1 {
-                    canvas.circle(points[0], stroke * 0.62, color, alpha);
-                } else {
-                    canvas.stroke_polyline(&points, stroke, color, alpha);
-                }
-            }
-        }
-        cursor += advance;
-    }
-    cursor - x
+    crate::fonts::draw(face, x, y, size, text, &mut |px, py, coverage| {
+        canvas.blend(px, py, color, alpha * coverage);
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -993,17 +858,17 @@ fn draw_text_right(
     size: f64,
     color: Col,
     alpha: f32,
-    weight: f64,
+    face: Face,
     text: &str,
 ) {
     draw_text(
         canvas,
-        right - text_width(text, size),
+        right - text_width(face, text, size),
         y,
         size,
         color,
         alpha,
-        weight,
+        face,
         text,
     );
 }
@@ -1150,12 +1015,12 @@ fn pill(canvas: &mut Canvas, rect: Rect, label: &str, selected: bool) {
     let size = 12.0;
     draw_text(
         canvas,
-        rect.x + (rect.w - text_width(label, size)) / 2.0,
+        rect.x + (rect.w - text_width(Face::SansSemiBold, label, size)) / 2.0,
         rect.y + (rect.h - size) / 2.0,
         size,
         hex_col(BONE_HEX),
         if selected { 1.0 } else { 0.75 },
-        1.35,
+        Face::SansSemiBold,
         label,
     );
 }
@@ -1174,12 +1039,12 @@ fn segmented(canvas: &mut Canvas, x: f64, y: f64, width: f64, labels: &[&str], s
         }
         draw_text(
             canvas,
-            x + 3.0 + each * index as f64 + (each - text_width(label, 12.0)) / 2.0,
+            x + 3.0 + each * index as f64 + (each - text_width(Face::SansSemiBold, label, 12.0)) / 2.0,
             y + 9.5,
             12.0,
             hex_col(BONE_HEX),
             if index == selected { 1.0 } else { 0.75 },
-            1.35,
+            Face::SansSemiBold,
             label,
         );
     }
@@ -1227,7 +1092,7 @@ fn shot_tiles(canvas: &mut Canvas, disk: &Disk, map: Rect, now: u64) {
                 } else {
                     (11.0, 0.62)
                 };
-                let name = truncate_chars(&cell.title, (rect.w / 7.0) as usize);
+                let name = crate::fonts::fit(Face::SansSemiBold, &cell.title, size, rect.w - 18.0);
                 draw_text(
                     canvas,
                     rect.x + 9.0,
@@ -1235,7 +1100,7 @@ fn shot_tiles(canvas: &mut Canvas, disk: &Disk, map: Rect, now: u64) {
                     size,
                     hex_col(BONE_HEX),
                     alpha,
-                    1.4,
+                    Face::SansSemiBold,
                     &name,
                 );
                 draw_text_right(
@@ -1245,7 +1110,7 @@ fn shot_tiles(canvas: &mut Canvas, disk: &Disk, map: Rect, now: u64) {
                     11.0,
                     hex_col(BONE_HEX),
                     alpha * 0.62,
-                    1.0,
+                    Face::Sans,
                     &size_text(cell.bytes),
                 );
             }
@@ -1294,8 +1159,8 @@ fn shot_tiles(canvas: &mut Canvas, disk: &Disk, map: Rect, now: u64) {
                 14.0,
                 hex_col(BONE_HEX),
                 1.0,
-                1.45,
-                &truncate_chars(&title, (rect.w / 8.5) as usize),
+                Face::SansSemiBold,
+                &crate::fonts::fit(Face::SansSemiBold, &title, 14.0, rect.w - 28.0),
             );
             draw_text(
                 canvas,
@@ -1304,7 +1169,7 @@ fn shot_tiles(canvas: &mut Canvas, disk: &Disk, map: Rect, now: u64) {
                 12.0,
                 hex_col(BONE_HEX),
                 0.80,
-                1.1,
+                Face::SansMedium,
                 &format!("{}  ·  {}", cell.name, age),
             );
             draw_text(
@@ -1314,7 +1179,7 @@ fn shot_tiles(canvas: &mut Canvas, disk: &Disk, map: Rect, now: u64) {
                 number,
                 hex_col(BONE_HEX),
                 1.0,
-                1.15,
+                Face::Serif,
                 &size_text(cell.bytes),
             );
         } else if rect.w > 46.0 && rect.h > 22.0 {
@@ -1335,8 +1200,8 @@ fn shot_tiles(canvas: &mut Canvas, disk: &Disk, map: Rect, now: u64) {
                 size,
                 hex_col(BONE_HEX),
                 if cell.is_rest { 0.38 } else { 1.0 },
-                1.25,
-                &truncate_chars(&name, (rect.w / 7.0) as usize),
+                Face::SansMedium,
+                &crate::fonts::fit(Face::SansMedium, &name, size, rect.w - 14.0),
             );
             if rect.h > 40.0 {
                 draw_text(
@@ -1346,7 +1211,7 @@ fn shot_tiles(canvas: &mut Canvas, disk: &Disk, map: Rect, now: u64) {
                     11.0,
                     hex_col(BONE_HEX),
                     0.91,
-                    1.0,
+                    Face::Sans,
                     &size_text(cell.bytes),
                 );
             }
@@ -1490,7 +1355,7 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
             10.5,
             hex_col(0xff7782),
             1.0,
-            1.4,
+            Face::SansSemiBold,
             &format!("LEVEL 0{}", layer + 1),
         );
         draw_text(
@@ -1500,7 +1365,7 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
             14.0,
             hex_col(BONE_HEX),
             1.0,
-            1.4,
+            Face::SansSemiBold,
             &truncate_chars(&node.name, 14),
         );
         draw_text(
@@ -1510,7 +1375,7 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
             12.0,
             hex_col(0xcaa7ac),
             1.0,
-            1.1,
+            Face::SansMedium,
             &size_text(node.bytes),
         );
         for cell in cells.iter().filter(|cell| cell.depth == 0) {
@@ -1539,8 +1404,8 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
                 14.0,
                 hex_col(BONE_HEX),
                 1.0,
-                1.4,
-                &truncate_chars(&cell.title, (chip_w / 8.5) as usize),
+                Face::SansSemiBold,
+                &crate::fonts::fit(Face::SansMedium, &cell.title, 12.0, chip_w - 16.0),
             );
             draw_text(
                 canvas,
@@ -1549,7 +1414,7 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
                 12.0,
                 hex_col(0xffc9c4),
                 1.0,
-                1.1,
+                Face::SansMedium,
                 &size_text(cell.bytes),
             );
         }
@@ -1589,7 +1454,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
 
     // Header: drop logo, serif wordmark, breadcrumb, view pills.
     paint_drop(&mut canvas, Rect::new(16.0, 10.0, 30.0, 34.0), None);
-    draw_text(&mut canvas, 54.0, 10.0, 32.0, bone, 1.0, 1.15, "Leech");
+    draw_text(&mut canvas, 54.0, 10.0, 32.0, bone, 1.0, Face::Serif, "Leech");
     draw_text(
         &mut canvas,
         196.0,
@@ -1597,7 +1462,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
         15.0,
         bone,
         0.95,
-        1.4,
+        Face::SansSemiBold,
         &truncate_chars(&disk.root.name, 28),
     );
     let pills_x = map.x + map.w - (52.0 + 4.0 + 60.0 + 4.0 + 72.0);
@@ -1630,7 +1495,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
         13.0,
         bone,
         0.64,
-        1.0,
+        Face::Sans,
         "Search cleanup paths or categories",
     );
     let layout_box = Rect::new(map.x + map.w - 190.0, 60.0, 190.0, 32.0);
@@ -1663,7 +1528,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
             ("File detail", true),
             ("1 GB+", false),
         ] {
-            let width = text_width(label, 12.0) + 24.0;
+            let width = text_width(Face::SansSemiBold, label, 12.0) + 24.0;
             pill(
                 &mut canvas,
                 Rect::new(x, 867.0, width, 26.0),
@@ -1679,7 +1544,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
             12.0,
             hex_col(0xcaa7ac),
             1.0,
-            1.1,
+            Face::SansMedium,
             "Drag to turn  ·  Click to open  ·  Compare sizes within each layer",
         );
     } else {
@@ -1690,7 +1555,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
             12.0,
             bone,
             0.60,
-            1.0,
+            Face::Sans,
             "Red is what your tools can build or download again.",
         );
         draw_text_right(
@@ -1700,7 +1565,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
             12.0,
             bone,
             0.86,
-            1.25,
+            Face::SansMedium,
             &format!(
                 "{} files in {:.1} s",
                 count_text(disk.files),
@@ -1722,7 +1587,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
         13.0,
         bone,
         0.72,
-        1.25,
+        Face::SansMedium,
         &format!("{} {} to review", count_text(matched.len() as u64), unit),
     );
     let total_size = if matched_bytes >= 100_000_000_000 {
@@ -1737,7 +1602,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
         total_size,
         bone,
         1.0,
-        1.15,
+        Face::Serif,
         &size_text(matched_bytes),
     );
     let share = if disk.root.bytes > 0 {
@@ -1779,7 +1644,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
         12.5,
         bone,
         0.62,
-        1.0,
+        Face::Sans,
         &format!("{} in {}", size_text(disk.root.bytes), disk.root.name),
     );
     let half = (inner_w - 5.0) / 2.0;
@@ -1802,7 +1667,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
         12.0,
         bone,
         0.82,
-        1.4,
+        Face::SansSemiBold,
         "Minimum size",
     );
     segmented(&mut canvas, inner_x, 232.0, inner_w, &SIZE_LABELS, 0);
@@ -1813,7 +1678,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
         12.0,
         bone,
         0.82,
-        1.4,
+        Face::SansSemiBold,
         "Unchanged for at least",
     );
     segmented(&mut canvas, inner_x, 298.0, inner_w, &AGE_LABELS, 0);
@@ -1826,7 +1691,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
         12.0,
         bone,
         0.84,
-        1.4,
+        Face::SansSemiBold,
         "Categories",
     );
     draw_text_right(
@@ -1836,7 +1701,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
         11.5,
         bone,
         0.60,
-        1.25,
+        Face::SansMedium,
         "Select one or more",
     );
     let mut kinds: Vec<(Kind, u64, u64)> = super::classify::KINDS
@@ -1870,17 +1735,17 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
             13.0,
             bone,
             0.96,
-            1.25,
+            Face::SansMedium,
             kind.label(),
         );
         draw_text(
             &mut canvas,
-            inner_x + 10.0 + text_width(kind.label(), 13.0) + 7.0,
+            inner_x + 10.0 + text_width(Face::SansSemiBold, kind.label(), 13.0) + 7.0,
             y + 9.0,
             11.0,
             bone,
             0.70,
-            1.0,
+            Face::Sans,
             &count_text(*count),
         );
         draw_text_right(
@@ -1890,7 +1755,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
             13.0,
             bone,
             0.96,
-            1.25,
+            Face::SansMedium,
             &size_text(*bytes),
         );
     }
@@ -1902,7 +1767,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
             11.5,
             bone,
             0.64,
-            1.0,
+            Face::Sans,
             &format!("Scroll for all {} categories", kinds.len()),
         );
     }
@@ -1916,7 +1781,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
             13.0,
             bone,
             0.94,
-            1.4,
+            Face::SansSemiBold,
             "Largest files",
         );
         pill(
@@ -1944,7 +1809,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
                 13.0,
                 bone,
                 0.96,
-                1.25,
+                Face::SansMedium,
                 &truncate_chars(name, 24),
             );
             draw_text_right(
@@ -1954,7 +1819,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
                 12.0,
                 bone,
                 0.86,
-                1.1,
+                Face::SansMedium,
                 &size_text(*bytes),
             );
             let ratio = *bytes as f64 / largest as f64;
@@ -1973,7 +1838,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
             12.0,
             bone,
             0.80,
-            1.25,
+            Face::SansMedium,
             "Check folders for bulk cleanup",
         );
         pill(
@@ -1991,7 +1856,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
                 11.5,
                 bone,
                 0.65,
-                1.25,
+                Face::SansMedium,
                 &format!("1–{} of {}", shown, count_text(matched.len() as u64)),
             );
         }
@@ -2016,7 +1881,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
                 12.5,
                 bone,
                 0.96,
-                1.25,
+                Face::SansMedium,
                 &truncate_chars(&item_title(item, &disk.root.path), 26),
             );
             draw_text(
@@ -2026,7 +1891,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
                 11.0,
                 bone,
                 0.64,
-                1.0,
+                Face::Sans,
                 &format!(
                     "{}  ·  {}",
                     item.kind.label(),
@@ -2040,7 +1905,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
                 12.5,
                 bone,
                 0.72,
-                1.1,
+                Face::SansMedium,
                 &size_text(item.bytes),
             );
         }

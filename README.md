@@ -22,8 +22,10 @@ segmented filters, category bars and bulk checklist, marble-vein
 tiles, 3D slabs with vein tube and LEVEL labels, review panel), but
 every visual row is PARTIAL until a human compares the CI
 `visual-proof` artifact and a real window against the upstream
-screenshots. Serif is the system face by name (New York / Georgia /
-DejaVu Serif); no font is embedded. What works:
+screenshots. Typography uses bundled custom OFL fonts embedded in
+the binary — Source Serif 4 Display (stand-in for upstream's New
+York) and Inter Regular/Medium/SemiBold — in the window and in the
+CPU `--shot`/`--render` paths; no system-font dependence. What works:
 
 - Parallel scan with upstream semantics: allocated blocks, mounted
   subdirectories skipped (device change + `statx` mount-root, so bind
@@ -82,7 +84,7 @@ DejaVu Serif); no font is embedded. What works:
   upstream output shape.
 - `leech-rs ROOT --shot OUT.png [flat|3d]` writes a 1440x900 PNG
   of the full window layout without opening a window (CI uploads it
-  as the `visual-proof` artifact; shot text is a stroke font).
+  as the `visual-proof` artifact, text in the bundled fonts).
 - `leech-rs ROOT --render FROM TO [SPEED [EVERY [MODE]]]` writes
   2880×1800 BGRA frames to stdout at 60 fps (CPU rasterizer, no
   window/GPU), e.g. piped to `ffmpeg -f rawvideo -pix_fmt bgra
