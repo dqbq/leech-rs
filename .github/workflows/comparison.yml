@@ -72,8 +72,35 @@ jobs:
           ls -la result/bin/
           file result/bin/leech result/bin/.leech-wrapped || true
           stat -c '%n %s' result/bin/leech result/bin/.leech-wrapped || true
+      # Blood's wgpu (nix loader) cannot dlopen Ubuntu's llvmpipe ICD
+      # by bare filename; give it Mesa from the same locked nixpkgs
+      # so the ICD JSON and its libraries resolve inside /nix/store.
+      - name: Build Mesa (llvmpipe) from locked nixpkgs for Blood render
+        working-directory: upstream
+        run: |
+          set -eu
+          nix build --inputs-from . nixpkgs#mesa --out-link ../mesa-result \
+            --print-build-logs
+          ls ../mesa-result/share/vulkan/icd.d/
+      - name: Binary sizes (Blood wrapped ELF + nix closure, Rust stripped)
+        run: |
+          set -eu
+          mkdir -p comparison-results
+          {
+            echo "blood_wrapper_bytes $(stat -c%s upstream/result/bin/leech)"
+            echo "blood_wrapped_elf_bytes $(stat -c%s upstream/result/bin/.leech-wrapped)"
+            echo "blood_nix_closure $(nix path-info -S upstream/result | awk '{print $2}')"
+            echo "blood_file $(file -b upstream/result/bin/.leech-wrapped)"
+          } > comparison-results/blood-size.txt
+          cat comparison-results/blood-size.txt
       - name: Build Rust leech-rs release
-        run: cargo build --locked --release
+        run: |
+          cargo build --locked --release
+          cp target/release/leech-rs /tmp/leech-rs-stripped
+          strip /tmp/leech-rs-stripped
+          echo "rust_stripped_bytes $(stat -c%s /tmp/leech-rs-stripped)" \
+            >> comparison-results/blood-size.txt
+          cat comparison-results/blood-size.txt
       - name: Record release asset sizes (both sides)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -97,10 +124,11 @@ jobs:
           export DISPLAY=:99
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-runtime"
           mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
-          for icd in /usr/share/vulkan/icd.d/lvp_icd*.json; do
-            [ -f "$icd" ] && export VK_ICD_FILENAMES="$icd"
+          for icd in mesa-result/share/vulkan/icd.d/lvp_icd*.json; do
+            [ -f "$icd" ] && export VK_DRIVER_FILES="$PWD/$icd"
           done
-          echo "VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-unset}"
+          export VK_ICD_FILENAMES="${VK_DRIVER_FILES:-}"
+          echo "VK_DRIVER_FILES=${VK_DRIVER_FILES:-unset}"
           Xvfb :99 -screen 0 1440x900x24 >"$RUNNER_TEMP/xvfb.log" 2>&1 &
           python3 scripts/comparison/measure.py \
             --blood upstream/result/bin/leech \
