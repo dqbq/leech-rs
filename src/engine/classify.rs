@@ -168,8 +168,7 @@ pub fn classify(
     beside: u16,
     project: bool,
 ) -> Option<Kind> {
-    if (name == "packages" && parent == ".nuget") || (name == "_cacache" && parent == "npm-cache")
-    {
+    if (name == "packages" && parent == ".nuget") || (name == "_cacache" && parent == "npm-cache") {
         return Some(Kind::Packages);
     }
     if name == "go-build" && parent == "Local" && grand == "AppData" {
@@ -208,11 +207,7 @@ pub fn classify(
         if own & MARK_VENV != 0
             || matches!(
                 name,
-                "__pycache__"
-                    | ".mypy_cache"
-                    | ".pytest_cache"
-                    | ".ruff_cache"
-                    | ".tox"
+                "__pycache__" | ".mypy_cache" | ".pytest_cache" | ".ruff_cache" | ".tox"
             )
         {
             return Some(Kind::Python);
@@ -328,8 +323,19 @@ mod tests {
 
     #[test]
     fn web_python_terraform_names() {
-        for name in [".next", ".nuxt", ".turbo", ".svelte-kit", ".parcel-cache", ".angular"] {
-            assert_eq!(classify(name, "app", "dev", 0, 0, true), Some(Kind::Web), "{name}");
+        for name in [
+            ".next",
+            ".nuxt",
+            ".turbo",
+            ".svelte-kit",
+            ".parcel-cache",
+            ".angular",
+        ] {
+            assert_eq!(
+                classify(name, "app", "dev", 0, 0, true),
+                Some(Kind::Web),
+                "{name}"
+            );
         }
         assert_eq!(
             classify("venv", "app", "dev", MARK_VENV, 0, true),

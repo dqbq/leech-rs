@@ -6,15 +6,15 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, fill, point, px, rgb, size, App, Bounds, Context, FocusHandle, Hsla,
-    MouseButton, MouseDownEvent, KeyDownEvent, Pixels, Point, QuitMode, Render, SharedString,
-    TextAlign, TextRun, Window, WindowBounds, WindowOptions,
+    App, Bounds, Context, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
+    Point, QuitMode, Render, SharedString, TextAlign, TextRun, Window, WindowBounds, WindowOptions,
+    canvas, div, fill, point, px, rgb, size,
 };
 
 use crate::engine::classify::Kind;
-use crate::engine::format::{count_text, size_text};
-use crate::engine::scan::{scan, Disk, Node};
-use crate::engine::treemap::{squarify, Rect};
+use crate::engine::format::{age_text, count_text, size_text};
+use crate::engine::scan::{Disk, Node, scan};
+use crate::engine::treemap::{Rect, squarify};
 
 const HEADER_H: f32 = 64.0;
 const FOOTER_H: f32 = 30.0;
@@ -25,7 +25,7 @@ const MIN_TILE_AREA: f64 = 70.0;
 #[derive(Clone)]
 enum TileTarget {
     Dir(usize),
-    File(String, PathBuf, u64),
+    File(String, PathBuf, u64, u64),
     Rest,
 }
 
@@ -68,9 +68,7 @@ impl LeechView {
         self.scanning = true;
         let root = self.root_path.clone();
         cx.spawn(async move |this, cx| {
-            let disk = cx
-                .background_spawn(async move { scan(&root) })
-                .await;
+            let disk = cx.background_spawn(async move { scan(&root) }).await;
             this.update(cx, |this, cx| {
                 this.disk = Some(Arc::new(disk));
                 this.scanning = false;
@@ -132,10 +130,15 @@ impl LeechView {
                 file.name.clone(),
                 file.bytes,
                 file_color(&file.name),
-                TileTarget::File(file.name.clone(), file.path.clone(), file.bytes),
+                TileTarget::File(
+                    file.name.clone(),
+                    file.path.clone(),
+                    file.bytes,
+                    file.modified,
+                ),
             ));
         }
-        entries.sort_by(|a, b| b.1.cmp(&a.1));
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         // Upstream cell inclusion: at most 160 parts, each at least
         // MIN_AREA square points; the remainder is one "small files" cell.
         let total: u64 = entries.iter().map(|e| e.1).sum();
@@ -190,8 +193,17 @@ impl LeechView {
                 self.selected = None;
                 cx.notify();
             }
-            Some(TileTarget::File(_name, path, bytes)) => {
-                self.selected = Some(format!("{}  ·  {}", path.display(), size_text(bytes)));
+            Some(TileTarget::File(_name, path, bytes, modified)) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                self.selected = Some(format!(
+                    "{}  ·  {}  ·  {}",
+                    path.display(),
+                    size_text(bytes),
+                    age_text(now.saturating_sub(modified) / 86_400)
+                ));
                 cx.notify();
             }
             Some(TileTarget::Rest) | None => {}
@@ -225,15 +237,11 @@ fn folder_color(category: Option<Kind>) -> Hsla {
 
 /// File-extension glass colors from the upstream README.
 fn file_color(name: &str) -> Hsla {
-    let ext = name
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     let hex = match ext.as_str() {
         "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v" => 0x7e3a5e, // plum
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "svg" | "bmp" => 0xa84a5e, // rose
-        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" => 0x6d4a8a,  // violet
+        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" => 0x6d4a8a, // violet
         "zip" | "tar" | "gz" | "xz" | "bz2" | "7z" | "rar" | "dmg" | "iso" => 0xa87a2e, // amber
         "pdf" | "doc" | "docx" | "txt" | "md" | "xls" | "xlsx" | "ppt" | "pptx" => 0x8a7a63, // taupe
         _ => 0x475569,
@@ -261,11 +269,21 @@ impl Render for LeechView {
                 (
                     self.breadcrumb(disk),
                     format!(
-                        "{}  ·  {} bloat in {} items  ·  {} files{}",
+                        "{}  ·  {} bloat in {} items  ·  {} files{}{}",
                         size_text(node.bytes),
                         size_text(node.bloat_bytes()),
                         count_text(disk.items.len() as u64),
                         count_text(disk.files),
+                        {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            format!(
+                                "  ·  changed {}",
+                                age_text(now.saturating_sub(node.modified) / 86_400)
+                            )
+                        },
                         if disk.denied > 0 {
                             format!("  ·  {} private", count_text(disk.denied))
                         } else {
@@ -283,8 +301,35 @@ impl Render for LeechView {
                 },
             ),
         };
-        let footer = self.selected.clone().unwrap_or_else(|| {
-            "Click a folder to enter it · Esc/Backspace goes up · Ctrl+R rescans".to_string()
+        let footer = self.selected.clone().unwrap_or_else(|| match &self.disk {
+            Some(disk) => match disk.items.first() {
+                Some(item) => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let age = age_text(now.saturating_sub(item.newest) / 86_400);
+                    let scope = if item.kind.in_project() {
+                        "project"
+                    } else {
+                        "cache"
+                    };
+                    format!(
+                        "Largest: {} ({}) · {} · last change {} · {} · {}",
+                        item.name,
+                        item.path.display(),
+                        item.kind.label(),
+                        age,
+                        scope,
+                        item.kind.remedy()
+                    )
+                }
+                None => {
+                    "Click a folder to enter it · Esc/Backspace goes up · Ctrl+R rescans"
+                        .to_string()
+                }
+            },
+            None => "Scanning…".to_string(),
         });
         let can_go_up = !self.stack.is_empty();
 
@@ -305,11 +350,7 @@ impl Render for LeechView {
                     .gap_4()
                     .px_4()
                     .bg(rgb(0x1e293b))
-                    .child(
-                        div()
-                            .text_xl()
-                            .child("🩸 Leech"),
-                    )
+                    .child(div().text_xl().child("🩸 Leech"))
                     .child(
                         div()
                             .flex()
@@ -320,19 +361,19 @@ impl Render for LeechView {
                     )
                     .children(can_go_up.then(|| {
                         div()
-                                .id("up")
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(0x334155))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(0x475569)))
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.stack.pop();
-                                    this.selected = None;
-                                    cx.notify();
-                                }))
-                                .child("Up")
+                            .id("up")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(0x334155))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x475569)))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.stack.pop();
+                                this.selected = None;
+                                cx.notify();
+                            }))
+                            .child("Up")
                     }))
                     .child(
                         div()
@@ -346,7 +387,11 @@ impl Render for LeechView {
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.start_scan(cx);
                             }))
-                            .child(if self.scanning { "Scanning…" } else { "Rescan" }),
+                            .child(if self.scanning {
+                                "Scanning…"
+                            } else {
+                                "Rescan"
+                            }),
                     ),
             )
             .child(
@@ -386,11 +431,7 @@ fn paint_tiles(tiles: &[Tile], bounds: Bounds<Pixels>, window: &mut Window, cx: 
     let origin: Point<Pixels> = bounds.origin;
     for tile in tiles {
         let rect = Bounds {
-            origin: origin
-                + point(
-                    px(tile.rect.x as f32 + 1.0),
-                    px(tile.rect.y as f32 + 1.0),
-                ),
+            origin: origin + point(px(tile.rect.x as f32 + 1.0), px(tile.rect.y as f32 + 1.0)),
             size: size(
                 px((tile.rect.w as f32 - 2.0).max(0.0)),
                 px((tile.rect.h as f32 - 2.0).max(0.0)),

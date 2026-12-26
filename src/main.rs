@@ -69,7 +69,7 @@ fn main() -> ExitCode {
 /// 4 files, 7 nodes, 0 private, 2 MB, 2 MB bloat in 2 items
 /// read 4 ms, finish 0 ms
 ///   0 linked worktrees
-///   2 MB	1	node_modules
+///   2 MB  1  node_modules
 /// ```
 fn time_scan(root: &std::path::Path) -> ExitCode {
     let start = Instant::now();

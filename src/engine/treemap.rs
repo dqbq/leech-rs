@@ -106,7 +106,11 @@ fn layout(items: &[(usize, f64)], area: Rect, out: &mut [Rect]) {
         )
     };
     // Place the row's items along the strip.
-    let mut cursor = if area.w >= area.h { row_rect.y } else { row_rect.x };
+    let mut cursor = if area.w >= area.h {
+        row_rect.y
+    } else {
+        row_rect.x
+    };
     for (idx, item_area) in &items[..row_len] {
         if area.w >= area.h {
             let h = item_area / row_rect.w;

@@ -19,9 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
-use super::classify::{
-    classify, holds_projects, mark_of, Kind, KINDS, MARK_BARE, MARK_GIT,
-};
+use super::classify::{KINDS, Kind, MARK_BARE, MARK_GIT, classify, holds_projects, mark_of};
 
 #[derive(Debug, Clone)]
 pub struct FileNode {
@@ -78,7 +76,8 @@ impl Node {
     /// which get their own tile.
     pub fn node_count(&self) -> u64 {
         let big = self.loose.iter().filter(|f| f.bytes >= 1_000_000).count() as u64;
-        self.dir_count() + big
+        self.dir_count()
+            + big
             + self
                 .children
                 .iter()
@@ -160,18 +159,7 @@ pub fn scan(root: &Path) -> Disk {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| root_str.clone().into_owned());
-    let tree = scan_dir(
-        root,
-        &name,
-        "",
-        "",
-        0,
-        root_project,
-        false,
-        true,
-        0,
-        &ctx,
-    );
+    let tree = scan_dir(root, &name, "", "", 0, root_project, false, true, 0, &ctx);
     let mut disk = Disk {
         files: tree.files,
         denied: count_denied(&tree),
@@ -182,7 +170,7 @@ pub fn scan(root: &Path) -> Disk {
         root: tree,
     };
     collect_items(&disk.root, &mut disk.items);
-    disk.items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    disk.items.sort_by_key(|item| std::cmp::Reverse(item.bytes));
     for item in &disk.items {
         let sum = &mut disk.sums[item.kind.index()];
         sum.bytes += item.bytes;
@@ -258,10 +246,7 @@ fn scan_dir(
     let mut own_marks: u16 = 0;
     for entry in &entries {
         let entry_name = entry.file_name().to_string_lossy().into_owned();
-        let regular = entry
-            .file_type()
-            .map(|t| t.is_file())
-            .unwrap_or(false);
+        let regular = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
         own_marks |= mark_of(&entry_name, regular);
     }
 
@@ -277,7 +262,8 @@ fn scan_dir(
         Role::System
     } else if own_marks & MARK_GIT != 0 {
         Role::Project
-    } else if let Some(kind) = classify(name, parent, grand, own_marks, beside_marks, parent_project)
+    } else if let Some(kind) =
+        classify(name, parent, grand, own_marks, beside_marks, parent_project)
     {
         node.category = Some(kind);
         Role::Bloat
@@ -335,24 +321,25 @@ fn scan_dir(
     // Recurse into subdirectories; fan out near the top of the tree.
     let scan_child = |child_name: &String, child_path: &PathBuf| -> Node {
         let child_meta = fs::metadata(child_path).ok();
-        if let Some(meta) = &child_meta {
-            if ctx.root_dev != 0 && device(meta) != ctx.root_dev {
-                // Mounted subdirectory: skip it, mark incomplete.
-                return Node {
-                    name: child_name.clone(),
-                    path: child_path.clone(),
-                    bytes: 0,
-                    files: 0,
-                    denied: false,
-                    incomplete: true,
-                    modified: modified_secs(meta),
-                    newest: modified_secs(meta),
-                    category: None,
-                    contains_checkout: false,
-                    children: Vec::new(),
-                    loose: Vec::new(),
-                };
-            }
+        if let Some(meta) = &child_meta
+            && ctx.root_dev != 0
+            && device(meta) != ctx.root_dev
+        {
+            // Mounted subdirectory: skip it, mark incomplete.
+            return Node {
+                name: child_name.clone(),
+                path: child_path.clone(),
+                bytes: 0,
+                files: 0,
+                denied: false,
+                incomplete: true,
+                modified: modified_secs(meta),
+                newest: modified_secs(meta),
+                category: None,
+                contains_checkout: false,
+                children: Vec::new(),
+                loose: Vec::new(),
+            };
         }
         scan_dir(
             child_path,
@@ -372,9 +359,7 @@ fn scan_dir(
         let children: Vec<Node> = std::thread::scope(|scope| {
             let handles: Vec<_> = subdirs
                 .iter()
-                .map(|(child_name, child_path)| {
-                    scope.spawn(|| scan_child(child_name, child_path))
-                })
+                .map(|(child_name, child_path)| scope.spawn(|| scan_child(child_name, child_path)))
                 .collect();
             handles
                 .into_iter()
@@ -389,8 +374,8 @@ fn scan_dir(
             .collect();
     }
 
-    node.contains_checkout = own_marks & MARK_GIT != 0
-        || node.children.iter().any(|c| c.contains_checkout);
+    node.contains_checkout =
+        own_marks & MARK_GIT != 0 || node.children.iter().any(|c| c.contains_checkout);
     for child in &node.children {
         node.bytes += child.bytes;
         node.files += child.files;
@@ -399,8 +384,9 @@ fn scan_dir(
             node.incomplete = true;
         }
     }
-    node.children.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-    node.loose.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    node.children
+        .sort_by_key(|child| std::cmp::Reverse(child.bytes));
+    node.loose.sort_by_key(|file| std::cmp::Reverse(file.bytes));
     node
 }
 
@@ -415,10 +401,7 @@ mod tests {
     use std::io::Write;
 
     fn fixture(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "leech-rs-test-{}-{tag}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("leech-rs-test-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -464,14 +447,8 @@ mod tests {
     fn nested_bloat_is_one_item() {
         let root = fixture("nested");
         write_file(&root.join("app/package.json"), 2);
-        write_file(
-            &root.join("app/node_modules/dep/package.json"),
-            2,
-        );
-        write_file(
-            &root.join("app/node_modules/dep/node_modules/x.js"),
-            10_000,
-        );
+        write_file(&root.join("app/node_modules/dep/package.json"), 2);
+        write_file(&root.join("app/node_modules/dep/node_modules/x.js"), 10_000);
         let disk = scan(&root);
         assert_eq!(disk.items.len(), 1);
         assert_eq!(disk.items[0].kind, Kind::Node);
