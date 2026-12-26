@@ -1904,19 +1904,18 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
         let chip_h = if tall { 43.0 } else { 22.0 };
         let (cx, mut cy) = (center.x, center.y);
         let mut chip_x = cx - chip_w * 0.5;
-        if let Some(anchor) = anchor {
-            if (anchor.x - cx).abs() < chip_w * 0.5 + 15.0
-                && (anchor.y - cy).abs() < chip_h * 0.5 + 8.0
-            {
+        if let Some(anchor) = anchor
+            && (anchor.x - cx).abs() < chip_w * 0.5 + 15.0
+            && (anchor.y - cy).abs() < chip_h * 0.5 + 8.0
+        {
                 if wide {
                     chip_x = if anchor.x <= cx {
                         cx + 22.0
                     } else {
                         cx - chip_w - 22.0
                     };
-                } else if is_branch {
-                    cy += chip_h * 0.5 + 12.0;
-                }
+            } else if is_branch {
+                cy += chip_h * 0.5 + 12.0;
             }
         }
         chip_x = chip_x.clamp(cx - w * 0.5, (cx + w * 0.5 - chip_w).max(cx - w * 0.5));
