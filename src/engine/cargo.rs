@@ -214,7 +214,6 @@ pub fn configured_target_exact(
 /// cache item is renamed, exactly as upstream. The scan itself uses
 /// [`configured_target_exact`] with its own inventory, so a config
 /// created after the scan can never rename an item.
-#[cfg_attr(not(windows), allow(dead_code))]
 #[allow(dead_code)] // pure rule, scan uses exact inventory
 pub fn configured_target(project: &Path) -> Option<PathBuf> {
     #[cfg(not(windows))]
