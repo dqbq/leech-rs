@@ -328,6 +328,7 @@ struct BulkEntry {
 impl BulkEntry {
     /// Never offer to move a cache across a mount or containing
     /// offline data (upstream `skip_entry`).
+    #[allow(dead_code)] // decoder tests; walk inlines the check
     fn skip(&self) -> bool {
         self.mounted || self.flags & DATALESS != 0
     }
