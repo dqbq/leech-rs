@@ -539,17 +539,18 @@ pub fn usual_path(path: &Path) -> PathBuf {
 /// tests. The data volume root itself is not shortened: upstream
 /// requires the `/System/Volumes/Data/` prefix, so the volume
 /// keeps its real name.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn usual_path_on(path: &Path, macos: bool, exists: impl Fn(&Path) -> bool) -> PathBuf {
     if !macos {
         return path.to_path_buf();
     }
     let data = Path::new(crate::engine::menu_summary::DATA_VOLUME);
-    if let Ok(rest) = path.strip_prefix(data) {
-        if !rest.as_os_str().is_empty() {
-            let short = Path::new("/").join(rest);
-            if exists(&short) {
-                return short;
-            }
+    if let Ok(rest) = path.strip_prefix(data)
+        && !rest.as_os_str().is_empty()
+    {
+        let short = Path::new("/").join(rest);
+        if exists(&short) {
+            return short;
         }
     }
     path.to_path_buf()

@@ -239,11 +239,11 @@ impl MenuPanel {
                 }
             }
         }
-        if let Some(window) = &mut self.window_child {
-            if matches!(window.try_wait(), Ok(Some(_)) | Err(_)) {
-                self.window_child = None;
-                changed = true;
-            }
+        if let Some(window) = &mut self.window_child
+            && matches!(window.try_wait(), Ok(Some(_)) | Err(_))
+        {
+            self.window_child = None;
+            changed = true;
         }
         changed
     }

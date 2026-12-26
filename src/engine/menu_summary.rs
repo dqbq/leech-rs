@@ -245,7 +245,7 @@ impl Summary {
     /// shape: a dict with `date` (a plist date), `free`,
     /// `cleanup`, `trash` (integers) and `partial` (an integer,
     /// as upstream stores `@(partial)` from a `uint32_t`).
-    pub fn to_plist(&self) -> String {
+    pub fn to_plist(self) -> String {
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \

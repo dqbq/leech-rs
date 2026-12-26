@@ -41,12 +41,12 @@ use super::format::{age_text, count_text, size_text};
 use super::frames::{FrameCell, FrameOptions, layout_frames};
 use super::inspect::item_title;
 use super::material::{
-    BG_HEX, BONE_HEX, DEFAULT_TURN, FRESH_HEX, FaceKind,
-    GLASS_TINT, MaterialMode, PILL_ON_HEX, Point, Rgba, SEARCH_BORDER_HEX, SOLID_HEX,
-    TUBE_BORDER_HEX, TUBE_KEEP_HEX, TUBE_RED_HEX, Vessel, air_glow, drop_outline, dry_tint,
-    extrude_polygon, face_shade, glass_stops, layer_projection, layer_target, liquid_color,
-    liquid_reach, marble_pool, marble_vein, point_in_polygon, sample_gradient, seed_of, skin_color,
-    skin_glow, stir_wave_y, vein_path, wall_factor,
+    BG_HEX, BONE_HEX, DEFAULT_TURN, FRESH_HEX, FaceKind, GLASS_TINT, MaterialMode, PILL_ON_HEX,
+    Point, Rgba, SEARCH_BORDER_HEX, SOLID_HEX, TUBE_BORDER_HEX, TUBE_KEEP_HEX, TUBE_RED_HEX,
+    Vessel, air_glow, drop_outline, dry_tint, extrude_polygon, face_shade, glass_stops,
+    layer_projection, layer_target, liquid_color, liquid_reach, marble_pool, marble_vein,
+    point_in_polygon, sample_gradient, seed_of, skin_color, skin_glow, stir_wave_y, vein_path,
+    wall_factor,
 };
 use super::scan::{Disk, Node};
 use super::treemap::{Rect, squarify};

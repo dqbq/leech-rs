@@ -19,6 +19,7 @@ use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, point};
 
 pub const SERIF_FAMILY: &str = "Source Serif 4 Display";
 pub const SANS_FAMILY: &str = "Inter";
+#[allow(dead_code)] // UI fallback wiring lands wave 7
 pub const BENGALI_FAMILY: &str = "Noto Sans Bengali";
 
 const SERIF_BYTES: &[u8] = include_bytes!("../assets/fonts/SourceSerif4Display-Regular.ttf");
@@ -96,10 +97,10 @@ pub fn measure(face: Face, text: &str, px: f64) -> f64 {
         let face = face_for(face, ch);
         let scaled = font(face).as_scaled(PxScale::from(px as f32));
         let id = scaled.glyph_id(ch);
-        if let Some((prev_face, prev)) = previous {
-            if prev_face == face {
-                width += scaled.kern(prev, id);
-            }
+        if let Some((prev_face, prev)) = previous
+            && prev_face == face
+        {
+            width += scaled.kern(prev, id);
         }
         width += scaled.h_advance(id);
         previous = Some((face, id));
@@ -128,10 +129,10 @@ pub fn draw(
         let font = font(face);
         let scaled = font.as_scaled(scale);
         let id = scaled.glyph_id(ch);
-        if let Some((prev_face, prev)) = previous {
-            if prev_face == face {
-                cursor += scaled.kern(prev, id);
-            }
+        if let Some((prev_face, prev)) = previous
+            && prev_face == face
+        {
+            cursor += scaled.kern(prev, id);
         }
         let glyph = id.with_scale_and_position(scale, point(cursor, baseline));
         if let Some(outlined) = font.outline_glyph(glyph) {
