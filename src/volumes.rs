@@ -1,5 +1,6 @@
 //! Mounted volumes, ported from upstream `desktop.blood`
-//! (`parse_mounts` / `mount_path` / `mount_visible`).
+//! (`parse_mounts` / `mount_path` / `mount_visible` / `linux_location` /
+//! `mount_id`) and `main.blood` (`space_of`).
 //!
 //! On Linux the list comes from `/proc/self/mountinfo`: the mount points
 //! visible to this process, not the host's fstab or all attached devices.
@@ -7,15 +8,15 @@
 //! under `/Volumes`. Other platforms report nothing.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use crate::engine::format::size_text;
 
 /// One mounted volume. `id` is the kernel mount id from mountinfo on
 /// Linux (used upstream to detect a volume unplugged mid-navigation);
 /// it is 0 where the platform has no such id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Volume {
-    // Read by wave-3 mount validation; parsed and tested now.
-    #[allow(dead_code)]
     pub id: u64,
     pub path: PathBuf,
 }
@@ -121,10 +122,141 @@ pub fn list_volumes() -> Vec<Volume> {
     Vec::new()
 }
 
+/// Filesystem size and the space available to an unprivileged user
+/// (upstream `Space` in `main.blood`). Zero total means unknown: the
+/// platform could not or would not say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Space {
+    pub total: u64,
+    pub free: u64,
+}
+
+impl Space {
+    /// Fraction of the filesystem in use, for the volume gauge. `None`
+    /// when the size is unknown; clamped to `0.0..=1.0` so a `free`
+    /// larger than `total` (reserved-block accounting) reads as empty
+    /// rather than negative.
+    pub fn used_fraction(&self) -> Option<f64> {
+        if self.total == 0 {
+            return None;
+        }
+        let used = self.total.saturating_sub(self.free);
+        Some((used as f64 / self.total as f64).clamp(0.0, 1.0))
+    }
+
+    /// Gauge caption like `50.0 GB free of 100.0 GB`, or empty when the
+    /// size is unknown.
+    pub fn gauge_text(&self) -> String {
+        if self.total == 0 {
+            return String::new();
+        }
+        format!("{} free of {}", size_text(self.free), size_text(self.total))
+    }
+}
+
+/// Reads the filesystem size and the space available to an unprivileged
+/// user for the filesystem holding `path` (upstream `space_of`, via
+/// `statvfs` here instead of raw `statfs` offsets). `free` is
+/// `f_bavail`, not `f_bfree`: blocks reserved for root are not space
+/// the user can spend. Any failure reports unknown (zero).
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // statvfs field widths differ per platform
+pub fn space_of(path: &Path) -> Space {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return Space::default();
+    };
+    // SAFETY: `statvfs` is plain integers and spare arrays on every Unix
+    // libc defines it for, so the zeroed value is valid to hand over;
+    // `c_path` is NUL-terminated and outlives the call, and `stat` is a
+    // live, writable buffer for its duration.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return Space::default();
+    }
+    let fragment = stat.f_frsize as u64;
+    Space {
+        total: fragment.saturating_mul(stat.f_blocks as u64),
+        free: fragment.saturating_mul(stat.f_bavail as u64),
+    }
+}
+
+/// Reads the filesystem size and free space for `path`. This platform
+/// has no `statvfs` we know how to call, so it reports unknown (zero).
+#[cfg(not(unix))]
+pub fn space_of(_path: &Path) -> Space {
+    Space::default()
+}
+
+/// The kernel mount id from `/proc/self/fdinfo/<fd>` text (upstream
+/// `mount_id`), or 0 when the text has no usable `mnt_id:` line.
+///
+/// Only Linux mount validation calls this; it stays compiled and tested
+/// on other platforms, hence the `dead_code` allowance.
+#[allow(dead_code)]
+pub fn parse_mount_id(fdinfo: &str) -> u64 {
+    for line in fdinfo.lines() {
+        if let Some(rest) = line.strip_prefix("mnt_id:") {
+            return rest.trim().parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
+/// Validate a volume before replacing the scan with it (upstream
+/// `linux_location`): open the folder, take the kernel's resolved path
+/// for the open directory, and, when the volume carries a mount id,
+/// check the open directory still sits on that mount. An unplugged
+/// volume can leave a perfectly valid but unrelated directory behind.
+/// Returns the resolved path, which may differ from `volume.path` when
+/// that was a symlink.
+#[cfg(target_os = "linux")]
+pub fn validate_mount(volume: &Volume) -> Result<PathBuf, String> {
+    use std::os::unix::io::AsRawFd;
+
+    let Ok(dir) = std::fs::File::open(&volume.path) else {
+        return Err("The selected folder is not available or cannot be read.".to_string());
+    };
+    let fd = dir.as_raw_fd();
+    let Ok(resolved) = std::fs::read_link(format!("/proc/self/fd/{fd}")) else {
+        return Err("Could not resolve the selected folder.".to_string());
+    };
+    if !resolved.is_absolute()
+        || resolved.to_string_lossy().ends_with(" (deleted)")
+        || !resolved.is_dir()
+    {
+        return Err("Could not resolve the selected folder.".to_string());
+    }
+    if volume.id != 0 {
+        let Ok(fdinfo) = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")) else {
+            return Err("Could not verify the mounted volume.".to_string());
+        };
+        if parse_mount_id(&fdinfo) != volume.id {
+            return Err("That volume is no longer mounted. Open Volumes to refresh.".to_string());
+        }
+    }
+    Ok(resolved)
+}
+
+/// Validate a volume before replacing the scan with it. This platform
+/// has no mount ids to check against (the id is read and set aside), so
+/// the folder merely has to still be a readable directory; the path is
+/// returned as given.
+#[cfg(not(target_os = "linux"))]
+pub fn validate_mount(volume: &Volume) -> Result<PathBuf, String> {
+    let _ = volume.id;
+    if volume.path.is_dir() {
+        Ok(volume.path.clone())
+    } else {
+        Err("The selected folder is not available or cannot be read.".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     fn line(id: u64, mount_point: &str) -> String {
         format!("{id} 1 8:0 / {mount_point} rw - ext4 /dev/sda rw")
@@ -220,5 +352,93 @@ mod tests {
         assert_eq!(mounted[1].path, Path::new("/home"));
         assert_eq!(mounted[2].path, Path::new("/mnt/alpha"));
         assert_eq!(mounted[3].path, Path::new("/mnt/zeta"));
+    }
+
+    #[test]
+    fn parse_mount_id_reads_fdinfo() {
+        // The upstream desktop_tests fixture, verbatim.
+        assert_eq!(parse_mount_id("pos:\t0\nmnt_id:\t16\nino:\t97\n"), 16);
+        assert_eq!(parse_mount_id("pos:\t0\nino:\t97\n"), 0);
+        assert_eq!(parse_mount_id(""), 0);
+        assert_eq!(parse_mount_id("mnt_id:\tnot-a-number\n"), 0);
+        // A merely similar key is not the mount id.
+        assert_eq!(parse_mount_id("mnt_idx:\t16\n"), 0);
+    }
+
+    #[test]
+    fn space_gauge_and_fraction() {
+        let unknown = Space::default();
+        assert_eq!(unknown.used_fraction(), None);
+        assert_eq!(unknown.gauge_text(), "");
+
+        let half = Space { total: 100_000_000_000, free: 50_000_000_000 };
+        assert_eq!(half.used_fraction(), Some(0.5));
+        assert_eq!(half.gauge_text(), "50.0 GB free of 100.0 GB");
+
+        let full = Space { total: 100, free: 0 };
+        assert_eq!(full.used_fraction(), Some(1.0));
+
+        // More free than total clamps to empty, never negative.
+        let over = Space { total: 100, free: 250 };
+        assert_eq!(over.used_fraction(), Some(0.0));
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let name = format!("leech-rs-volumes-{}-{tag}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn space_of_temp_dir() {
+        let dir = temp_dir("space");
+        let space = space_of(&dir);
+        assert!(space.total > 0, "total {}", space.total);
+        assert!(space.free <= space.total, "free {} of {}", space.free, space.total);
+        // A path that does not exist reports unknown, not a guess.
+        assert_eq!(space_of(&dir.join("missing")), Space::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_mount_accepts_a_real_folder() {
+        let dir = temp_dir("validate");
+        let volume = Volume { id: 0, path: dir.clone() };
+        let resolved = validate_mount(&volume).unwrap();
+        assert!(resolved.is_dir());
+        assert_eq!(resolved.canonicalize().unwrap(), dir.canonicalize().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn validate_mount_rejects_a_foreign_mount_id() {
+        let dir = temp_dir("foreign");
+        // Upstream's bogus id: no live mount carries it.
+        let volume = Volume { id: 0xFFFF_FFFF, path: dir.clone() };
+        assert_eq!(
+            validate_mount(&volume).unwrap_err(),
+            "That volume is no longer mounted. Open Volumes to refresh."
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_mount_rejects_missing_and_file_paths() {
+        let dir = temp_dir("missing");
+        let missing = Volume { id: 0, path: dir.join("no-such-folder") };
+        assert_eq!(
+            validate_mount(&missing).unwrap_err(),
+            "The selected folder is not available or cannot be read."
+        );
+
+        let file = dir.join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        let not_a_folder = Volume { id: 0, path: file };
+        assert!(validate_mount(&not_a_folder).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

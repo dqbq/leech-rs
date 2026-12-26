@@ -23,9 +23,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use super::cargo::configured_target;
 use super::classify::{
-    KINDS, Kind, MARK_BARE, MARK_CACHE_TAG, MARK_GIT, classify, holds_projects, mark_of,
+    Cleanup, KINDS, Kind, MARK_BARE, MARK_CARGO, MARK_CACHE_TAG, MARK_GIT, classify,
+    holds_projects, mark_of,
 };
+#[cfg(target_os = "linux")]
+use super::classify::{linux_cleanup, linux_cleanup_start, linux_extra_roots};
+use super::worktrees::linked_gitdir;
 
 #[derive(Debug, Clone)]
 pub struct FileNode {
@@ -41,6 +46,19 @@ enum Role {
     System,
     Bloat,
     Inside,
+    ManagedData,
+}
+
+/// Identity of a directory entry at scan time (upstream `EntryId`):
+/// device, inode and modification time. Trash revalidation compares
+/// all four without following a replacement symlink, so a folder that
+/// was swapped after the scan is never moved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EntryId {
+    pub device: u64,
+    pub ino: u64,
+    pub seconds: u64,
+    pub nanos: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +78,26 @@ pub struct Node {
     pub category: Option<Kind>,
     /// A git checkout exists somewhere in this subtree.
     pub contains_checkout: bool,
+    /// Identity of this folder at scan time, for trash revalidation.
+    pub identity: EntryId,
+    /// Marker bits found in this folder (upstream `marks`).
+    pub marks: u16,
+    /// Projects can live here (upstream role PROJECT).
+    pub is_project: bool,
+    /// A valid CACHEDIR.TAG sits in this folder.
+    pub cache_tag: bool,
+    /// A linked git worktree (`.git` file into `worktrees/`).
+    pub linked: bool,
+    /// The gitdir a linked worktree points at.
+    pub gitdir: Option<PathBuf>,
+    /// Linux managed tree root: measured, inspect-only, never trash.
+    pub inspect_only: bool,
+    /// Inside (or the root of) a managed/protected Linux tree.
+    pub managed_data: bool,
+    /// This folder or a descendant is managed/protected data.
+    pub contains_managed: bool,
+    /// A configured Cargo target (renamed cache item).
+    pub configured: bool,
     pub children: Vec<Node>,
     /// Loose (non-directory) entries directly in this folder, largest first.
     pub loose: Vec<FileNode>,
@@ -105,6 +143,16 @@ pub struct Item {
     pub kind: Kind,
     pub bytes: u64,
     pub newest: u64,
+    /// Managed tree: review only, never moved to Trash.
+    pub inspect_only: bool,
+    /// Configured Cargo target; may be shared between projects.
+    pub configured: bool,
+    /// The scan of this folder was incomplete.
+    pub incomplete: bool,
+    /// A managed/protected tree sits inside this folder.
+    pub contains_managed: bool,
+    /// Identity of the folder at scan time.
+    pub identity: EntryId,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +165,8 @@ pub struct Disk {
     pub items: Vec<Item>,
     pub sums: [Sum; 15],
     pub bloat_bytes: u64,
+    /// Linked git worktrees found (upstream `--time` count).
+    pub linked_worktrees: u64,
     /// The scan was cancelled before it finished; totals are partial.
     pub cancelled: bool,
 }
@@ -130,6 +180,8 @@ struct Context {
     seen_links: Mutex<HashSet<(u64, u64)>>,
     cancel: Arc<AtomicBool>,
     progress: Option<ProgressFn>,
+    /// Configured Linux manager roots (CARGO_HOME, Flatpak dirs…).
+    extra_roots: Vec<PathBuf>,
 }
 
 impl Context {
@@ -156,6 +208,27 @@ fn device(meta: &fs::Metadata) -> u64 {
 #[cfg(not(unix))]
 fn device(_meta: &fs::Metadata) -> u64 {
     0
+}
+
+fn entry_id(path: &Path) -> EntryId {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return EntryId::default();
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        EntryId {
+            device: meta.dev(),
+            ino: meta.ino(),
+            seconds: meta.mtime().max(0) as u64,
+            nanos: meta.mtime_nsec().clamp(0, 999_999_999) as u32,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        EntryId::default()
+    }
 }
 
 fn modified_secs(meta: &fs::Metadata) -> u64 {
@@ -241,12 +314,40 @@ pub fn scan(root: &Path) -> Disk {
 /// receives a partial [`Disk`] snapshot as each top-level folder
 /// finishes (throttled), so a UI can draw the map while scanning.
 pub fn scan_with(root: &Path, cancel: Arc<AtomicBool>, progress: Option<ProgressFn>) -> Disk {
+    // Linux: resolve the root through any parent symlink so managed
+    // data is recognized even through aliases (upstream Scan.run).
+    // When resolution fails the scan still shows sizes, but offers no
+    // Trash: the root is treated as protected.
+    #[cfg(target_os = "linux")]
+    let (root_owned, root_cleanup, extra_roots) = {
+        let extra = linux_extra_roots();
+        match fs::canonicalize(root) {
+            Ok(resolved) => {
+                let mut cleanup = linux_cleanup_start(&resolved, &extra);
+                if cleanup == Cleanup::Normal {
+                    cleanup = linux_cleanup_start(root, &extra);
+                }
+                (resolved, cleanup, extra)
+            }
+            Err(_) => {
+                let mut cleanup = linux_cleanup_start(root, &extra);
+                if cleanup == Cleanup::Normal {
+                    cleanup = Cleanup::Protected;
+                }
+                (root.to_path_buf(), cleanup, extra)
+            }
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (root_owned, root_cleanup, extra_roots) = (root.to_path_buf(), Cleanup::Normal, Vec::new());
+    let root = root_owned.as_path();
     let root_meta = fs::metadata(root).ok();
     let ctx = Context {
         root_dev: root_meta.as_ref().map(device).unwrap_or(0),
         seen_links: Mutex::new(HashSet::new()),
         cancel,
         progress,
+        extra_roots,
     };
     let root_str = root.to_string_lossy();
     let root_project = !root_str.contains("/.") && !root_str.contains("/Library");
@@ -254,8 +355,70 @@ pub fn scan_with(root: &Path, cancel: Arc<AtomicBool>, progress: Option<Progress
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| root_str.clone().into_owned());
-    let tree = scan_dir(root, &name, "", "", 0, root_project, false, true, 0, &ctx);
-    build_disk(tree, ctx.cancelled())
+    let tree = scan_dir(
+        root,
+        &name,
+        "",
+        "",
+        0,
+        root_project,
+        false,
+        true,
+        0,
+        root_cleanup,
+        &ctx,
+    );
+    let mut disk = build_disk(tree, ctx.cancelled());
+    apply_configured_targets(&mut disk);
+    disk
+}
+
+/// Rename cache items that are a project's configured Cargo target
+/// (`build.target-dir`) to Rust builds. Only items that survived the
+/// scan with a valid CACHEDIR.TAG are renamed; the declared path is
+/// never opened (upstream `Disk.finish`).
+fn apply_configured_targets(disk: &mut Disk) {
+    fn collect(node: &Node, projects: &mut Vec<PathBuf>, tags: &mut HashSet<PathBuf>) {
+        if node.cache_tag {
+            tags.insert(node.path.clone());
+        }
+        if node.is_project
+            && node.marks & MARK_CARGO != 0
+            && node.marks & MARK_BARE != MARK_BARE
+            && !node.incomplete
+            && !node.managed_data
+        {
+            projects.push(node.path.clone());
+        }
+        for child in &node.children {
+            collect(child, projects, tags);
+        }
+    }
+    let mut projects = Vec::new();
+    let mut tags = HashSet::new();
+    collect(&disk.root, &mut projects, &mut tags);
+    if projects.is_empty() {
+        return;
+    }
+    let targets: HashSet<PathBuf> = projects
+        .iter()
+        .filter_map(|project| configured_target(project))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    for item in &mut disk.items {
+        if item.kind == Kind::Caches && tags.contains(&item.path) && targets.contains(&item.path) {
+            item.kind = Kind::Rust;
+            item.configured = true;
+            let caches = &mut disk.sums[Kind::Caches.index()];
+            caches.bytes = caches.bytes.saturating_sub(item.bytes);
+            caches.count = caches.count.saturating_sub(1);
+            let rust = &mut disk.sums[Kind::Rust.index()];
+            rust.bytes += item.bytes;
+            rust.count += 1;
+        }
+    }
 }
 
 /// Assemble a [`Disk`] (items, sums, totals) from a scanned tree.
@@ -267,16 +430,33 @@ fn build_disk(tree: Node, cancelled: bool) -> Disk {
         nodes: tree.node_count(),
         items: Vec::new(),
         sums: [Sum::default(); 15],
-        bloat_bytes: tree.bloat_bytes(),
+        bloat_bytes: 0,
+        linked_worktrees: 0,
         cancelled,
         root: tree,
     };
-    collect_items(&disk.root, &mut disk.items);
+    collect_items(&disk.root, false, &mut disk.items);
     disk.items.sort_by_key(|item| std::cmp::Reverse(item.bytes));
+    disk.linked_worktrees = disk
+        .items
+        .iter()
+        .filter(|item| item.kind == Kind::Tree)
+        .count() as u64;
+    // Bloat total counts topmost non-worktree items once: a managed
+    // tree inside the Trash is listed, but its bytes already sit in
+    // the Trash item (upstream Disk.measure).
+    let mut counted: Vec<&Path> = Vec::new();
     for item in &disk.items {
+        if item.kind == Kind::Tree {
+            continue;
+        }
         let sum = &mut disk.sums[item.kind.index()];
         sum.bytes += item.bytes;
         sum.count += 1;
+        if !counted.iter().any(|path| item.path.starts_with(path)) {
+            disk.bloat_bytes += item.bytes;
+            counted.push(&item.path);
+        }
     }
     disk
 }
@@ -285,24 +465,57 @@ fn count_denied(node: &Node) -> u64 {
     (node.denied as u64) + node.children.iter().map(count_denied).sum::<u64>()
 }
 
-fn collect_items(node: &Node, out: &mut Vec<Item>) {
+fn item_of(node: &Node, kind: Kind) -> Item {
+    Item {
+        path: node.path.clone(),
+        name: node.name.clone(),
+        kind,
+        bytes: node.bytes,
+        newest: node.newest,
+        inspect_only: node.inspect_only,
+        configured: node.configured,
+        incomplete: node.incomplete,
+        contains_managed: node.contains_managed,
+        identity: node.identity,
+    }
+}
+
+/// Gather cleanup candidates. `inside_trash` keeps only review-only
+/// items (managed trees, worktrees) visible inside the Trash itself.
+fn collect_items(node: &Node, inside_trash: bool, out: &mut Vec<Item>) {
+    if node.inspect_only {
+        // Managed tree root: measured once, never offered for cleanup,
+        // and its contents are not separate items.
+        out.push(item_of(node, Kind::Packages));
+        return;
+    }
     if let Some(kind) = node.category {
-        // Upstream finish(): a draining item containing a checkout, or
-        // incompletely scanned, is not suggested. Trash/worktrees exempt.
-        if kind.drains() && (node.contains_checkout || node.incomplete) {
+        if kind.drains() && (node.contains_checkout || node.contains_managed || node.incomplete) {
+            // Protect checkouts, worktrees and managed installs inside
+            // generic caches; the enclosing cache is not suggested,
+            // but review-only items inside it stay visible.
+            for child in &node.children {
+                collect_items(child, inside_trash, out);
+            }
             return;
         }
-        out.push(Item {
-            path: node.path.clone(),
-            name: node.name.clone(),
-            kind,
-            bytes: node.bytes,
-            newest: node.newest,
-        });
+        if !inside_trash {
+            out.push(item_of(node, kind));
+        }
+        if kind == Kind::Trash {
+            // Leech never moves the Trash itself, so its contents must
+            // not hide a managed tree or worktree inside it.
+            for child in &node.children {
+                collect_items(child, true, out);
+            }
+        }
         return; // descendants are inside this item
     }
+    if node.linked && node.bytes > 0 {
+        out.push(item_of(node, Kind::Tree));
+    }
     for child in &node.children {
-        collect_items(child, out);
+        collect_items(child, inside_trash, out);
     }
 }
 
@@ -317,6 +530,7 @@ fn scan_dir(
     inside: bool,
     is_root: bool,
     depth: usize,
+    cleanup: Cleanup,
     ctx: &Context,
 ) -> Node {
     let mut node = Node {
@@ -330,6 +544,16 @@ fn scan_dir(
         newest: 0,
         category: None,
         contains_checkout: false,
+        identity: entry_id(path),
+        marks: 0,
+        is_project: false,
+        cache_tag: false,
+        linked: false,
+        gitdir: None,
+        inspect_only: cleanup == Cleanup::Managed,
+        managed_data: cleanup != Cleanup::Normal,
+        contains_managed: cleanup != Cleanup::Normal,
+        configured: false,
         children: Vec::new(),
         loose: Vec::new(),
     };
@@ -349,20 +573,39 @@ fn scan_dir(
     };
 
     // Marker files in this folder decide what it and its children are.
+    // Inside managed data the generic rules never apply (upstream
+    // suppresses marks there), so a GPUCache in the Nix store is not
+    // a separate cache item.
     let mut own_marks: u16 = 0;
-    for entry in &entries {
-        let entry_name = entry.file_name().to_string_lossy().into_owned();
-        let regular = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
-        let mark = mark_of(&entry_name, regular);
-        // A CACHEDIR.TAG only counts with its signature verified;
-        // the name alone (or a directory with that name) is not a cache.
-        if mark == MARK_CACHE_TAG && !(regular && valid_cache_tag(&entry.path())) {
-            continue;
+    if cleanup == Cleanup::Normal {
+        for entry in &entries {
+            let entry_name = entry.file_name().to_string_lossy().into_owned();
+            let regular = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+            let mark = mark_of(&entry_name, regular);
+            // A CACHEDIR.TAG only counts with its signature verified;
+            // the name alone (or a directory with that name) is not a cache.
+            if mark == MARK_CACHE_TAG {
+                if regular && valid_cache_tag(&entry.path()) {
+                    node.cache_tag = true;
+                } else {
+                    continue;
+                }
+            }
+            if mark == MARK_GIT && regular && let Some(gitdir) = linked_gitdir(path) {
+                node.linked = true;
+                node.gitdir = Some(gitdir);
+            }
+            own_marks |= mark;
         }
-        own_marks |= mark;
     }
+    node.marks = own_marks;
 
-    let role = if is_root {
+    let role = if cleanup != Cleanup::Normal {
+        if cleanup == Cleanup::Managed {
+            node.category = Some(Kind::Packages);
+        }
+        Role::ManagedData
+    } else if is_root {
         if parent_project {
             Role::Project
         } else {
@@ -385,6 +628,7 @@ fn scan_dir(
         Role::System
     };
     let child_project = role == Role::Project;
+    node.is_project = child_project;
     let child_inside = matches!(role, Role::Bloat | Role::Inside);
 
     let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
@@ -448,10 +692,32 @@ fn scan_dir(
                 newest: modified_secs(meta),
                 category: None,
                 contains_checkout: false,
+                identity: entry_id(child_path),
+                marks: 0,
+                is_project: false,
+                cache_tag: false,
+                linked: false,
+                gitdir: None,
+                inspect_only: false,
+                managed_data: false,
+                contains_managed: false,
+                configured: false,
                 children: Vec::new(),
                 loose: Vec::new(),
             };
         }
+        let child_cleanup = if cleanup != Cleanup::Normal {
+            Cleanup::Protected // nested inside managed/protected data
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                linux_cleanup(child_path, &ctx.extra_roots)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Cleanup::Normal
+            }
+        };
         scan_dir(
             child_path,
             child_name,
@@ -462,6 +728,7 @@ fn scan_dir(
             child_inside,
             false,
             depth + 1,
+            child_cleanup,
             ctx,
         )
     };
@@ -505,6 +772,8 @@ fn scan_dir(
 
     node.contains_checkout =
         own_marks & MARK_GIT != 0 || node.children.iter().any(|c| c.contains_checkout);
+    node.contains_managed =
+        node.managed_data || node.children.iter().any(|c| c.contains_managed);
     for child in &node.children {
         node.bytes += child.bytes;
         node.files += child.files;
@@ -539,6 +808,8 @@ fn emit_snapshot(root: &Node, own_marks: u16, progress: &ProgressFn) {
     partial.incomplete = partial.denied || partial.children.iter().any(|c| c.incomplete);
     partial.contains_checkout =
         own_marks & MARK_GIT != 0 || partial.children.iter().any(|c| c.contains_checkout);
+    partial.contains_managed =
+        partial.managed_data || partial.children.iter().any(|c| c.contains_managed);
     partial
         .children
         .sort_by_key(|child| std::cmp::Reverse(child.bytes));
@@ -710,6 +981,112 @@ mod tests {
         let disk = scan(&root);
         assert_eq!(disk.files, 2);
         assert!(disk.root.bytes < 100_000, "bytes {}", disk.root.bytes);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_trees_are_inspect_only_items() {
+        // Upstream linux_cleanup_tests fixture shape.
+        let root = fixture("managed");
+        write_file(&root.join(".cargo/registry/src/pkg/GPUCache/data"), 10_000);
+        write_file(&root.join(".cargo/git/db/repo/objects/data"), 10_000);
+        write_file(&root.join("app/package.json"), 2);
+        write_file(&root.join("app/node_modules/pkg/data"), 10_000);
+        let disk = scan(&root);
+        let managed: Vec<&Item> = disk.items.iter().filter(|i| i.inspect_only).collect();
+        assert_eq!(managed.len(), 2, "items {:?}", disk.items);
+        assert!(managed.iter().all(|i| i.kind == Kind::Packages));
+        // The GPUCache inside the registry is not a separate item.
+        assert_eq!(disk.items.len(), 3, "items {:?}", disk.items);
+        assert!(disk.items.iter().any(|i| i.kind == Kind::Node && !i.inspect_only));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn protected_trees_offer_no_cleanup() {
+        let root = fixture("protected");
+        write_file(&root.join(".var/app/pkg/GPUCache/data"), 10_000);
+        write_file(&root.join(".cargo/bin/tool"), 10_000);
+        let disk = scan(&root);
+        assert!(disk.items.is_empty(), "items {:?}", disk.items);
+        assert_eq!(disk.bloat_bytes, 0);
+        assert!(disk.root.bytes >= 20_000);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_inside_managed_root_is_inspect_only() {
+        let root = fixture("managed-root");
+        write_file(&root.join(".cargo/registry/src/GPUCache/data"), 10_000);
+        let disk = scan(&root.join(".cargo/registry"));
+        assert_eq!(disk.items.len(), 1, "items {:?}", disk.items);
+        assert!(disk.items[0].inspect_only);
+        assert_eq!(disk.bloat_bytes, disk.root.bytes);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linked_worktree_is_a_tree_item() {
+        let root = fixture("worktree");
+        write_file(&root.join("main/.git/HEAD"), 10);
+        write_file(&root.join("main/file.bin"), 10_000);
+        fs::create_dir_all(root.join("wt")).unwrap();
+        fs::write(
+            root.join("wt/.git"),
+            "gitdir: /elsewhere/main/.git/worktrees/wt\n",
+        )
+        .unwrap();
+        write_file(&root.join("wt/file.bin"), 20_000);
+        // A submodule .git file points into modules/, not worktrees/.
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/.git"), "gitdir: ../main/.git/modules/sub\n").unwrap();
+        write_file(&root.join("sub/file.bin"), 5_000);
+
+        let disk = scan(&root);
+        assert_eq!(disk.linked_worktrees, 1);
+        let trees: Vec<&Item> = disk
+            .items
+            .iter()
+            .filter(|i| i.kind == Kind::Tree)
+            .collect();
+        assert_eq!(trees.len(), 1);
+        assert_eq!(trees[0].name, "wt");
+        assert!(trees[0].bytes >= 20_000);
+        // Worktree bytes are not bloat.
+        assert_eq!(disk.bloat_bytes, 0);
+        assert_eq!(disk.sums[Kind::Tree.index()].count, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn configured_cargo_target_renames_cache_item() {
+        let root = fixture("configured");
+        write_file(&root.join("proj/Cargo.toml"), 10);
+        fs::create_dir_all(root.join("proj/.cargo")).unwrap();
+        fs::write(
+            root.join("proj/.cargo/config.toml"),
+            "[build]\ntarget-dir = \"build-out\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("proj/build-out")).unwrap();
+        fs::write(root.join("proj/build-out/CACHEDIR.TAG"), CACHE_TAG_HEADER).unwrap();
+        write_file(&root.join("proj/build-out/artifact"), 10_000);
+        // An unconfigured cache beside it stays a cache.
+        fs::create_dir_all(root.join("proj/other-cache")).unwrap();
+        fs::write(root.join("proj/other-cache/CACHEDIR.TAG"), CACHE_TAG_HEADER).unwrap();
+        write_file(&root.join("proj/other-cache/data"), 10_000);
+
+        let disk = scan(&root);
+        assert_eq!(disk.items.len(), 2, "items {:?}", disk.items);
+        let configured: Vec<&Item> = disk.items.iter().filter(|i| i.configured).collect();
+        assert_eq!(configured.len(), 1);
+        assert_eq!(configured[0].kind, Kind::Rust);
+        assert_eq!(configured[0].name, "build-out");
+        assert_eq!(disk.sums[Kind::Rust.index()].count, 1);
+        assert_eq!(disk.sums[Kind::Caches.index()].count, 1);
         let _ = fs::remove_dir_all(&root);
     }
 }

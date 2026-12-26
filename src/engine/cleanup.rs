@@ -148,6 +148,11 @@ mod tests {
             kind: Kind::Node,
             bytes,
             newest,
+            inspect_only: false,
+            configured: false,
+            incomplete: false,
+            contains_managed: false,
+            identity: Default::default(),
         }
     }
 

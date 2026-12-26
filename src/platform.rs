@@ -297,3 +297,92 @@ mod tests {
         assert_eq!(reveal_parent(Path::new("/")), Path::new("/"));
     }
 }
+
+// ---------------------------------------------------------------------
+// System Trash backend (upstream `trash_path` / `run_tool` in
+// `main.blood`). The path is handed to the desktop tool as a single
+// argument; no shell is involved. Callers validate the path first
+// (`crate::engine::trash::revalidate`); this backend only refuses
+// what upstream `trash_path` refuses on Linux.
+
+/// Moves paths to the system Trash: `gio trash` on Linux,
+/// `/usr/bin/trash` on macOS. Blocking while the tool runs; call it
+/// off the UI thread, as upstream's desktop worker does.
+pub struct SystemTrash;
+
+impl crate::engine::trash::TrashBackend for SystemTrash {
+    fn trash(&self, path: &Path) -> Result<(), String> {
+        system_trash(path)
+    }
+}
+
+/// Linux, upstream `trash_path`: refuse a relative path or one
+/// carrying U+FFFD (a replacement character may stand for an invalid
+/// UTF-8 byte in a display name, so the path could name a different
+/// file), then `gio trash -- <path>`.
+#[cfg(target_os = "linux")]
+fn system_trash(path: &Path) -> Result<(), String> {
+    if !trash_path_is_safe(path) {
+        return Err("Cannot safely move this path to Trash".to_string());
+    }
+    run_trash_tool("gio", &[OsStr::new("trash"), OsStr::new("--"), path.as_os_str()])
+}
+
+/// macOS, upstream `trash_path`: `/usr/bin/trash <path>`, with no
+/// additional path check, as upstream.
+#[cfg(target_os = "macos")]
+fn system_trash(path: &Path) -> Result<(), String> {
+    run_trash_tool("/usr/bin/trash", &[path.as_os_str()])
+}
+
+/// Unsupported elsewhere, as upstream `trash_path`.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn system_trash(_path: &Path) -> Result<(), String> {
+    Err("Trash is not supported on this platform".to_string())
+}
+
+/// Whether a path may be handed to `gio trash`: absolute, and free of
+/// U+FFFD in its lossy text. Compiled on other platforms only for its
+/// test, hence the cfg.
+#[cfg(any(target_os = "linux", test))]
+fn trash_path_is_safe(path: &Path) -> bool {
+    path.is_absolute() && !path.to_string_lossy().contains('\u{fffd}')
+}
+
+/// Run a Trash tool with an argument vector and report what went
+/// wrong, or nothing. Upstream `run_tool`: success is silence, a
+/// failure is the tool's trimmed stderr (or "`<program>` failed" when
+/// it printed nothing), and a tool that cannot start is
+/// "`<program>` did not start".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn run_trash_tool(program: &str, args: &[&OsStr]) -> Result<(), String> {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let problem = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if problem.is_empty() {
+                Err(format!("{program} failed"))
+            } else {
+                Err(problem)
+            }
+        }
+        Err(_) => Err(format!("{program} did not start")),
+    }
+}
+
+#[cfg(test)]
+mod system_trash_tests {
+    use super::*;
+
+    #[test]
+    fn trash_path_is_safe_requires_absolute_without_replacement() {
+        assert!(trash_path_is_safe(Path::new("/home/tester/proj")));
+        assert!(!trash_path_is_safe(Path::new("relative/proj")));
+        assert!(!trash_path_is_safe(Path::new("")));
+        assert!(!trash_path_is_safe(Path::new("/home/tester/pr\u{fffd}j")));
+    }
+}

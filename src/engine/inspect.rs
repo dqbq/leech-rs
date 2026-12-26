@@ -96,6 +96,9 @@ pub struct Inspect {
     pub age_days: u64,
     pub remedy: String,
     pub is_dir: bool,
+    /// Review-only badge: managed tree, linked worktree, configured
+    /// target. Empty for ordinary items.
+    pub status: String,
 }
 
 fn age_days(now: u64, touched: u64) -> u64 {
@@ -104,27 +107,75 @@ fn age_days(now: u64, touched: u64) -> u64 {
 
 /// Describe a bloat item.
 pub fn inspect_item(item: &Item, root: &Path, now: u64) -> Inspect {
+    let (status, remedy) = if item.inspect_only {
+        (
+            "Managed · review only".to_string(),
+            "Use the package manager for cleanup".to_string(),
+        )
+    } else if item.kind == Kind::Tree {
+        (
+            "Linked worktree · review only".to_string(),
+            "Review only · no files will move".to_string(),
+        )
+    } else if item.configured {
+        (
+            "Configured Cargo target".to_string(),
+            "Configured Cargo target · may be shared".to_string(),
+        )
+    } else {
+        (String::new(), item.kind.remedy().to_string())
+    };
     Inspect {
         title: item_title(item, root),
         kind_label: item.kind.label().to_string(),
         path: item.path.clone(),
         bytes: item.bytes,
         age_days: age_days(now, item.newest),
-        remedy: item.kind.remedy().to_string(),
+        remedy,
         is_dir: true,
+        status,
     }
 }
 
 /// Describe a tree node: its category when it is bloat, else a plain
 /// folder titled by its own name.
 pub fn inspect_node(node: &Node, root: &Path, now: u64) -> Inspect {
-    let (title, kind_label, remedy) = match node.category {
-        Some(kind) => (
-            title_for(kind, &node.path, root),
-            kind.label().to_string(),
-            kind.remedy().to_string(),
-        ),
-        None => (node.name.clone(), "Folder".to_string(), String::new()),
+    let (title, kind_label, remedy, status) = if node.inspect_only {
+        (
+            node.name.clone(),
+            Kind::Packages.label().to_string(),
+            "Use the package manager for cleanup".to_string(),
+            "Managed · review only".to_string(),
+        )
+    } else if node.linked {
+        (
+            node.name.clone(),
+            Kind::Tree.label().to_string(),
+            "Review only · no files will move".to_string(),
+            "Linked worktree · review only".to_string(),
+        )
+    } else if node.managed_data {
+        (
+            node.name.clone(),
+            "Folder".to_string(),
+            "Use the package manager for cleanup".to_string(),
+            "Managed · review only".to_string(),
+        )
+    } else {
+        match node.category {
+            Some(kind) => (
+                title_for(kind, &node.path, root),
+                kind.label().to_string(),
+                kind.remedy().to_string(),
+                String::new(),
+            ),
+            None => (
+                node.name.clone(),
+                "Folder".to_string(),
+                String::new(),
+                String::new(),
+            ),
+        }
     };
     Inspect {
         title,
@@ -134,6 +185,7 @@ pub fn inspect_node(node: &Node, root: &Path, now: u64) -> Inspect {
         age_days: age_days(now, node.newest),
         remedy,
         is_dir: true,
+        status,
     }
 }
 
@@ -147,6 +199,7 @@ pub fn inspect_file(name: &str, path: &Path, bytes: u64, modified: u64, now: u64
         age_days: age_days(now, modified),
         remedy: String::new(),
         is_dir: false,
+        status: String::new(),
     }
 }
 
@@ -168,6 +221,11 @@ mod tests {
             kind,
             bytes: 5_000_000,
             newest: NOW - 40 * SECONDS_PER_DAY,
+            inspect_only: false,
+            configured: false,
+            incomplete: false,
+            contains_managed: false,
+            identity: Default::default(),
         }
     }
 
@@ -246,6 +304,16 @@ mod tests {
             newest: NOW - 2 * SECONDS_PER_DAY,
             category,
             contains_checkout: false,
+            identity: Default::default(),
+            marks: 0,
+            is_project: false,
+            cache_tag: false,
+            linked: false,
+            gitdir: None,
+            inspect_only: false,
+            managed_data: false,
+            contains_managed: false,
+            configured: false,
             children: Vec::new(),
             loose: Vec::new(),
         }

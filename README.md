@@ -11,7 +11,7 @@ This is a Rust port of [cyriltovena/leech](https://github.com/cyriltovena/leech)
 
 ## Status
 
-Wave 2 — **not parity yet** (36 DONE / 14 PARTIAL / 28 MISSING of 78
+Wave 3 — **not parity yet** (40 DONE / 18 PARTIAL / 20 MISSING of 78
 rows). What works:
 
 - Parallel scan with upstream semantics: allocated blocks, mounted
@@ -31,13 +31,25 @@ rows). What works:
 - Inspector sidebar (title, category, path, size, age, remedy) with
   Open / Reveal / Copy Path; folder picker (Ctrl+O, Zenity on Linux),
   Home and Volumes.
-- Cleanup list with sort, paging, multi-select across pages and a
-  review screen. **No deletion yet** — moving to Trash is wave 3.
+- Cleanup list with sort, paging, multi-select across pages, a review
+  screen with arm/confirm, and **Move to Trash** (`gio trash` on
+  Linux, `/usr/bin/trash` on macOS): the whole selection is
+  revalidated against its scan-time identity before anything moves,
+  and results are reported per item. Nothing is ever emptied.
+- Linux managed trees (Nix store, cargo registry/git, Flatpak, distro
+  caches, plus `CARGO_HOME`/`XDG_*`/`FLATPAK_*` configured roots) are
+  measured inspect-only and can never be moved; protected state
+  (`.var/app`, package-manager databases…) offers no cleanup at all.
+- Linked git worktrees are detected during the scan, listed in
+  Worktrees mode, counted by `--time`, and can be checked locally
+  (branch, dirty, ahead/behind from cached refs — never fetches).
+- Volume free/total gauge in the header and Volumes list; volume
+  navigation validates the kernel mount id on Linux.
 - `leech-rs ROOT --time` prints scan statistics without a window, in the
   upstream output shape.
 
 The full feature-by-feature contract, including everything still missing
-(Trash, worktrees, 3D/liquid view, updates, menu bar, Windows), is in
+(3D/liquid view, updates, menu bar, Windows, single-binary release), is in
 [docs/PARITY.md](docs/PARITY.md).
 
 ## Run

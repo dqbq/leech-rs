@@ -5,6 +5,8 @@
 //! inside the folder (`own`) and beside it (`beside`), and whether the
 //! enclosing folder can hold projects (`project`).
 
+use std::path::{Component, Path, PathBuf};
+
 /// Cleanup category of a folder. Order matches upstream `KINDS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -285,6 +287,209 @@ pub fn holds_projects(name: &str, own: u16, parent: bool) -> bool {
         && !name.ends_with(".app")
 }
 
+/// How a Linux package manager owns a folder tree, ported from upstream
+/// `CLEANUP_*` in `bloat.blood`. A managed tree is measured as a whole
+/// and never offered to the generic folder rules; protected state is not
+/// a cleanup suggestion at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cleanup {
+    Normal,
+    Managed,
+    Protected,
+}
+
+// Suffixes match whole components and need a component before them, like
+// upstream's leading slash: `.cargo/registry` alone does not match,
+// `/home/me/.cargo/registry` and `/.cargo/registry` do.
+const MANAGED_SUFFIXES: &[&str] = &[
+    ".cargo/registry",
+    ".cargo/git",
+    ".local/share/flatpak",
+    ".cache/flatpak",
+];
+const PROTECTED_SUFFIXES: &[&str] = &[".var/app", ".cargo/bin"];
+// Exact paths only: a sibling like `/var/cache/apt-backup` is ordinary.
+const MANAGED_EXACT: &[&str] = &[
+    "/var/lib/flatpak",
+    "/var/cache/flatpak",
+    "/var/cache/apt",
+    "/var/cache/pacman/pkg",
+    "/var/cache/dnf",
+    "/var/cache/libdnf5",
+    "/var/cache/zypp/packages",
+    "/var/cache/PackageKit",
+    "/var/cache/xbps",
+    "/var/cache/apk",
+    "/nix/store",
+];
+const PROTECTED_EXACT: &[&str] = &[
+    "/var/lib/dpkg",
+    "/var/lib/apt",
+    "/var/lib/pacman",
+    "/var/lib/rpm",
+    "/var/lib/dnf",
+    "/var/lib/libdnf5",
+    "/var/lib/zypp",
+    "/var/lib/PackageKit",
+    "/nix/var/nix",
+];
+
+fn ends_with_components(path: &Path, suffix: &str) -> bool {
+    path.components().count() > Path::new(suffix).components().count() && path.ends_with(suffix)
+}
+
+fn has_suffix(path: &Path, suffixes: &[&str]) -> bool {
+    for suffix in suffixes {
+        if ends_with_components(path, suffix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Match a complete directory path, not a name like `store` in an
+/// unrelated project. `extra` holds manager roots configured in the
+/// environment (see [`linux_extra_roots`]); an exact match is managed,
+/// unless a protected rule already claimed the path, as upstream.
+pub fn linux_cleanup(path: &Path, extra: &[PathBuf]) -> Cleanup {
+    if has_suffix(path, MANAGED_SUFFIXES) {
+        return Cleanup::Managed;
+    }
+    if has_suffix(path, PROTECTED_SUFFIXES) {
+        return Cleanup::Protected;
+    }
+    if MANAGED_EXACT.iter().any(|root| path == Path::new(root)) {
+        return Cleanup::Managed;
+    }
+    if PROTECTED_EXACT.iter().any(|root| path == Path::new(root)) {
+        return Cleanup::Protected;
+    }
+    if extra.iter().any(|root| path == root.as_path()) {
+        return Cleanup::Managed;
+    }
+    Cleanup::Normal
+}
+
+/// A scan may start below a manager root. Walk `path` and its ancestors,
+/// first non-normal verdict wins, so the boundary survives even without
+/// those ancestors in the scan. Upstream stops above a one-byte path, so
+/// `/` itself (and a one-letter relative folder) is never matched.
+///
+/// Only the Linux scan calls this; it stays compiled and tested on other
+/// platforms, hence the `dead_code` allowance.
+#[allow(dead_code)]
+pub fn linux_cleanup_start(path: &Path, extra: &[PathBuf]) -> Cleanup {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().len() <= 1 {
+            continue;
+        }
+        let kind = linux_cleanup(ancestor, extra);
+        if kind != Cleanup::Normal {
+            return kind;
+        }
+    }
+    Cleanup::Normal
+}
+
+/// Manager roots named by the environment, before any filesystem access:
+/// the raw candidates upstream `linux_extra_roots` in `scan.blood`
+/// feeds to `add_linux_root`, in its order. `CARGO_HOME` only needs to
+/// be non-empty; the XDG and Flatpak variables must be absolute.
+fn linux_extra_candidates(env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(cargo) = env("CARGO_HOME").filter(|value| !value.is_empty()) {
+        candidates.push(Path::new(&cargo).join("registry"));
+        candidates.push(Path::new(&cargo).join("git"));
+    }
+    for name in ["XDG_DATA_HOME", "XDG_CACHE_HOME"] {
+        if let Some(dir) = env(name).filter(|value| value.starts_with('/')) {
+            candidates.push(Path::new(&dir).join("flatpak"));
+        }
+    }
+    for name in ["FLATPAK_USER_DIR", "FLATPAK_SYSTEM_DIR"] {
+        if let Some(dir) = env(name).filter(|value| value.starts_with('/')) {
+            candidates.push(PathBuf::from(dir));
+        }
+    }
+    candidates
+}
+
+/// Collapse `.` and `..` components lexically, without touching the
+/// filesystem (upstream `std.path.normalize`). A `..` at the root stays
+/// at the root; leading `..` in a relative path is kept.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(name) => out.push(name),
+        }
+    }
+    out
+}
+
+/// Keep a root only if it is absolute, is not `/` itself, and is new
+/// (upstream `add_linux_root`'s lexical half).
+fn push_linux_root(roots: &mut Vec<PathBuf>, root: PathBuf) {
+    if root.is_absolute() && root != Path::new("/") && !roots.contains(&root) {
+        roots.push(root);
+    }
+}
+
+/// The lexical half of upstream `linux_extra_roots`: environment roots
+/// normalized, with `/`, relative paths and duplicates dropped. A
+/// relative `CARGO_HOME` therefore contributes nothing here; only its
+/// canonical form (see [`linux_extra_roots`]) can still match.
+///
+/// Only the Linux entry point calls this; it stays compiled and tested
+/// on other platforms, hence the `dead_code` allowance.
+#[allow(dead_code)]
+pub fn linux_extra_roots_from(env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for candidate in linux_extra_candidates(env) {
+        push_linux_root(&mut roots, normalize_lexical(&candidate));
+    }
+    roots
+}
+
+/// Manager roots configured in this process's environment, lexical and
+/// canonical forms interleaved per root as upstream `add_linux_root`
+/// adds them, so a symlinked `CARGO_HOME` protects the real tree too.
+/// Non-Linux platforms report none: the rules above describe Linux
+/// package managers, and the scan only asks there.
+///
+/// Only the Linux scan calls this; it stays compiled and tested on other
+/// platforms, hence the `dead_code` allowance.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn linux_extra_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for candidate in linux_extra_candidates(&|name| std::env::var(name).ok()) {
+        push_linux_root(&mut roots, normalize_lexical(&candidate));
+        if let Ok(real) = std::fs::canonicalize(&candidate) {
+            push_linux_root(&mut roots, real);
+        }
+    }
+    roots
+}
+
+/// Manager roots configured in this process's environment. This platform
+/// has no Linux package managers to protect, so it reports none; see the
+/// Linux version for the real rules.
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn linux_extra_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,5 +609,185 @@ mod tests {
         assert_eq!(mark_of("Cargo.toml", false), MARK_CARGO_NON_FILE);
         assert_eq!(mark_of(".git", false), MARK_GIT);
         assert_eq!(mark_of("random.txt", true), 0);
+    }
+
+    #[test]
+    fn linux_cleanup_roots_match_upstream() {
+        // The first upstream linux_cleanup_tests case, verbatim.
+        for path in [
+            "/nix/store",
+            "/var/lib/flatpak",
+            "/var/cache/apt",
+            "/var/cache/pacman/pkg",
+            "/var/cache/dnf",
+            "/var/cache/libdnf5",
+            "/var/cache/zypp/packages",
+        ] {
+            assert_eq!(linux_cleanup(Path::new(path), &[]), Cleanup::Managed, "{path}");
+            let child = format!("{path}/child");
+            assert_eq!(linux_cleanup(Path::new(&child), &[]), Cleanup::Normal, "{child}");
+            let deep = format!("{path}/child/GPUCache");
+            assert_eq!(
+                linux_cleanup_start(Path::new(&deep), &[]),
+                Cleanup::Managed,
+                "{deep}"
+            );
+        }
+        for path in [
+            "/nix/var/nix",
+            "/var/lib/dpkg",
+            "/home/user/.var/app",
+            "/home/user/.cargo/bin",
+        ] {
+            let deep = format!("{path}/child/GPUCache");
+            assert_eq!(
+                linux_cleanup_start(Path::new(&deep), &[]),
+                Cleanup::Protected,
+                "{deep}"
+            );
+        }
+        for path in [
+            "/nix/stores",
+            "/var/cache/apt-backup",
+            "/work/nix/store",
+            "/work/var/lib/flatpak",
+            "/work/flatpak",
+            "/work/registry",
+        ] {
+            assert_eq!(
+                linux_cleanup_start(Path::new(path), &[]),
+                Cleanup::Normal,
+                "{path}"
+            );
+        }
+        let extra = [PathBuf::from("/data/cargo/registry")];
+        assert_eq!(
+            linux_cleanup_start(Path::new("/data/cargo/registry/src"), &extra),
+            Cleanup::Managed
+        );
+        assert_eq!(
+            linux_cleanup_start(Path::new("/data/cargo/registry-old"), &extra),
+            Cleanup::Normal
+        );
+    }
+
+    #[test]
+    fn linux_cleanup_suffixes_need_whole_components() {
+        for path in [
+            "/home/user/.cargo/registry",
+            "/home/user/.cargo/git",
+            "/home/user/.local/share/flatpak",
+            "/home/user/.cache/flatpak",
+            "/.cargo/registry",
+        ] {
+            assert_eq!(linux_cleanup(Path::new(path), &[]), Cleanup::Managed, "{path}");
+        }
+        // No component before the suffix: upstream's leading slash fails.
+        assert_eq!(
+            linux_cleanup(Path::new(".cargo/registry"), &[]),
+            Cleanup::Normal
+        );
+        assert_eq!(
+            linux_cleanup(Path::new("/home/user/.cargo/registry-old"), &[]),
+            Cleanup::Normal
+        );
+        // A protected rule wins over an extra root naming the same path.
+        let extra = [PathBuf::from("/home/user/.cargo/bin")];
+        assert_eq!(
+            linux_cleanup(Path::new("/home/user/.cargo/bin"), &extra),
+            Cleanup::Protected
+        );
+        // `/` itself is never matched, even as an extra root.
+        let extra = [PathBuf::from("/")];
+        assert_eq!(linux_cleanup_start(Path::new("/"), &extra), Cleanup::Normal);
+    }
+
+    fn roots_from(pairs: &[(&str, &str)]) -> Vec<PathBuf> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        linux_extra_roots_from(&move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        })
+    }
+
+    fn paths(list: &[&str]) -> Vec<PathBuf> {
+        list.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn linux_extra_roots_from_environment() {
+        let roots = roots_from(&[
+            ("CARGO_HOME", "/data/cargo"),
+            ("XDG_DATA_HOME", "/data/share"),
+            ("XDG_CACHE_HOME", "/data/cache"),
+            ("FLATPAK_USER_DIR", "/data/flatpak-user"),
+            ("FLATPAK_SYSTEM_DIR", "/var/lib/flatpak"),
+        ]);
+        assert_eq!(
+            roots,
+            paths(&[
+                "/data/cargo/registry",
+                "/data/cargo/git",
+                "/data/share/flatpak",
+                "/data/cache/flatpak",
+                "/data/flatpak-user",
+                "/var/lib/flatpak",
+            ])
+        );
+    }
+
+    #[test]
+    fn linux_extra_roots_ignore_relative_and_empty() {
+        // Relative XDG/Flatpak values are ignored outright; a relative
+        // CARGO_HOME normalizes to a relative root and is dropped.
+        let roots = roots_from(&[
+            ("CARGO_HOME", "relative/cargo"),
+            ("XDG_DATA_HOME", "relative/share"),
+            ("XDG_CACHE_HOME", ""),
+            ("FLATPAK_USER_DIR", "relative/flatpak"),
+            ("FLATPAK_SYSTEM_DIR", ""),
+        ]);
+        assert_eq!(roots, Vec::<PathBuf>::new());
+        assert_eq!(roots_from(&[("CARGO_HOME", "")]), Vec::<PathBuf>::new());
+        assert_eq!(roots_from(&[]), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn linux_extra_roots_normalize_and_dedupe() {
+        let roots = roots_from(&[
+            ("CARGO_HOME", "/data/./cargo/../cargo/"),
+            ("XDG_DATA_HOME", "/data/share"),
+            ("XDG_CACHE_HOME", "/data/cache/../cache"),
+            // Same root the XDG data home already produced.
+            ("FLATPAK_USER_DIR", "/data/share/flatpak"),
+            // `/` is never a root; `..` at the root stays at the root.
+            ("FLATPAK_SYSTEM_DIR", "/"),
+        ]);
+        assert_eq!(
+            roots,
+            paths(&[
+                "/data/cargo/registry",
+                "/data/cargo/git",
+                "/data/share/flatpak",
+                "/data/cache/flatpak",
+            ])
+        );
+        let roots = roots_from(&[("FLATPAK_USER_DIR", "/../opt/flatpak")]);
+        assert_eq!(roots, paths(&["/opt/flatpak"]));
+    }
+
+    #[test]
+    fn linux_extra_roots_platform() {
+        let roots = linux_extra_roots();
+        #[cfg(not(target_os = "linux"))]
+        assert!(roots.is_empty());
+        for root in &roots {
+            assert!(root.is_absolute() && root != Path::new("/"), "{root:?}");
+        }
     }
 }

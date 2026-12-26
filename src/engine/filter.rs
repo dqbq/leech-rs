@@ -12,9 +12,9 @@
 //! - category totals ignore the category mask, so the user can add
 //!   another category after selecting the first.
 //!
-//! Upstream also has a worktrees-only mode (`Filters.trees`) that hides
-//! every non-`Tree` item and vice versa; it is not part of this port
-//! yet, so `Tree` items filter like any other kind.
+//! Worktrees mode (`Filters.trees`) hides every non-`Tree` item and
+//! vice versa, and a worktree nested inside another matched worktree
+//! is covered by it (upstream `Disk.covered`).
 
 use std::path::Path;
 
@@ -44,13 +44,19 @@ pub struct Filter {
     pub categories: u32,
     pub size_idx: usize,
     pub age_idx: usize,
+    /// Worktrees-only mode (upstream `Filters.trees`).
+    pub trees: bool,
 }
 
 impl Filter {
     /// Whether any filter narrows the results (upstream `Filters.active`,
     /// minus the worktrees flag).
     pub fn active(&self) -> bool {
-        self.age_idx != 0 || self.size_idx != 0 || self.categories != 0 || !self.query.is_empty()
+        self.trees
+            || self.age_idx != 0
+            || self.size_idx != 0
+            || self.categories != 0
+            || !self.query.is_empty()
     }
 
     pub fn toggle_kind(&mut self, kind: Kind) {
@@ -73,6 +79,9 @@ impl Filter {
     }
 
     fn matches(&self, item: &Item, scope: &Path, now: u64, ignore_categories: bool) -> bool {
+        if (item.kind == Kind::Tree) != self.trees {
+            return false;
+        }
         if item.bytes == 0 || !item.path.starts_with(scope) {
             return false;
         }
@@ -99,10 +108,22 @@ impl Filter {
     /// The items passing the filter under `scope`, in input order
     /// (upstream keeps the size order `Disk.sort` established).
     pub fn matched_items<'a>(&self, items: &'a [Item], scope: &Path, now: u64) -> Vec<&'a Item> {
-        items
+        let matched: Vec<&Item> = items
             .iter()
             .filter(|item| self.item_matches(item, scope, now))
-            .collect()
+            .collect();
+        if !self.trees {
+            return matched;
+        }
+        // The size order puts a containing worktree ahead of its
+        // children; covered worktrees are not listed twice.
+        let mut kept: Vec<&Item> = Vec::new();
+        for item in matched {
+            if !kept.iter().any(|parent| item.path.starts_with(&parent.path)) {
+                kept.push(item);
+            }
+        }
+        kept
     }
 
     /// Bytes and count per kind index under `scope`, respecting query,
@@ -110,8 +131,20 @@ impl Filter {
     /// `Disk.measure` fills `sums` before applying the mask).
     pub fn category_sums(&self, items: &[Item], scope: &Path, now: u64) -> [(u64, u64); 15] {
         let mut sums = [(0u64, 0u64); 15];
+        let mut counted_trees: Vec<&Path> = Vec::new();
         for item in items {
+            if self.trees
+                && item.kind == Kind::Tree
+                && counted_trees
+                    .iter()
+                    .any(|parent| item.path.starts_with(parent))
+            {
+                continue;
+            }
             if self.matches(item, scope, now, true) {
+                if item.kind == Kind::Tree {
+                    counted_trees.push(&item.path);
+                }
                 let sum = &mut sums[item.kind.index()];
                 sum.0 += item.bytes;
                 sum.1 += 1;
@@ -123,9 +156,9 @@ impl Filter {
     /// Total bytes of matched items at or under `under`, for weighting
     /// tiles when only matches are shown.
     pub fn matched_bytes_under(&self, items: &[Item], scope: &Path, under: &Path, now: u64) -> u64 {
-        items
+        self.matched_items(items, scope, now)
             .iter()
-            .filter(|item| item.path.starts_with(under) && self.item_matches(item, scope, now))
+            .filter(|item| item.path.starts_with(under))
             .map(|item| item.bytes)
             .sum()
     }
@@ -150,6 +183,11 @@ mod tests {
             kind,
             bytes,
             newest: NOW - age_days * SECONDS_PER_DAY,
+            inspect_only: false,
+            configured: false,
+            incomplete: false,
+            contains_managed: false,
+            identity: Default::default(),
         }
     }
 
@@ -285,6 +323,33 @@ mod tests {
             f.matched_bytes_under(&items, &scope(), &scope(), NOW),
             15_000_000
         );
+    }
+
+    #[test]
+    fn trees_mode_hides_bloat_and_covers_nested_worktrees() {
+        let items = vec![
+            item("/home/u/wt", Kind::Tree, 9_000_000, 0),
+            item("/home/u/wt/inner", Kind::Tree, 3_000_000, 0),
+            item("/home/u/other-wt", Kind::Tree, 5_000_000, 0),
+            item("/home/u/app/node_modules", Kind::Node, 7_000_000, 0),
+        ];
+        // Normal mode never shows worktrees.
+        let normal = Filter::default();
+        let matched = normal.matched_items(&items, &scope(), NOW);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].kind, Kind::Node);
+        // Trees mode shows only worktrees, nested one covered.
+        let trees = Filter {
+            trees: true,
+            ..Filter::default()
+        };
+        assert!(trees.active());
+        let matched = trees.matched_items(&items, &scope(), NOW);
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].path, PathBuf::from("/home/u/wt"));
+        let sums = trees.category_sums(&items, &scope(), NOW);
+        assert_eq!(sums[Kind::Tree.index()], (14_000_000, 2));
+        assert_eq!(sums[Kind::Node.index()], (0, 0));
     }
 
     #[test]

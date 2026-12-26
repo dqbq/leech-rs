@@ -85,14 +85,22 @@ fn time_scan(root: &std::path::Path) -> ExitCode {
         count_text(disk.denied),
         size_text(disk.root.bytes),
         size_text(disk.bloat_bytes),
-        count_text(disk.items.len() as u64),
+        count_text(
+            disk.items
+                .iter()
+                .filter(|item| item.kind != engine::classify::Kind::Tree)
+                .count() as u64
+        ),
     );
     out.push_str(&format!(
         "read {} ms, finish {} ms\n",
         read.as_millis(),
         finish_start.elapsed().as_millis()
     ));
-    out.push_str("  0 linked worktrees\n");
+    out.push_str(&format!(
+        "  {} linked worktrees\n",
+        count_text(disk.linked_worktrees)
+    ));
     for kind in kinds_in_order() {
         let sum = disk.sums[kind.index()];
         if sum.count > 0 {

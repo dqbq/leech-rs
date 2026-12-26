@@ -75,10 +75,14 @@ jobs:
           head -c 2000000 /dev/zero > "$sample/app/node_modules/pkg/bundle.js"
           printf '[package]' > "$sample/proj/Cargo.toml"
           head -c 65536 /dev/zero > "$sample/proj/target/build"
+          mkdir -p "$sample/wt"
+          printf 'gitdir: %s/main/.git/worktrees/wt\n' "$sample" > "$sample/wt/.git"
+          head -c 32768 /dev/zero > "$sample/wt/file.bin"
           ./target/release/leech-rs "$sample" --time | tee /tmp/time.txt
           grep -Eq '^[0-9]+ files, [0-9]+ nodes, 0 private,' /tmp/time.txt
           grep -q 'node_modules' /tmp/time.txt
           grep -q 'Rust builds' /tmp/time.txt
+          grep -q '  1 linked worktrees' /tmp/time.txt
           if ./target/release/leech-rs "$sample/does-not-exist" --time; then
             echo "missing root unexpectedly succeeded" >&2
             exit 1

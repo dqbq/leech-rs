@@ -15,7 +15,7 @@ need a real-window verdict on a desktop.
 |---|---|---|---|
 | Scan a path argument | `leech ROOT` | DONE | `main.blood` |
 | Default root | macOS `/` (This Mac), Linux home, Windows profile | PARTIAL — home, else `/` | `main.blood` |
-| `--time` scan summary, no window | files/nodes/private/size/bloat/items, read+finish ms, worktrees, per-kind lines | DONE (worktrees always 0 for now) | `main.blood` |
+| `--time` scan summary, no window | files/nodes/private/size/bloat/items, read+finish ms, worktrees, per-kind lines | DONE — real linked-worktree count | `main.blood` |
 | Missing root error | `leech: ROOT does not exist`, exit 1 | DONE | `main.blood` |
 | File as root | Windows: `leech: ROOT is not a folder`, exit 1; Unix: scan denied/empty, still runs | DONE | `main.blood` |
 | `--render FROM TO …` BGRA frames to stdout | scripted visit recording | MISSING | `shots.blood` |
@@ -35,9 +35,9 @@ need a real-window verdict on a desktop.
 | Node/file counting | nodes = folders + files ≥1,000,000 bytes; files = every non-directory entry; folders contribute 0 bytes | DONE |
 | Parallel scan, live drawing while scanning | batches merge into the map as they arrive | PARTIAL — partial snapshots redraw the map while scanning (engine CI-tested; live feel unverified on a desktop) | `scan.blood`, `flow.blood` |
 | Scan cancellation | menu-bar scan can cancel | PARTIAL — new scan/root change cancels the old walk (engine CI-tested; no cancel button) | `app.blood` |
-| Volume free/total space gauge | whole-drive capacity + available | MISSING | `main.blood` |
-| Linux managed trees (Nix store, cargo registry/git, Flatpak, distro caches) | listed inspect-only, Trash disabled, enclosing caches protected | MISSING | `bloat.blood`, `linux_cleanup_tests.blood` |
-| Cargo `build.target-dir` configured target | identified as Rust build, exact names | MISSING | `cargo_target.blood` |
+| Volume free/total space gauge | whole-drive capacity + available | DONE — statvfs gauge in header + Volumes, mount-id validated navigation | `main.blood` |
+| Linux managed trees (Nix store, cargo registry/git, Flatpak, distro caches) | listed inspect-only, Trash disabled, enclosing caches protected | DONE — managed/protected classification, env-configured roots, canonical root, inspect-only items | `bloat.blood`, `linux_cleanup_tests.blood` |
+| Cargo `build.target-dir` configured target | identified as Rust build, exact names | PARTIAL — declared child/parent target renames a cache-tagged item to Rust; upstream exact-name/Windows handle rules not ported | `cargo_target.blood` |
 | CACHEDIR.TAG validity checks | tag file verified before trusting | DONE — 43-byte signature verified, regular file only | `scan.blood` |
 
 ## Bloat categories
@@ -53,7 +53,7 @@ need a real-window verdict on a desktop.
 | Item age (touched = project or own newest) | age filter + labels | DONE — age filter + inspect/list labels | `disk.blood`, `app.blood` |
 | Item removal at finish (checkout inside a cache, incomplete draining item) | dropped from suggestions; Trash/worktrees exempt | DONE | `disk.blood` |
 | Root-boundary quirk (grandparent unknown below scan root) | location rules fail one level below root (e.g. scanning `~` misses `~/.Trash`) | DONE (same structure) | `disk.blood` |
-| Protected folders (system, standard home folders, app bundles, checkouts, incomplete) | cleanup eligibility rules | MISSING | `bulk.blood`, `disk.blood` |
+| Protected folders (system, standard home folders, app bundles, checkouts, incomplete) | cleanup eligibility rules | PARTIAL — `can_trash` + `personal_name` + identity revalidation; manual selection not yet | `bulk.blood`, `disk.blood` |
 
 ## Map / treemap
 
@@ -102,8 +102,8 @@ need a real-window verdict on a desktop.
 |---|---|---|---|
 | Cleanup list with checkboxes, paging | yes | DONE — sort Largest/Oldest, paging | `bulk.blood`, `look.blood` |
 | Multi-select across pages, combined size | yes | DONE | `bulk.blood` |
-| Review screen, Back to edit, final confirmation | yes | PARTIAL — review screen + Back; no Trash confirmation yet (wave 3) | `bulk.blood` |
-| Move to Trash (per-item success/failure, never empties) | macOS Trash, GIO Trash on Linux, none on Windows | MISSING | `bulk.blood`, `desktop.blood` |
+| Review screen, Back to edit, final confirmation | yes | DONE — review + Back + arm/confirm Trash | `bulk.blood` |
+| Move to Trash (per-item success/failure, never empties) | macOS Trash, GIO Trash on Linux, none on Windows | PARTIAL — `gio trash` / `/usr/bin/trash`, whole-selection revalidation, per-item results; real move unverified on a desktop | `bulk.blood`, `desktop.blood` |
 | Manual selection (⌘-click files/folders, Delete key) | macOS All-files map | MISSING | `bulk.blood` |
 | Cleanup estimate in menu bar | burgundy/red/white meter | MISSING | `desktop.blood` |
 
@@ -111,10 +111,10 @@ need a real-window verdict on a desktop.
 
 | Feature | Upstream | Port | Source |
 |---|---|---|---|
-| Linked worktree detection | `.git` file → gitdir | MISSING (`--time` prints 0) | `worktrees.blood` |
-| Local checks (cached remote info) | branch, dirty, ahead/behind | MISSING | `worktrees.blood` |
+| Linked worktree detection | `.git` file → gitdir | DONE — scan detection, Tree items, trees filter mode, `--time` count | `worktrees.blood` |
+| Local checks (cached remote info) | branch, dirty, ahead/behind | PARTIAL — local check engine + inspect button; real-repo run unverified on a desktop | `worktrees.blood` |
 | Optional GitHub check via `gh` | commit + PR lookup | MISSING | `worktrees.blood` |
-| Inspection only (no fetch/push/remove) | yes | MISSING | README |
+| Inspection only (no fetch/push/remove) | yes | PARTIAL — worktrees review-only, git run with no-lazy-fetch/no hooks; GitHub check still missing | README |
 
 ## Updates and desktop integration
 
@@ -140,4 +140,5 @@ need a real-window verdict on a desktop.
 ## Wave counts
 
 78 rows: wave 1 **26 DONE, 10 PARTIAL, 42 MISSING** → wave 2
-**36 DONE, 14 PARTIAL, 28 MISSING**. Recount when rows move.
+**36 DONE, 14 PARTIAL, 28 MISSING** → wave 3
+**40 DONE, 18 PARTIAL, 20 MISSING**. Recount when rows move.

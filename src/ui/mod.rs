@@ -22,8 +22,10 @@ use crate::engine::filter::{AGE_LABELS, Filter, SIZE_LABELS};
 use crate::engine::format::{age_text, count_text, size_text};
 use crate::engine::inspect::{Inspect, inspect_file, inspect_item, inspect_node, item_title};
 use crate::engine::scan::{Disk, Node, ProgressFn, scan_with};
+use crate::engine::trash::{can_trash, move_selection, trash_block_reason};
 use crate::engine::treemap::{Rect, squarify};
-use crate::volumes::{Volume, list_volumes};
+use crate::engine::worktrees::{Review, SystemGit, review_tree};
+use crate::volumes::{Space, Volume, list_volumes, space_of, validate_mount};
 
 const HEADER_H: f32 = 64.0;
 const TOOLBAR_H: f32 = 104.0;
@@ -80,6 +82,16 @@ pub struct LeechView {
     page: usize,
     show_volumes: bool,
     volumes: Vec<Volume>,
+    /// Free/total of the volume holding the scan root.
+    space: Space,
+    /// Transient status line (trash result, mount error…).
+    note: Option<String>,
+    /// Review screen: first Trash press arms, second moves.
+    armed: bool,
+    busy: bool,
+    /// Last worktree local check, keyed by path.
+    review: Option<(PathBuf, Review)>,
+    checking: bool,
     focus_handle: FocusHandle,
 }
 
@@ -104,6 +116,7 @@ fn button(id: impl Into<ElementId>, label: String, active: bool) -> Stateful<Div
 
 impl LeechView {
     fn new(root_path: PathBuf, cx: &mut Context<Self>) -> Self {
+        let space = space_of(&root_path);
         let mut view = Self {
             root_path,
             disk: None,
@@ -123,6 +136,12 @@ impl LeechView {
             page: 0,
             show_volumes: false,
             volumes: Vec::new(),
+            space,
+            note: None,
+            armed: false,
+            busy: false,
+            review: None,
+            checking: false,
             focus_handle: cx.focus_handle(),
         };
         view.start_scan(cx);
@@ -192,7 +211,11 @@ impl LeechView {
     }
 
     fn set_root(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.space = space_of(&path);
         self.root_path = path;
+        self.note = None;
+        self.armed = false;
+        self.review = None;
         self.stack.clear();
         self.inspect = None;
         self.selection.clear();
@@ -239,6 +262,97 @@ impl LeechView {
         self.matches_only = self.filter.active();
         self.page = 0;
         self.selection.clear();
+        self.armed = false;
+    }
+
+    /// Move the reviewed selection to Trash. The whole selection is
+    /// revalidated before the first move (upstream `move_selection`);
+    /// per-item results land in the footer note, then a rescan.
+    fn move_to_trash(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.scanning {
+            return;
+        }
+        let Some(disk) = self.disk.clone() else {
+            return;
+        };
+        let items: Vec<crate::engine::scan::Item> = self
+            .selection
+            .selected_items(&disk.items)
+            .into_iter()
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        self.busy = true;
+        self.armed = false;
+        self.note = Some("Moving to Trash…".to_string());
+        let root = disk.root.path.clone();
+        cx.spawn(async move |this, cx| {
+            let outcomes = cx
+                .background_spawn(async move {
+                    let refs: Vec<&crate::engine::scan::Item> = items.iter().collect();
+                    let home = crate::platform::home_dir()
+                        .unwrap_or_else(|| PathBuf::from("/nonexistent-home"));
+                    #[cfg(target_os = "linux")]
+                    let extra = crate::engine::classify::linux_extra_roots();
+                    #[cfg(not(target_os = "linux"))]
+                    let extra: Vec<PathBuf> = Vec::new();
+                    move_selection(&refs, &root, &home, &extra, &crate::platform::SystemTrash)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                let moved: u64 = outcomes
+                    .iter()
+                    .filter(|outcome| outcome.result.is_ok())
+                    .map(|outcome| outcome.bytes)
+                    .sum();
+                let failed = outcomes
+                    .iter()
+                    .filter(|outcome| outcome.result.is_err())
+                    .count();
+                this.note = Some(if failed == 0 {
+                    format!("{} moved to Trash.", size_text(moved))
+                } else if moved == 0 {
+                    outcomes
+                        .first()
+                        .and_then(|outcome| outcome.result.as_ref().err().cloned())
+                        .unwrap_or_else(|| "Nothing moved.".to_string())
+                } else {
+                    format!("{} moved · {failed} failed.", size_text(moved))
+                });
+                this.selection.clear();
+                this.view = View::Cleanup;
+                this.space = space_of(&this.root_path);
+                this.start_scan(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Local worktree check (branch/dirty/ahead-behind from cached
+    /// refs; never fetches) for the inspected linked worktree.
+    fn check_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.checking {
+            return;
+        }
+        self.checking = true;
+        let check_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let review = cx
+                .background_spawn(async move { review_tree(&check_path, &SystemGit) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.checking = false;
+                this.review = Some((path, review));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn build_tiles(&mut self, area: Rect) {
@@ -537,7 +651,12 @@ impl Render for LeechView {
                         },
                         size_text(node.bytes),
                         size_text(node.bloat_bytes()),
-                        count_text(disk.items.len() as u64),
+                        count_text(
+                            disk.items
+                                .iter()
+                                .filter(|item| item.kind != Kind::Tree)
+                                .count() as u64
+                        ),
                         count_text(disk.files),
                         age_text(now.saturating_sub(node.modified) / 86_400),
                         if disk.denied > 0 {
@@ -545,7 +664,11 @@ impl Render for LeechView {
                         } else {
                             String::new()
                         },
-                    ),
+                    ) + &if self.space.total > 0 {
+                        format!("  ·  {}", self.space.gauge_text())
+                    } else {
+                        String::new()
+                    },
                     crumbs,
                 )
             }
@@ -601,6 +724,8 @@ impl Render for LeechView {
         let search_label = if self.filter.query.is_empty() {
             if self.search_focused {
                 "|".to_string()
+            } else if self.filter.trees {
+                "Search worktree paths…".to_string()
             } else {
                 "Search path or category…".to_string()
             }
@@ -677,6 +802,38 @@ impl Render for LeechView {
                                 cx.notify();
                             }))
                             .child(search_label),
+                    )
+                    .child(
+                        button(
+                            "mode-cleanup",
+                            "Cleanup".to_string(),
+                            !self.filter.trees,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                if this.filter.trees {
+                                    this.filter.trees = false;
+                                    this.filter_changed();
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    )
+                    .child(
+                        button(
+                            "mode-trees",
+                            "Worktrees".to_string(),
+                            self.filter.trees,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                if !this.filter.trees {
+                                    this.filter.trees = true;
+                                    this.filter_changed();
+                                    cx.notify();
+                                }
+                            },
+                        )),
                     )
                     .child(
                         button(
@@ -765,17 +922,31 @@ impl Render for LeechView {
                 .iter()
                 .enumerate()
                 .map(|(index, volume)| {
-                    let path = volume.path.clone();
-                    button(
-                        ("volume", index),
-                        volume.path.to_string_lossy().into_owned(),
-                        path == self.root_path,
-                    )
-                    .text_sm()
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.set_root(path.clone(), cx);
-                    }))
-                    .into_any_element()
+                    let volume = volume.clone();
+                    let space = space_of(&volume.path);
+                    let label = if space.total > 0 {
+                        format!(
+                            "{} · {}",
+                            volume.path.to_string_lossy(),
+                            space.gauge_text()
+                        )
+                    } else {
+                        volume.path.to_string_lossy().into_owned()
+                    };
+                    let active = volume.path == self.root_path;
+                    button(("volume", index), label, active)
+                        .text_sm()
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            match validate_mount(&volume) {
+                                Ok(path) => this.set_root(path, cx),
+                                Err(problem) => {
+                                    this.note = Some(problem);
+                                    this.show_volumes = false;
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                        .into_any_element()
                 })
                 .collect();
             div()
@@ -814,6 +985,12 @@ impl Render for LeechView {
                                 .text_color(rgb(0xf87171))
                                 .child(inspect.kind_label.clone()),
                         )
+                        .children((!inspect.status.is_empty()).then(|| {
+                            div()
+                                .text_sm()
+                                .text_color(rgb(0xfbbf24))
+                                .child(inspect.status.clone())
+                        }))
                         .child(
                             div()
                                 .text_sm()
@@ -877,6 +1054,53 @@ impl Render for LeechView {
                                         )),
                                 ),
                         )
+                        .children(
+                            (inspect.status.starts_with("Linked worktree")).then(|| {
+                                let check_path = path.clone();
+                                let checking = self.checking;
+                                let review_lines: Vec<AnyElement> = match &self.review {
+                                    Some((reviewed, review)) if *reviewed == path => [
+                                        review.branch.clone(),
+                                        review.local.clone(),
+                                        review.remote.clone(),
+                                        review.pr.clone(),
+                                        review.verdict.clone(),
+                                    ]
+                                    .into_iter()
+                                    .map(|line| {
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(0x94a3b8))
+                                            .child(line)
+                                            .into_any_element()
+                                    })
+                                    .collect(),
+                                    _ => Vec::new(),
+                                };
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        button(
+                                            "inspect-check",
+                                            if checking {
+                                                "Checking…".to_string()
+                                            } else {
+                                                "Check local state".to_string()
+                                            },
+                                            checking,
+                                        )
+                                        .on_click(cx.listener(
+                                            move |this, _event, _window, cx| {
+                                                this.check_worktree(check_path.clone(), cx);
+                                            },
+                                        )),
+                                    )
+                                    .children(review_lines)
+                                    .into_any_element()
+                            }),
+                        )
                         .into_any_element()
                 });
                 div()
@@ -937,6 +1161,12 @@ impl Render for LeechView {
                     .map(|(index, item)| {
                         let path = item.path.clone();
                         let checked = self.selection.contains(&item.path);
+                        let root_path = disk
+                            .as_ref()
+                            .map(|disk| disk.root.path.clone())
+                            .unwrap_or_default();
+                        let eligible = can_trash(item, &root_path);
+                        let block_reason = trash_block_reason(item, &root_path);
                         let title = disk
                             .as_ref()
                             .map(|disk| item_title(item, &disk.root.path))
@@ -952,12 +1182,19 @@ impl Render for LeechView {
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(0x1e293b)))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
-                                if this.view == View::Cleanup {
+                                if this.view == View::Cleanup && eligible {
                                     this.selection.toggle(&path);
+                                    this.armed = false;
                                     cx.notify();
                                 }
                             }))
-                            .child(div().child(if checked { "☑" } else { "☐" }))
+                            .child(div().child(if !eligible {
+                                "—"
+                            } else if checked {
+                                "☑"
+                            } else {
+                                "☐"
+                            }))
                             .child(
                                 div()
                                     .flex_1()
@@ -978,7 +1215,10 @@ impl Render for LeechView {
                                 div()
                                     .text_sm()
                                     .text_color(rgb(0xf87171))
-                                    .child(item.kind.label()),
+                                    .child(match block_reason {
+                                        Some(reason) => reason.to_string(),
+                                        None => item.kind.label().to_string(),
+                                    }),
                             )
                             .child(div().child(size_text(item.bytes)))
                             .child(
@@ -1004,6 +1244,8 @@ impl Render for LeechView {
                             .py_2()
                             .child(div().text_lg().child(if reviewing {
                                 "Review cleanup"
+                            } else if self.filter.trees {
+                                "Git worktrees"
                             } else {
                                 "Cleanup"
                             }))
@@ -1053,14 +1295,39 @@ impl Render for LeechView {
                                     }),
                                 )
                             }))
-                            .child(if reviewing {
-                                button("cleanup-back", "Back".to_string(), false)
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                            .children(reviewing.then(|| {
+                                button("cleanup-back", "Back".to_string(), false).on_click(
+                                    cx.listener(|this, _event, _window, cx| {
                                         this.view = View::Cleanup;
+                                        this.armed = false;
                                         cx.notify();
-                                    }))
-                                    .into_any_element()
-                            } else {
+                                    }),
+                                )
+                            }))
+                            .children(reviewing.then(|| {
+                                let label = if self.busy {
+                                    "Moving…".to_string()
+                                } else if self.armed {
+                                    format!(
+                                        "Confirm move {} · {}",
+                                        count_text(self.selection.len() as u64),
+                                        size_text(selected_bytes)
+                                    )
+                                } else {
+                                    "Move to Trash".to_string()
+                                };
+                                button("cleanup-trash", label, self.armed).on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        if this.armed {
+                                            this.move_to_trash(cx);
+                                        } else if !this.selection.is_empty() && !this.busy {
+                                            this.armed = true;
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                            }))
+                            .children((!reviewing).then(|| {
                                 button(
                                     "cleanup-review",
                                     "Review".to_string(),
@@ -1069,22 +1336,24 @@ impl Render for LeechView {
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     if !this.selection.is_empty() {
                                         this.view = View::Review;
+                                        this.armed = false;
                                         cx.notify();
                                     }
                                 }))
-                                .into_any_element()
-                            }),
-                    )
+                            })),
                     .children(reviewing.then(|| {
                         div()
                             .px_4()
                             .py_1()
                             .text_sm()
                             .text_color(rgb(0x94a3b8))
-                            .child(
+                            .child(if self.armed {
+                                "Press Confirm to move these folders to the Trash. \
+                                 Nothing is emptied; you can restore them from Trash."
+                            } else {
                                 "Check all paths. Folders include all contents. \
-                                 Moving to Trash arrives in wave 3 — nothing is deleted here.",
-                            )
+                                 Every path is revalidated before anything moves."
+                            })
                     }))
                     .child(
                         div()
@@ -1099,6 +1368,8 @@ impl Render for LeechView {
                                         .text_color(rgb(0x64748b))
                                         .child(if reviewing {
                                             "Nothing selected"
+                                        } else if self.filter.trees {
+                                            "No linked worktrees match in this folder"
                                         } else {
                                             "No cleanup candidates match in this folder"
                                         })
@@ -1112,8 +1383,17 @@ impl Render for LeechView {
             }
         };
 
-        let footer = self.hover.clone().unwrap_or_else(|| match &disk {
-            Some(disk) => match disk.items.first() {
+        let footer = self
+            .note
+            .clone()
+            .or_else(|| self.hover.clone())
+            .unwrap_or_else(|| match &disk {
+            Some(disk) => match disk
+                .items
+                .iter()
+                .find(|item| item.kind != Kind::Tree)
+                .or_else(|| disk.items.first())
+            {
                 Some(item) => {
                     let inspect = inspect_item(item, &disk.root.path, now);
                     format!(
