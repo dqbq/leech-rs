@@ -1,0 +1,143 @@
+# Parity matrix — Leech Rust/GPUI port vs upstream
+
+Reference: [cyriltovena/leech](https://github.com/cyriltovena/leech)
+v0.1.10, commit `83f8949` (Blood). Port: this repo, Rust + GPUI 0.3.0.
+
+Status meanings: **DONE** = implemented and CI-proven in the port;
+**PARTIAL** = a real subset works, named limits remain;
+**MISSING** = not started. This matrix is the contract for later waves;
+a row only moves to DONE with CI evidence, and the GUI rows additionally
+need a real-window verdict on a desktop.
+
+## CLI
+
+| Feature | Upstream | Port | Source |
+|---|---|---|---|
+| Scan a path argument | `leech ROOT` | DONE | `main.blood` |
+| Default root | macOS `/` (This Mac), Linux home, Windows profile | PARTIAL — home, else `/` | `main.blood` |
+| `--time` scan summary, no window | files/nodes/private/size/bloat/items, read+finish ms, worktrees, per-kind lines | DONE (worktrees always 0 for now) | `main.blood` |
+| Missing root error | `leech: ROOT does not exist`, exit 1 | DONE | `main.blood` |
+| File as root | Windows: `leech: ROOT is not a folder`, exit 1; Unix: scan denied/empty, still runs | DONE | `main.blood` |
+| `--render FROM TO …` BGRA frames to stdout | scripted visit recording | MISSING | `shots.blood` |
+| `--link-app` / `--unlink-app` / `--menu-bar` | macOS packaging helpers | MISSING | `main.blood`, `desktop.blood` |
+| `--help` | — | DONE (port addition) | — |
+
+## Scanning semantics
+
+| Feature | Upstream | Port | Source |
+|---|---|---|---|
+| Allocated-block sizes (Linux/macOS) | `st_blocks * 512` | DONE | `scan.blood` |
+| Logical sizes on Windows | file lengths, with disclaimer line | MISSING (no Windows build) | `windows.blood` |
+| Mounted subdirectories skipped | statx mount-root + device change | PARTIAL — device change only, no statx bind-mount check | `scan.blood` |
+| Directory symlinks not followed | yes | DONE | `scan.blood` |
+| Hard links / clones counted once | shared inode/clone-id dedupe | PARTIAL — hard links deduped, APFS clones not | `scan.blood`, `disk.blood` |
+| Unreadable folders | counted "private", ancestors incomplete | DONE | `scan.blood`, `disk.blood` |
+| Node/file counting | nodes = folders + files ≥1,000,000 bytes; files = every non-directory entry; folders contribute 0 bytes | DONE |
+| Parallel scan, live drawing while scanning | batches merge into the map as they arrive | PARTIAL — parallel scan, map appears when done | `scan.blood`, `flow.blood` |
+| Scan cancellation | menu-bar scan can cancel | MISSING | `app.blood` |
+| Volume free/total space gauge | whole-drive capacity + available | MISSING | `main.blood` |
+| Linux managed trees (Nix store, cargo registry/git, Flatpak, distro caches) | listed inspect-only, Trash disabled, enclosing caches protected | MISSING | `bloat.blood`, `linux_cleanup_tests.blood` |
+| Cargo `build.target-dir` configured target | identified as Rust build, exact names | MISSING | `cargo_target.blood` |
+| CACHEDIR.TAG validity checks | tag file verified before trusting | PARTIAL — tag presence only | `scan.blood` |
+
+## Bloat categories
+
+| Feature | Upstream | Port | Source |
+|---|---|---|---|
+| 15 kinds with labels + remedies | node_modules, Rust/Web/Java/Flutter/CMake builds, Python envs, Go caches, Terraform, package downloads, Xcode, AI models, app caches, Trash, worktrees | DONE (labels/remedies in engine; remedy not shown in UI yet) | `bloat.blood` |
+| Marker-based rules (`package.json`, `Cargo.toml`, `pyvenv.cfg`, `pubspec.yaml`, Gradle/Maven/Podfile, `CMakeCache.txt`) | exact rule table | DONE | `bloat.blood` |
+| Project-context gating (hidden/Library/app bundles) | `holds_projects` propagation | DONE | `bloat.blood` |
+| Git checkout / bare repo never bloat | yes | DONE | `disk.blood` |
+| Nested bloat counted once (topmost item) | yes | DONE | `disk.blood` |
+| Per-kind byte/count sums, largest first | yes | DONE | `disk.blood` |
+| Item age (touched = project or own newest) | age filter + labels | PARTIAL — newest tracked, no age UI/filter | `disk.blood`, `app.blood` |
+| Item removal at finish (checkout inside a cache, incomplete draining item) | dropped from suggestions; Trash/worktrees exempt | DONE | `disk.blood` |
+| Root-boundary quirk (grandparent unknown below scan root) | location rules fail one level below root (e.g. scanning `~` misses `~/.Trash`) | DONE (same structure) | `disk.blood` |
+| Protected folders (system, standard home folders, app bundles, checkouts, incomplete) | cleanup eligibility rules | MISSING | `bulk.blood`, `disk.blood` |
+
+## Map / treemap
+
+| Feature | Upstream | Port | Source |
+|---|---|---|---|
+| Squarified treemap, area ∝ size | yes | DONE | `map.blood` |
+| Cell inclusion (≤160 parts, ≥70 sq pt, `small files` rest cell) | yes | DONE | `map.blood` |
+| Nested frames, single-child chain collapse | titled folder frames inside tiles | MISSING — one level per screen | `map.blood` |
+| Tile labels (name + size) | yes | DONE (large tiles only) | `look.blood` |
+| Bloat tiles red | yes | DONE | `look.blood` |
+| File-extension glass colors | video plum, image rose, audio violet, archive amber, document taupe | DONE (flat colors) | `look.blood`, README |
+| Liquid/glass material tiles | Metal (macOS), Vulkan (Linux), D3D12 (Windows), flat fallback | MISSING — flat tiles only | `liquid.blood`, `direct3d.blood` |
+| Hover: footer path+size, vein lighting | yes | PARTIAL — click selects file, no hover | `app.blood`, `look.blood` |
+| Click folder title to inspect, double-click to enter | yes | PARTIAL — single click enters | `app.blood` |
+| Escape clears selection / goes up | yes | DONE (Esc/Backspace go up) | `app.blood` |
+| Breadcrumb / This Mac root reset | yes | PARTIAL — breadcrumb text, no click-to-jump | `app.blood` |
+| Rescan (⌘R) | yes | DONE (Ctrl+R + button) | `app.blood` |
+| Folder picker (Ctrl+O, Zenity on Linux) | yes | MISSING | `desktop.blood` |
+| Home / Volumes / This PC drive picker | yes | MISSING | `app.blood`, `desktop.blood` |
+| Drag a folder onto the app | Windows/macOS | MISSING | `main.blood` |
+| 3D view (layered cutaway, drag to turn, per-layer scale) | yes | MISSING | `liquid.blood`, `map.blood` |
+| Live scan animation / flow | tiles grow as batches arrive | MISSING | `flow.blood` |
+
+## Search and filters
+
+| Feature | Upstream | Port | Source |
+|---|---|---|---|
+| Search by path or category | yes | MISSING | `app.blood` |
+| Category filters | yes | MISSING | `app.blood` |
+| Size and age filters | yes | MISSING | `app.blood` |
+| Matches only (map resizes to results) | yes | MISSING | `app.blood` |
+
+## Inspect and actions
+
+| Feature | Upstream | Port | Source |
+|---|---|---|
+| Inspector sidebar (path, size, category, remedy, age) | yes | MISSING (footer line only) | `look.blood` |
+| Open in file manager (⌘O) | Finder/Explorer/xdg-open | MISSING | `desktop.blood` |
+| Reveal / Show parent | select in parent folder | MISSING | `desktop.blood` |
+| Copy Path (⌥⌘C) | yes | MISSING | `app.blood` |
+| Context menu | macOS right-click | MISSING | `app.blood` |
+
+## Cleanup
+
+| Feature | Upstream | Port | Source |
+|---|---|---|---|
+| Cleanup list with checkboxes, paging | yes | MISSING | `bulk.blood`, `look.blood` |
+| Multi-select across pages, combined size | yes | MISSING | `bulk.blood` |
+| Review screen, Back to edit, final confirmation | yes | MISSING | `bulk.blood` |
+| Move to Trash (per-item success/failure, never empties) | macOS Trash, GIO Trash on Linux, none on Windows | MISSING | `bulk.blood`, `desktop.blood` |
+| Manual selection (⌘-click files/folders, Delete key) | macOS All-files map | MISSING | `bulk.blood` |
+| Cleanup estimate in menu bar | burgundy/red/white meter | MISSING | `desktop.blood` |
+
+## Git worktrees
+
+| Feature | Upstream | Port | Source |
+|---|---|---|---|
+| Linked worktree detection | `.git` file → gitdir | MISSING (`--time` prints 0) | `worktrees.blood` |
+| Local checks (cached remote info) | branch, dirty, ahead/behind | MISSING | `worktrees.blood` |
+| Optional GitHub check via `gh` | commit + PR lookup | MISSING | `worktrees.blood` |
+| Inspection only (no fetch/push/remove) | yes | MISSING | README |
+
+## Updates and desktop integration
+
+| Feature | Upstream | Port | Source |
+|---|---|---|---|
+| Check for Updates panel (GitHub release + notes) | macOS, via Transfusion | MISSING | `updates.blood` |
+| Homebrew-verified Install Update | formula/cask match checks | MISSING | `updates.blood` |
+| Automatic updates when idle, restart flow | yes | MISSING | `updates.blood` |
+| Menu bar helper (free space, scan now, estimate, start at login) | macOS | MISSING | `desktop.blood` |
+| App bundle / Homebrew formula + cask | macOS | MISSING | `scripts/package-macos.sh` |
+| Single-file Linux binary release | fork PR cyriltovena/leech#52 | MISSING (port has no release workflow yet) | — |
+| Windows preview build | Blood IR + PowerShell link | MISSING (no Windows CI) | `windows.blood`, `direct3d.blood` |
+
+## Platform / build
+
+| Feature | Upstream | Port | Source |
+|---|---|---|---|
+| Linux build + test in CI | Nix flake | DONE (cargo, ubuntu-24.04) | `flake.nix` |
+| macOS build + test in CI | Xcode/Metal | DONE (cargo, runtime_shaders) — window unverified | `package.blood` |
+| Windows build in CI | windows-2025 job | MISSING | `.github/workflows/windows.yml` |
+| Test suite | `blood test` (1,761-line suite + desktop/Linux suites) | PARTIAL — engine unit tests for scan/classify/treemap/format | `leech_tests.blood` |
+
+## Wave 1 count
+
+78 rows: **26 DONE, 10 PARTIAL, 42 MISSING** at wave 1.
+Recount when rows move.

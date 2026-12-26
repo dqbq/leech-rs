@@ -1,0 +1,75 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (fmt, clippy, test, build, smoke)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install GPUI Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libvulkan1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --all-targets
+      - name: Build release
+        run: cargo build --release
+      - name: CLI smoke (--time, missing root)
+        run: |
+          set -eu
+          sample="$(mktemp -d)"
+          mkdir -p "$sample/app/node_modules/pkg" "$sample/proj/target"
+          printf '{}' > "$sample/app/package.json"
+          head -c 2000000 /dev/zero > "$sample/app/node_modules/pkg/bundle.js"
+          printf '[package]' > "$sample/proj/Cargo.toml"
+          head -c 65536 /dev/zero > "$sample/proj/target/build"
+          ./target/release/leech-rs "$sample" --time | tee /tmp/time.txt
+          grep -Eq '^[0-9]+ files, [0-9]+ nodes, 0 private,' /tmp/time.txt
+          grep -q 'node_modules' /tmp/time.txt
+          grep -q 'Rust builds' /tmp/time.txt
+          if ./target/release/leech-rs "$sample/does-not-exist" --time; then
+            echo "missing root unexpectedly succeeded" >&2
+            exit 1
+          fi
+
+  macos:
+    name: macOS (clippy, test, build)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --all-targets
+      - name: Build release
+        run: cargo build --release
