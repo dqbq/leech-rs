@@ -984,20 +984,17 @@ impl Updater {
                 Status::Available if inner.pending_automatic_install => {
                     if policy.busy {
                         inner.snapshot.action = Action::Defer;
-                    } else if {
+                    } else {
                         // Busy polls overwrote the provider action
                         // with Defer; restore it before the
                         // installable pairing check.
                         inner.snapshot.action = inner.provider_action();
-                        installable(&inner.snapshot)
-                    } {
                         inner.pending_automatic_install = false;
-                        inner.snapshot.status = Status::Installing;
-                        inner.snapshot.action = Action::None;
-                        inner.snapshot.progress = None;
-                    } else {
-                        inner.pending_automatic_install = false;
-                        inner.snapshot.action = inner.provider_action();
+                        if installable(&inner.snapshot) {
+                            inner.snapshot.status = Status::Installing;
+                            inner.snapshot.action = Action::None;
+                            inner.snapshot.progress = None;
+                        }
                     }
                 }
                 _ => {}
