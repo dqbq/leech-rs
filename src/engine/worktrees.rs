@@ -776,15 +776,22 @@ mod tests {
         let folder = root.join("wt");
         fs::create_dir_all(&folder).unwrap();
 
-        fs::write(
-            folder.join(".git"),
-            "gitdir: /home/u/repo/.git/worktrees/feature\n",
-        )
-        .unwrap();
-        assert_eq!(
-            linked_gitdir(&folder),
-            Some(PathBuf::from("/home/u/repo/.git/worktrees/feature"))
+        // An absolute gitdir is returned as written. On Windows a
+        // leading-slash path is only root-relative (no drive), so
+        // `is_absolute` is false and joining would graft it onto
+        // the folder's drive; git writes a drive letter there.
+        #[cfg(windows)]
+        let (content, expected) = (
+            "gitdir: C:/home/u/repo/.git/worktrees/feature\n",
+            PathBuf::from("C:/home/u/repo/.git/worktrees/feature"),
         );
+        #[cfg(not(windows))]
+        let (content, expected) = (
+            "gitdir: /home/u/repo/.git/worktrees/feature\n",
+            PathBuf::from("/home/u/repo/.git/worktrees/feature"),
+        );
+        fs::write(folder.join(".git"), content).unwrap();
+        assert_eq!(linked_gitdir(&folder), Some(expected));
 
         // Relative gitdirs resolve against the folder.
         fs::write(

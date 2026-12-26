@@ -11,9 +11,19 @@ This is a Rust port of [cyriltovena/leech](https://github.com/cyriltovena/leech)
 
 ## Status
 
-Wave 5 — **not parity yet** (45 DONE / 29 PARTIAL / 4 MISSING of 78
+Wave 5 — **not parity yet** (45 DONE / 36 PARTIAL / 4 MISSING of 85
 rows; the missing four are the macOS menu-bar helper, `--link-app`,
-Homebrew-verified update install, and automatic idle updates). What works:
+Homebrew-verified update install, and automatic idle updates). The
+last seven rows are visual fidelity, added when it became clear the
+earlier counts measured behaviour, not look: the window now follows
+the upstream near-black/bone/blood layout (drop logo, serif
+wordmark/total, search pill, 340pt sidebar with drop gauge, tube,
+segmented filters, category bars and bulk checklist, marble-vein
+tiles, 3D slabs with vein tube and LEVEL labels, review panel), but
+every visual row is PARTIAL until a human compares the CI
+`visual-proof` artifact and a real window against the upstream
+screenshots. Serif is the system face by name (New York / Georgia /
+DejaVu Serif); no font is embedded. What works:
 
 - Parallel scan with upstream semantics: allocated blocks, mounted
   subdirectories skipped (device change + `statx` mount-root, so bind
@@ -30,19 +40,20 @@ Homebrew-verified update install, and automatic idle updates). What works:
   hover footer, Esc/Backspace or **Up** to go back, Ctrl+R /
   **Rescan**, Cancel while scanning, drag a folder onto the window
   to rescan it. Tiles fade/glide in as scan batches arrive.
-- **Flat | Liquid | 3D** material toggle. Liquid is a glass
-  approximation (gradient glass, wavy liquid surface, skin strip,
-  depth shading) — GPUI 0.3.0 exposes no custom shaders, so there
-  are no noise veins/caustics and it is not pixel-identical to
-  upstream's Metal/Vulkan/D3D shader. 3D is a layered cutaway with
-  drag-to-turn and a 0.82s spread animation, without upstream's
-  animated stream shading.
+- **Flat | 3D** toggle; the flat map is the liquid marble
+  material (seeded procedural vein web, wavy surface, skin strip,
+  glow rim, hero labels). GPUI 0.3.0 exposes no custom shaders, so
+  the marble is a CPU/canvas approximation, not pixel-identical to
+  upstream's Metal/Vulkan/D3D shader. 3D is a three-slab cutaway
+  with drag-to-turn, vein tube, LEVEL labels and label chips,
+  without upstream's animated stream shading or Replay/Pause.
 - Search + filters scoped to the current folder: AND terms over path
   and category, category multi-select, minimum size, unchanged-for
   age, Matches-only map resizing, Reset.
-- Inspector sidebar (title, category, path, size, age, remedy) with
-  Open / Reveal / Copy Path; folder picker (Ctrl+O, Zenity on Linux),
-  Home and Volumes.
+- Sidebar panel with totals, drop gauge, estimate tube, category
+  bars and bulk checklist; inspect card (title, category, path,
+  serif size, age, remedy) with Open / Reveal / Copy Path; folder
+  picker (Ctrl+O, Zenity on Linux), Home and Volumes.
 - Cleanup list with sort, paging, multi-select across pages, a review
   screen with arm/confirm, and **Move to Trash** (`gio trash` on
   Linux, `/usr/bin/trash` on macOS): the whole selection is
@@ -69,6 +80,9 @@ Homebrew-verified update install, and automatic idle updates). What works:
   navigation validates the kernel mount id on Linux.
 - `leech-rs ROOT --time` prints scan statistics without a window, in the
   upstream output shape.
+- `leech-rs ROOT --shot OUT.png [flat|3d]` writes a 1440x900 PNG
+  of the full window layout without opening a window (CI uploads it
+  as the `visual-proof` artifact; shot text is a stroke font).
 - `leech-rs ROOT --render FROM TO [SPEED [EVERY [MODE]]]` writes
   2880×1800 BGRA frames to stdout at 60 fps (CPU rasterizer, no
   window/GPU), e.g. piped to `ffmpeg -f rawvideo -pix_fmt bgra

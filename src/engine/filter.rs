@@ -116,12 +116,18 @@ impl Filter {
         // (a managed tree, possibly outside the root's naming) keeps
         // its full path. An item not under the root at all also
         // falls back to the full path rather than matching nothing.
+        // `Disk.below` keeps the leading slash (`/dev/app/...`), so
+        // the stripped path gets it back: searching `/dev` matches,
+        // searching `/home` (a root component) does not.
         let shown = if item.inspect_only {
-            item.path.as_path()
+            item.path.display().to_string()
         } else {
-            item.path.strip_prefix(root).unwrap_or(&item.path)
+            match item.path.strip_prefix(root) {
+                Ok(below) => format!("/{}", below.display()),
+                Err(_) => item.path.display().to_string(),
+            }
         };
-        let haystack = format!("{} {}", shown.display(), item.kind.label()).to_lowercase();
+        let haystack = format!("{} {}", shown, item.kind.label()).to_lowercase();
         query.split_whitespace().all(|term| haystack.contains(term))
     }
 
@@ -266,8 +272,15 @@ mod tests {
         assert!(f.item_matches(&it, &dev, &scope(), NOW));
         f.query = "home".to_string();
         assert!(!f.item_matches(&it, &dev, &scope(), NOW));
-        f.query = "u dev".to_string();
+        // Terms are substrings upstream (`path.contains(term)` in
+        // `disk.blood`), so a bare "u" would match inside
+        // "node_modules"; the root component as a path segment,
+        // "/u", is what must not match below the root.
+        f.query = "/u dev".to_string();
         assert!(!f.item_matches(&it, &dev, &scope(), NOW));
+        // The leading slash of `Disk.below` is searchable.
+        f.query = "/dev app".to_string();
+        assert!(f.item_matches(&it, &dev, &scope(), NOW));
         // Inspect-only items search the full path, as upstream.
         let mut managed = it.clone();
         managed.inspect_only = true;

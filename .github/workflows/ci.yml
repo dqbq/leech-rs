@@ -94,6 +94,86 @@ jobs:
             echo "missing root unexpectedly succeeded" >&2
             exit 1
           fi
+      # Visual proof: a fixture shaped like the upstream reference
+      # screenshot (Studio/Projects/Pictures/Movies/Archive/Music/
+      # Docs, same MB proportions), rendered headless at 1440x900
+      # flat + 3D. The artifact holds only our shots + a README;
+      # the upstream screenshot is never committed or uploaded.
+      - name: Visual proof (--shot flat + 3D)
+        run: |
+          set -eu
+          studio="$RUNNER_TEMP/visual/Studio"
+          mk() {
+            mkdir -p "$(dirname "$1")"
+            fallocate -l "$2" "$1" 2>/dev/null || head -c "$2" /dev/zero > "$1"
+          }
+          mkdir -p "$studio/Projects/Orchard" "$studio/Projects/Beacon" "$studio/Projects/Lantern"
+          printf '{}' > "$studio/Projects/Orchard/package.json"
+          printf '[package]' > "$studio/Projects/Beacon/Cargo.toml"
+          printf '{}' > "$studio/Projects/Lantern/package.json"
+          mk "$studio/Projects/Orchard/node_modules/pkg/bundle.js" 34000000
+          mk "$studio/Projects/Orchard/source.zip" 9000000
+          mk "$studio/Projects/Beacon/target/build" 9000000
+          mk "$studio/Projects/Beacon/src.zip" 5000000
+          mk "$studio/Projects/Lantern/design.psd" 7000000
+          mk "$studio/Projects/Lantern/.next/build.js" 5000000
+          mk "$studio/Pictures/2024/3.raw" 4000000
+          mk "$studio/Pictures/2024/7.raw" 4000000
+          mk "$studio/Pictures/2024/2.raw" 3000000
+          mk "$studio/Pictures/2024/9.raw" 2000000
+          mk "$studio/Pictures/2024/1.raw" 2000000
+          mk "$studio/Pictures/2024/6.raw" 3000000
+          mk "$studio/Pictures/2024/5.raw" 2000000
+          mk "$studio/Pictures/2024/8.raw" 1000000
+          mk "$studio/Pictures/2024/4.raw" 1000000
+          mk "$studio/Pictures/2025/8.raw" 3000000
+          mk "$studio/Pictures/2025/2.raw" 3000000
+          mk "$studio/Pictures/2025/5.raw" 3000000
+          mk "$studio/Pictures/2025/1.raw" 2000000
+          mk "$studio/Pictures/2025/4.raw" 2000000
+          mk "$studio/Pictures/2025/9.raw" 1000000
+          mk "$studio/Pictures/2025/7.raw" 2000000
+          mk "$studio/Pictures/2025/3.raw" 1000000
+          mk "$studio/Pictures/2025/6.raw" 1000000
+          mk "$studio/Movies/Field.mov" 25000000
+          mk "$studio/Movies/Trailer.mov" 17000000
+          mk "$studio/Movies/Raw/a.mov" 6000000
+          mk "$studio/Movies/Raw/b.mov" 4000000
+          mk "$studio/Movies/Waves.mov" 9000000
+          mk "$studio/Archive/Type.zip" 9000000
+          mk "$studio/Archive/Blender.dmg" 7000000
+          mk "$studio/Archive/Old" 5000000
+          mk "$studio/Music/Foley.wav" 8000000
+          mk "$studio/Music/Rain.wav" 4000000
+          mk "$studio/Docs/Guides.zip" 5000000
+          mk "$studio/Docs/Notes.zip" 3000000
+          mkdir -p visual-proof
+          ./target/release/leech-rs "$studio" --shot visual-proof/shot-flat.png flat
+          ./target/release/leech-rs "$studio" --shot visual-proof/shot-3d.png 3d
+          for shot in visual-proof/shot-flat.png visual-proof/shot-3d.png; do
+            test "$(stat -c%s "$shot")" -gt 100000
+            test "$(head -c 8 "$shot" | od -An -tx1 | tr -d ' \n')" = "89504e470d0a1a0a"
+          done
+          cat > visual-proof/README.txt <<'EOF'
+          Leech-rs visual proof, rendered headless by --shot at 1440x900
+          from a fixture shaped like the upstream reference screenshot
+          (Studio: Projects/Orchard node_modules 34 MB, Pictures raw,
+          Movies mov, Archive zip, Music wav, Docs).
+          shot-flat.png: flat marble map + sidebar.
+          shot-3d.png: 3D cutaway + largest-files sidebar.
+          Compare visually against upstream docs/treemap.jpg and
+          docs/leech.png (not included; upstream files stay upstream).
+          Known gaps: stroke-font text in the shot (window uses system
+          serif/sans), marble veins are procedural approximation, no
+          shader caustics. See docs/PARITY.md Visual fidelity.
+          EOF
+          ls -l visual-proof
+      - name: Upload visual proof
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-proof
+          path: visual-proof/
+          if-no-files-found: error
 
   macos:
     name: macOS (clippy, test, build)

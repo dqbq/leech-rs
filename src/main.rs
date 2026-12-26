@@ -36,7 +36,8 @@ use std::time::{Duration, Instant};
 
 use engine::format::{count_text, size_text};
 use engine::render::{
-    FrameSpec, cell_count_mode, parse_render_mode, playback_progress, render_at_mode,
+    FrameSpec, cell_count_mode, encode_png, parse_render_mode, playback_progress, render_at_mode,
+    render_shot,
 };
 use engine::scan::{kinds_in_order, scan};
 
@@ -58,9 +59,12 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("Usage: leech-rs [ROOT] [--time]");
         println!("       leech-rs ROOT --render FROM TO [SPEED [EVERY [MODE]]]");
+        println!("       leech-rs ROOT --shot OUT.png [flat|3d]");
         println!();
         println!("Scan ROOT (default: your home directory) and show what is");
         println!("taking space. --time prints scan statistics, no window.");
+        println!("--shot writes a 1440x900 PNG of the full window layout");
+        println!("(header, sidebar, marble tiles) without opening a window;");
         println!("--render writes 2880x1800 BGRA treemap frames to stdout");
         println!("between FROM and TO seconds on a 60 fps clock, for piping");
         println!("to ffmpeg. SPEED plays the scan faster than real time,");
@@ -80,8 +84,14 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    let time_mode = render_args.is_none() && args.iter().any(|a| a == "--time");
-    let root_arg = if render_args.is_some() {
+    let shot_args: Option<&[String]> = if args.len() > 1 && args[1] == "--shot" {
+        Some(&args[2..])
+    } else {
+        None
+    };
+    let time_mode =
+        render_args.is_none() && shot_args.is_none() && args.iter().any(|a| a == "--time");
+    let root_arg = if render_args.is_some() || shot_args.is_some() {
         args.first()
     } else {
         args.iter().find(|a| !a.starts_with("--"))
@@ -125,6 +135,9 @@ fn main() -> ExitCode {
     if let Some(render_args) = render_args {
         return render_scan(&root, render_args);
     }
+    if let Some(shot_args) = shot_args {
+        return shot_scan(&root, shot_args);
+    }
     if time_mode {
         return time_scan(&root);
     }
@@ -166,14 +179,24 @@ fn default_root() -> PathBuf {
 #[cfg(any(windows, test))]
 fn normalize_root(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
+    // Rooted is tracked separately from `is_absolute`: on Windows
+    // a root-relative path (`\etc`) has a root but no drive
+    // prefix, so `is_absolute` is false, yet a `..` there still
+    // stays at the root instead of being kept like a relative
+    // path's leading `..`.
+    let mut rooted = false;
     for component in path.components() {
         match component {
-            Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
+            Component::Prefix(_) => out.push(component.as_os_str()),
+            Component::RootDir => {
+                rooted = true;
+                out.push(component.as_os_str());
+            }
             Component::CurDir => {}
             Component::ParentDir => {
                 if matches!(out.components().next_back(), Some(Component::Normal(_))) {
                     out.pop();
-                } else if !out.is_absolute() {
+                } else if !rooted {
                     out.push("..");
                 }
             }
@@ -275,6 +298,36 @@ fn render_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
 fn fixed1(value: f64) -> String {
     let scaled = (value * 10.0 + 0.5) as u64;
     format!("{}.{}", scaled / 10, scaled % 10)
+}
+
+/// `--shot OUT.png [flat|3d]`: scan once, write the full-window
+/// 1440x900 proof PNG (see `engine::render::render_shot`). Exit 2
+/// without an output path, 5 when writing fails.
+fn shot_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
+    let Some(out) = args.first() else {
+        eprintln!("usage: leech ROOT --shot OUT.png [flat|3d]");
+        return ExitCode::from(2);
+    };
+    let three_d = matches!(args.get(1).map(String::as_str), Some("3d" | "three-d"));
+    let scan_start = Instant::now();
+    let disk = scan(root);
+    let scan_seconds = scan_start.elapsed().as_secs_f64();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (width, height, pixels) = render_shot(&disk, three_d, now, scan_seconds);
+    let png = encode_png(width, height, &pixels);
+    match std::fs::write(out, &png) {
+        Ok(()) => {
+            eprintln!("wrote {out} ({width}x{height}, {} bytes)", png.len());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("leech: cannot write {out}: {error}");
+            ExitCode::from(5)
+        }
+    }
 }
 
 /// Upstream `time_scan` output shape:

@@ -485,9 +485,14 @@ mod tests {
             assert_eq!(cells[*child].parent, Some(big_index));
             assert_eq!(cells[*child].depth, 1);
         }
-        // In a tiny area nothing clears the 26pt expansion bar.
-        let tiny = layout(&fixture(), 40.0, 40.0);
+        // In a tiny area nothing clears the 26pt expansion bar
+        // (upstream `map.blood`: `r.w > 26.0 && r.h > 26.0` on the
+        // gap-inset rect). At 40x40 the 80% folder's rect is about
+        // 27x35pt, so it does expand; 30x30 keeps every rect at or
+        // under the bar in at least one axis.
+        let tiny = layout(&fixture(), 30.0, 30.0);
         assert!(tiny.iter().all(|c| !c.is_group));
+        assert!(tiny.iter().all(|c| c.rect.w <= EXPAND_MIN_PT || c.rect.h <= EXPAND_MIN_PT));
     }
 
     #[test]

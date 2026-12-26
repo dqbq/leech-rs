@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Background, Bounds, ClipboardItem, Context, Div, ElementId, ExternalPaths,
-    FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, QuitMode, Render, SharedString, Stateful, TextAlign, TextRun,
+    FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Pixels, Point, QuitMode, Render, SharedString, Stateful, TextAlign,
+    TextRun,
     Window, WindowBounds, WindowOptions, canvas, div, fill, linear_color_stop, linear_gradient,
     point, px, rgb, size,
 };
@@ -34,9 +35,13 @@ use crate::engine::format::{age_text, count_text, size_text};
 use crate::engine::frames::{FrameCell, FrameOptions, hit_test, layout_frames};
 use crate::engine::inspect::{Inspect, inspect_file, inspect_item, inspect_node, item_title};
 use crate::engine::material::{
-    BoxFaces, DEFAULT_TURN, FaceKind, GLASS_TINT, MaterialMode, Point as MatPoint, Rgba, Vessel,
-    clamp_turn, dry_tint, extrude_polygon, face_shade, glass_stops, hit_test_boxes,
-    layer_projection, liquid_color, liquid_reach, skin_color, skin_glow, stir_wave_y, wave_y,
+    BG_HEX, BONE_HEX, BoxFaces, CATEGORY_FROM_HEX, CATEGORY_TO_HEX, DEFAULT_TURN, FaceKind,
+    FRESH_HEX, GLASS_TINT, LIFTED_HEX, MaterialMode, PILL_ON_HEX, PILL_ON_HOVER_HEX,
+    Point as MatPoint, Rgba, SEARCH_BORDER_HEX, SOLID_HEX, TUBE_BORDER_HEX, TUBE_KEEP_HEX,
+    TUBE_RED_HEX, Vessel, clamp_turn, drop_outline, dry_tint, extrude_polygon, face_shade,
+    glass_stops, hit_test_boxes, layer_projection, layer_target, liquid_color, liquid_reach,
+    marble_vein, seed_of, skin_color, skin_glow, stir_wave_y, vein_path,
+    vein_polyline, wave_y,
 };
 use crate::engine::scan::{Disk, Node, ProgressFn, scan_with};
 use crate::engine::trash::{
@@ -52,11 +57,22 @@ use crate::engine::updates::{
 use crate::engine::worktrees::{Review, SystemGh, SystemGit, review_tree_online};
 use crate::volumes::{Space, Volume, list_volumes, space_of, validate_mount};
 
-const HEADER_H: f32 = 64.0;
-const TOOLBAR_H: f32 = 104.0;
+const HEADER_H: f32 = 52.0;
+const TOOLBAR_H: f32 = 48.0;
 const VOLUMES_H: f32 = 36.0;
-const FOOTER_H: f32 = 30.0;
-const SIDEBAR_W: f32 = 300.0;
+const FOOTER_H: f32 = 40.0;
+const SIDEBAR_W: f32 = 340.0;
+/// Serif family per platform: upstream loads New York on macOS
+/// (`SERIF_FILE`); GPUI resolves family names against the system
+/// collection, so Georgia/DejaVu Serif are the Windows/Linux
+/// system-serif equivalents. No font is embedded or downloaded;
+/// a missing family falls back to GPUI's default stack.
+#[cfg(target_os = "macos")]
+const SERIF_FAMILY: &str = "New York";
+#[cfg(windows)]
+const SERIF_FAMILY: &str = "Georgia";
+#[cfg(not(any(target_os = "macos", windows)))]
+const SERIF_FAMILY: &str = "DejaVu Serif";
 const MAX_TILES: usize = 160;
 /// Smallest tile area worth drawing, square points (upstream MIN_AREA).
 const MIN_TILE_AREA: f64 = 70.0;
@@ -110,6 +126,12 @@ struct Tile {
     enter_path: Option<PathBuf>,
     /// Extruded faces in the 3D cutaway; `None` in flat/liquid.
     faces: Option<BoxFaces>,
+    /// A cleanup item tile (hero label when large).
+    is_item: bool,
+    /// Hero title (parent path relative to the root) and detail
+    /// (`node_modules · today`) for large item tiles.
+    hero_title: String,
+    hero_detail: String,
 }
 
 impl Tile {
@@ -189,6 +211,11 @@ pub struct LeechView {
     last_frame: Option<Instant>,
     /// A folder drag is hovering the map (drop highlight).
     drop_hover: bool,
+    /// 3D footer toggles: detail frames per layer, 1 GB+ files.
+    flow_detail: bool,
+    flow_large: bool,
+    /// Seconds the last finished scan took (footer "N files in X s").
+    scan_seconds: f64,
     /// 3D drag-to-turn in progress.
     turn_drag: Option<TurnDrag>,
     focus_handle: FocusHandle,
@@ -201,16 +228,37 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Upstream `control` pill: semibold 12pt bone, selected fill
+/// `0x513339`, hover `0x624046` / lifted solid.
 fn button(id: impl Into<ElementId>, label: String, active: bool) -> Stateful<Div> {
     div()
         .id(id)
         .px_3()
         .py_1()
         .rounded_md()
-        .bg(if active { rgb(0x7f1d1d) } else { rgb(0x334155) })
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(with_alpha(
+            rgb(BONE_HEX).into(),
+            if active { 1.0 } else { 0.75 },
+        ))
+        .bg(rgb(if active { PILL_ON_HEX } else { SOLID_HEX }))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x475569)))
+        .hover(move |style| {
+            style
+                .bg(rgb(if active {
+                    PILL_ON_HOVER_HEX
+                } else {
+                    LIFTED_HEX
+                }))
+                .text_color(rgb(BONE_HEX))
+        })
         .child(label)
+}
+
+/// Bone at `alpha`, for secondary text.
+fn bone(alpha: f32) -> Hsla {
+    with_alpha(rgb(BONE_HEX).into(), alpha)
 }
 
 impl LeechView {
@@ -246,7 +294,7 @@ impl LeechView {
             update: None,
             update_checking: false,
             menu: None,
-            mode: MaterialMode::Flat,
+            mode: MaterialMode::Liquid,
             spread: SpreadMotion::default(),
             turn: DEFAULT_TURN,
             cells: Vec::new(),
@@ -254,6 +302,9 @@ impl LeechView {
             liquid_motion: HashMap::new(),
             last_frame: None,
             drop_hover: false,
+            flow_detail: true,
+            flow_large: false,
+            scan_seconds: 0.0,
             turn_drag: None,
             focus_handle: cx.focus_handle(),
         };
@@ -273,6 +324,7 @@ impl LeechView {
         self.scanning = true;
         self.hover = None;
 
+        let scan_started = Instant::now();
         let slot: Arc<Mutex<Option<Disk>>> = Arc::new(Mutex::new(None));
         let done = Arc::new(AtomicBool::new(false));
         let root = self.root_path.clone();
@@ -309,6 +361,7 @@ impl LeechView {
                         }
                         if finished {
                             this.scanning = false;
+                            this.scan_seconds = scan_started.elapsed().as_secs_f64();
                             if let Some(disk) = &this.disk {
                                 this.selection.retain_existing(&disk.items);
                             }
@@ -446,7 +499,7 @@ impl LeechView {
                     format!("{} moved · {failed} failed.", size_text(moved))
                 });
                 this.selection.clear();
-                this.view = View::Cleanup;
+                this.view = View::Map;
                 this.space = space_of(&this.root_path);
                 this.start_scan(cx);
                 cx.notify();
@@ -782,7 +835,7 @@ impl LeechView {
             }
             return;
         }
-        let detail = self.paint_mode() == MaterialMode::ThreeD;
+        let detail = self.paint_mode() == MaterialMode::ThreeD && self.flow_detail;
         let options = if detail {
             FrameOptions::detail()
         } else {
@@ -838,15 +891,33 @@ impl LeechView {
                     )
                 };
                 let hex = if cell.is_group {
-                    0x111827
-                } else if cell.is_item {
-                    0xb91c1c
-                } else if cell.is_dir {
-                    0x334155
-                } else if cell.is_rest {
-                    0x1e293b
+                    0x241b1e
+                } else if cell.is_item || cell.level() > 0.001 {
+                    0x9d0d22
+                } else if cell.is_dir || cell.is_rest {
+                    GLASS_TINT
                 } else {
                     file_color_hex(&cell.name)
+                };
+                let (hero_title, hero_detail) = if cell.is_item {
+                    let relative = cell
+                        .path
+                        .strip_prefix(&disk.root.path)
+                        .unwrap_or(&cell.path);
+                    let title = relative
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .map(|parent| parent.display().to_string())
+                        .unwrap_or_else(|| cell.name.clone());
+                    let age = disk
+                        .items
+                        .iter()
+                        .find(|item| item.path == cell.path)
+                        .map(|item| age_text(now.saturating_sub(item.newest) / 86_400))
+                        .unwrap_or_else(|| "today".to_string());
+                    (title, format!("{}  ·  {}", cell.name, age))
+                } else {
+                    (String::new(), String::new())
                 };
                 Tile {
                     selected: !cell.is_rest
@@ -869,14 +940,25 @@ impl LeechView {
                     level: cell.level(),
                     wave: [0.0; 3],
                     stir: 0.0,
-                    alpha: if dim { 0.3 } else { 1.0 },
+                    alpha: if dim
+                        || (self.flow_large
+                            && self.paint_mode() == MaterialMode::ThreeD
+                            && cell.bytes < 1_000_000_000)
+                    {
+                        0.3
+                    } else {
+                        1.0
+                    },
                     seen: 1.0,
                     enter_path,
                     faces: None,
+                    is_item: cell.is_item,
+                    hero_title,
+                    hero_detail,
                 }
             })
             .collect();
-        if detail {
+        if self.paint_mode() == MaterialMode::ThreeD {
             self.extrude_tiles(area);
         }
         self.cells = cells;
@@ -892,16 +974,19 @@ impl LeechView {
     /// depth, root parts at the bottom, deeper cells spread above
     /// them. Bloat slabs extrude taller than dry ones.
     fn extrude_tiles(&mut self, area: Rect) {
+        // Three slabs like the reference cutaway: deeper detail
+        // frames ride the top slab instead of adding layers.
         let layers = self
             .tiles
             .iter()
-            .map(|tile| tile.depth as usize + 1)
+            .map(|tile| (tile.depth as usize).min(2) + 1)
             .max()
             .unwrap_or(1);
         let ease = self.spread.ease();
         let turn = self.turn;
         for tile in &mut self.tiles {
-            let projection = layer_projection(area, tile.depth as usize, layers, ease, turn);
+            let layer = (tile.depth as usize).min(2);
+            let projection = layer_projection(area, layer, layers, ease, turn);
             let base = projection.project_rect(area, tile.rect);
             let depth = (4.0 + 16.0 * tile.level) * ease;
             tile.faces = Some(extrude_polygon(base, depth, turn));
@@ -927,9 +1012,9 @@ impl LeechView {
                 continue;
             }
             let hex = if child.category.is_some() {
-                0xb91c1c
+                0x9d0d22
             } else {
-                0x334155
+                GLASS_TINT
             };
             let level = if child.bytes == 0 {
                 0.0
@@ -965,7 +1050,7 @@ impl LeechView {
             kept.push((
                 "small files".to_string(),
                 rest_bytes,
-                0x1e293b,
+                SOLID_HEX,
                 TileTarget::Rest,
                 format!("small files  ·  {}", size_text(rest_bytes)),
                 0.0,
@@ -1009,6 +1094,9 @@ impl LeechView {
                     seen: 1.0,
                     enter_path,
                     faces: None,
+                    is_item: kind.is_some(),
+                    hero_title: label.clone(),
+                    hero_detail: kind.map(|kind| kind.label().to_string()).unwrap_or_default(),
                 }
             })
             .collect();
@@ -1067,11 +1155,15 @@ impl LeechView {
     }
 
     fn map_offset_y(&self) -> f64 {
-        (HEADER_H + TOOLBAR_H + if self.show_volumes { VOLUMES_H } else { 0.0 }) as f64
+        (HEADER_H
+            + TOOLBAR_H
+            + if self.show_volumes { VOLUMES_H } else { 0.0 }
+            + if self.update.is_some() { 40.0 } else { 0.0 }) as f64
     }
 
     fn tile_at(&self, event_position: Point<Pixels>) -> Option<Tile> {
-        let x = f32::from(event_position.x) as f64;
+        // The map sits in the left column, padded 16pt.
+        let x = f32::from(event_position.x) as f64 - 16.0;
         let y = f32::from(event_position.y) as f64 - self.map_offset_y();
         if self.paint_mode() == MaterialMode::ThreeD {
             let boxes: Vec<BoxFaces> = self.tiles.iter().filter_map(|tile| tile.faces).collect();
@@ -1320,18 +1412,9 @@ fn file_modified(disk: &Disk, path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// File-extension glass colors from the upstream README.
+/// Muted marble tint by extension (upstream `file_tint`).
 fn file_color_hex(name: &str) -> u32 {
-    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v" => 0x7e3a5e, // plum
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "svg" | "bmp" => 0xa84a5e, // rose
-        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" => 0x6d4a8a, // violet
-        "zip" | "tar" | "gz" | "xz" | "bz2" | "7z" | "rar" | "dmg" | "iso" => 0xa87a2e, // amber
-        // taupe
-        "pdf" | "doc" | "docx" | "txt" | "md" | "xls" | "xlsx" | "ppt" | "pptx" => 0x8a7a63,
-        _ => 0x475569,
-    }
+    dry_tint(name)
 }
 
 impl Render for LeechView {
@@ -1340,106 +1423,133 @@ impl Render for LeechView {
         let width = f32::from(bounds.size.width);
         let height = f32::from(bounds.size.height);
         let now = now_secs();
-        let sidebar = self.view == View::Map && self.inspect.is_some();
+        let reviewing = self.view == View::Review;
+        let in_cleanup = self.view == View::Cleanup;
+        // Left column carries header/tools/map/footer; the 340pt
+        // panel runs the full height on the right (upstream
+        // PANEL_W/TOP_H/FOOT_H/PAD). Cleanup list takes the column.
+        let sidebar_w = if in_cleanup { 0.0 } else { SIDEBAR_W };
         let map_area = Rect::new(
             0.0,
             0.0,
-            (width - if sidebar { SIDEBAR_W } else { 0.0 }).max(0.0) as f64,
+            (width - sidebar_w - 16.0).max(0.0) as f64,
             (height
                 - HEADER_H
                 - TOOLBAR_H
                 - if self.show_volumes { VOLUMES_H } else { 0.0 }
+                - if self.update.is_some() { 40.0 } else { 0.0 }
                 - FOOTER_H)
                 .max(0.0) as f64,
         );
         let animating = self.advance_animations();
-        if self.view == View::Map {
+        if !in_cleanup {
             self.build_tiles(map_area);
         }
-        // Frames only while scanning or something is moving:
-        // glide/fade, liquid springs, the 3D spread.
         let fading = self.tiles.iter().any(|tile| tile.seen < 0.999);
-        if self.view == View::Map && (animating || fading || self.scanning) {
+        if !in_cleanup && (animating || fading || self.scanning) {
             window.request_animation_frame();
         }
         let paint_mode = self.paint_mode();
         let tiles = self.tiles.clone();
         let disk = self.disk.clone();
+        let scope = disk
+            .as_ref()
+            .map(|disk| self.current(disk).path.clone())
+            .unwrap_or_else(|| self.root_path.clone());
 
-        // Header summary + breadcrumb segments.
-        let (summary, crumbs): (String, Vec<(String, usize)>) = match &disk {
+        // Matched items (owned rows for the sidebar checklist),
+        // category sums and totals, all scoped to the shown folder.
+        let (matched_rows, matched_count, matched_bytes, sums) = match &disk {
             Some(disk) => {
-                let node = self.current(disk);
-                let mut crumbs = vec![(disk.root.path.to_string_lossy().into_owned(), 0usize)];
-                for (depth, path) in self.stack.iter().enumerate() {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                    crumbs.push((name, depth + 1));
-                }
-                (
-                    format!(
-                        "{}{}  ·  {} bloat in {} items  ·  {} files  ·  changed {}{}",
-                        if self.scanning {
-                            "Scanning…  "
-                        } else if disk.cancelled {
-                            "Cancelled  "
-                        } else {
-                            ""
-                        },
-                        size_text(node.bytes),
-                        size_text(node.bloat_bytes()),
-                        count_text(
-                            disk.items
-                                .iter()
-                                .filter(|item| item.kind != Kind::Tree)
-                                .count() as u64
-                        ),
-                        count_text(disk.files),
-                        age_text(now.saturating_sub(node.modified) / 86_400),
-                        if disk.denied > 0 {
-                            format!("  ·  {} private", count_text(disk.denied))
-                        } else {
-                            String::new()
-                        },
-                    ) + &if self.space.total > 0 {
-                        format!(
-                            "  ·  {} ({:.0}% used)",
-                            self.space.gauge_text(),
-                            self.space.used_fraction().unwrap_or(0.0) * 100.0
+                let mut matched = self
+                    .filter
+                    .matched_items(&disk.items, &scope, &disk.root.path, now);
+                let count = matched.len();
+                let bytes: u64 = matched.iter().map(|item| item.bytes).sum();
+                sort_items(&mut matched, self.sort);
+                let rows: Vec<(PathBuf, String, String, u64, u64, bool)> = matched
+                    .iter()
+                    .map(|item| {
+                        (
+                            item.path.clone(),
+                            item_title(item, &disk.root.path),
+                            item.kind.label().to_string(),
+                            item.bytes,
+                            item.newest,
+                            can_trash(item, &disk.root.path),
                         )
-                    } else {
-                        String::new()
-                    },
-                    crumbs,
+                    })
+                    .collect();
+                (
+                    rows,
+                    count,
+                    bytes,
+                    self.filter
+                        .category_sums(&disk.items, &scope, &disk.root.path, now),
                 )
             }
-            None => (
-                if self.scanning {
-                    "Scanning…".to_string()
-                } else {
-                    String::new()
-                },
-                vec![(self.root_path.to_string_lossy().into_owned(), 0)],
-            ),
+            None => (Vec::new(), 0, 0, [(0, 0); 15]),
         };
+        let selected_bytes = disk
+            .as_ref()
+            .map(|disk| self.selection.total_bytes(&disk.items))
+            .unwrap_or(0);
+        let root_name = disk
+            .as_ref()
+            .map(|disk| {
+                if disk.root.name.is_empty() {
+                    disk.root.path.to_string_lossy().into_owned()
+                } else {
+                    disk.root.name.clone()
+                }
+            })
+            .unwrap_or_else(|| self.root_path.to_string_lossy().into_owned());
+        let root_bytes = disk.as_ref().map(|disk| disk.root.bytes).unwrap_or(0);
+        let scope_bytes = disk
+            .as_ref()
+            .map(|disk| self.current(disk).bytes)
+            .unwrap_or(0);
+
+        // Breadcrumb: root, then the stack; current semibold,
+        // separators bone at 0.3 (upstream path_links).
+        let mut crumbs: Vec<(String, usize)> = vec![(root_name.clone(), 0)];
+        for (depth, path) in self.stack.iter().enumerate() {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            crumbs.push((name, depth + 1));
+        }
+        let crumb_count = crumbs.len();
         let crumb_elements: Vec<AnyElement> = crumbs
             .into_iter()
             .flat_map(|(label, depth)| {
+                let current = depth + 1 == crumb_count;
                 let separator: AnyElement = div()
-                    .text_color(rgb(0x64748b))
-                    .child(if depth == 0 { "" } else { " / " })
+                    .text_size(px(15.0))
+                    .text_color(bone(0.3))
+                    .child(if depth == 0 { "" } else { "›" })
                     .into_any_element();
                 let crumb: AnyElement = div()
                     .id(("crumb", depth))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_size(px(15.0))
+                    .font_weight(if current {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(bone(if current { 0.95 } else { 0.78 }))
                     .cursor_pointer()
-                    .hover(|style| style.text_color(rgb(0xf8fafc)))
+                    .hover(|style| style.bg(rgb(LIFTED_HEX)).text_color(rgb(BONE_HEX)))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.stack.truncate(depth);
                         this.inspect = None;
                         this.hover = None;
                         this.page = 0;
+                        this.view = View::Map;
                         cx.notify();
                     }))
                     .child(label)
@@ -1448,210 +1558,257 @@ impl Render for LeechView {
             })
             .collect();
 
-        // Toolbar: search, thresholds, matches-only, reset, chips.
-        let scope = disk
-            .as_ref()
-            .map(|disk| self.current(disk).path.clone())
-            .unwrap_or_else(|| self.root_path.clone());
-        let (matched_count, matched_bytes, sums) = match &disk {
-            Some(disk) => {
-                let matched = self
-                    .filter
-                    .matched_items(&disk.items, &scope, &disk.root.path, now);
-                (
-                    matched.len(),
-                    matched.iter().map(|item| item.bytes).sum::<u64>(),
-                    self.filter
-                        .category_sums(&disk.items, &scope, &disk.root.path, now),
-                )
-            }
-            None => (0, 0, [(0, 0); 15]),
-        };
         let search_label = if self.filter.query.is_empty() {
             if self.search_focused {
                 "|".to_string()
             } else if self.filter.trees {
-                "Search worktree paths…".to_string()
+                "Search worktree paths".to_string()
             } else {
-                "Search path or category…".to_string()
+                "Search cleanup paths or categories".to_string()
             }
         } else if self.search_focused {
             format!("{}|", self.filter.query)
         } else {
             self.filter.query.clone()
         };
-        let chips: Vec<AnyElement> = KINDS
-            .iter()
-            .filter(|kind| sums[kind.index()].1 > 0 || self.filter.kind_selected(**kind))
-            .map(|kind| {
-                let kind = *kind;
-                let (bytes, count) = sums[kind.index()];
-                let selected = self.filter.kind_selected(kind);
-                button(
-                    ("chip", kind.index()),
-                    format!(
-                        "{}{} {} · {}",
-                        if selected { "✓ " } else { "" },
-                        kind.label(),
-                        count_text(count),
-                        size_text(bytes)
-                    ),
-                    selected,
-                )
-                .text_sm()
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.filter.toggle_kind(kind);
-                    this.filter_changed();
-                    cx.notify();
-                }))
-                .into_any_element()
-            })
-            .collect();
+        let filter_active = self.filter.active() || self.matches_only;
 
-        let toolbar = div()
-            .h(px(TOOLBAR_H))
+        // Header: drop logo, serif wordmark, crumbs, navigation,
+        // Flat | 3D | Rescan at the map's right edge.
+        let header = div()
+            .h(px(HEADER_H))
             .flex()
-            .flex_col()
+            .flex_row()
+            .items_center()
             .gap_2()
-            .px_4()
-            .py_2()
-            .bg(rgb(0x16213a))
+            .child(
+                div().w(px(30.0)).h(px(34.0)).child(
+                    canvas(
+                        |_bounds, _window, _cx| {},
+                        move |bounds, _state, window, _cx| {
+                            paint_drop_logo(bounds, None, window);
+                        },
+                    )
+                    .size_full(),
+                ),
+            )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("search")
-                            .w(px(320.0))
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(0x0f172a))
-                            .border_1()
-                            .border_color(if self.search_focused {
-                                rgb(0x38bdf8)
-                            } else {
-                                rgb(0x334155)
-                            })
-                            .cursor_pointer()
-                            .text_color(if self.filter.query.is_empty() && !self.search_focused {
-                                rgb(0x64748b)
-                            } else {
-                                rgb(0xe2e8f0)
-                            })
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.search_focused = true;
-                                this.focus_handle.focus(window, cx);
-                                cx.notify();
-                            }))
-                            .child(search_label),
-                    )
-                    .child(
-                        button("mode-cleanup", "Cleanup".to_string(), !self.filter.trees).on_click(
-                            cx.listener(|this, _event, _window, cx| {
-                                if this.filter.trees {
-                                    this.filter.trees = false;
-                                    this.filter_changed();
-                                    cx.notify();
-                                }
-                            }),
-                        ),
-                    )
-                    .child(
-                        button("mode-trees", "Worktrees".to_string(), self.filter.trees).on_click(
-                            cx.listener(|this, _event, _window, cx| {
-                                if !this.filter.trees {
-                                    this.filter.trees = true;
-                                    this.filter_changed();
-                                    cx.notify();
-                                }
-                            }),
-                        ),
-                    )
-                    .child(
-                        button(
-                            "size-filter",
-                            format!("Size ≥ {}", SIZE_LABELS[self.filter.size_idx]),
-                            self.filter.size_idx > 0,
-                        )
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.filter.size_idx =
-                                    (this.filter.size_idx + 1) % SIZE_LABELS.len();
-                                this.filter_changed();
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        button(
-                            "age-filter",
-                            format!("Unchanged ≥ {}", AGE_LABELS[self.filter.age_idx]),
-                            self.filter.age_idx > 0,
-                        )
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.filter.age_idx = (this.filter.age_idx + 1) % AGE_LABELS.len();
-                                this.filter_changed();
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        button(
-                            "matches-only",
-                            "Matches only".to_string(),
-                            self.matches_only,
-                        )
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.matches_only = !this.matches_only;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        button("reset-filters", "Reset".to_string(), false).on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.filter.reset();
-                                this.matches_only = false;
-                                this.page = 0;
-                                this.selection.clear();
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(div().flex_1())
-                    .child(div().text_sm().text_color(rgb(0x94a3b8)).child(format!(
-                        "{} matched · {}",
-                        count_text(matched_count as u64),
-                        size_text(matched_bytes)
-                    ))),
+                    .font_family(SERIF_FAMILY)
+                    .text_size(px(32.0))
+                    .text_color(rgb(BONE_HEX))
+                    .child("Leech"),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .flex_wrap()
-                    .gap_2()
                     .items_center()
-                    .children(if chips.is_empty() {
-                        vec![
-                            div()
-                                .text_sm()
-                                .text_color(rgb(0x64748b))
-                                .child("No cleanup categories in this folder")
-                                .into_any_element(),
-                        ]
+                    .gap_1()
+                    .flex_1()
+                    .overflow_hidden()
+                    .children(crumb_elements),
+            )
+            .children((!self.stack.is_empty()).then(|| {
+                button("up", "Up".to_string(), false).on_click(cx.listener(
+                    |this, _event, _window, cx| {
+                        this.stack.pop();
+                        this.inspect = None;
+                        this.hover = None;
+                        cx.notify();
+                    },
+                ))
+            }))
+            .child(
+                button(
+                    "volumes",
+                    if cfg!(windows) {
+                        "This PC".to_string()
                     } else {
-                        chips
-                    }),
+                        "Volumes".to_string()
+                    },
+                    self.show_volumes,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.show_volumes = !this.show_volumes;
+                    if this.show_volumes {
+                        this.volumes = list_volumes();
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                button(
+                    "home",
+                    if cfg!(target_os = "macos") {
+                        "This Mac".to_string()
+                    } else {
+                        "Home".to_string()
+                    },
+                    false,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    if cfg!(target_os = "macos") {
+                        this.set_root(PathBuf::from("/"), cx);
+                    } else if let Some(home) = crate::platform::home_dir() {
+                        this.set_root(home, cx);
+                    }
+                })),
+            )
+            .child(
+                button("open-folder", "Folder…".to_string(), false).on_click(cx.listener(
+                    |this, _event, _window, cx| {
+                        this.pick_folder(cx);
+                    },
+                )),
+            )
+            .child(
+                button(
+                    "cleanup-toggle",
+                    if in_cleanup {
+                        "Map".to_string()
+                    } else {
+                        "Cleanup".to_string()
+                    },
+                    in_cleanup,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.view = if this.view == View::Map {
+                        View::Cleanup
+                    } else {
+                        View::Map
+                    };
+                    cx.notify();
+                })),
+            )
+            .child(
+                button("mode-flat", "Flat".to_string(), paint_mode != MaterialMode::ThreeD)
+                    .w(px(52.0))
+                    .flex()
+                    .justify_center()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.set_mode(MaterialMode::Liquid, cx);
+                    })),
+            )
+            .child(
+                button("mode-3d", "3D".to_string(), paint_mode == MaterialMode::ThreeD)
+                    .w(px(60.0))
+                    .flex()
+                    .justify_center()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.set_mode(MaterialMode::ThreeD, cx);
+                    })),
+            )
+            .child(
+                button(
+                    "rescan",
+                    if self.scanning {
+                        "Scanning…".to_string()
+                    } else {
+                        "Rescan".to_string()
+                    },
+                    false,
+                )
+                .w(px(72.0))
+                .flex()
+                .justify_center()
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.start_scan(cx);
+                })),
+            )
+            .children(self.scanning.then(|| {
+                button("cancel-scan", "Cancel".to_string(), false).on_click(cx.listener(
+                    |this, _event, _window, cx| {
+                        this.cancel_scan(cx);
+                    },
+                ))
+            }));
+
+        // Tools row: search pill left, All files | Matches only right.
+        let toolbar = div()
+            .h(px(TOOLBAR_H))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .pb_2()
+            .child(
+                div()
+                    .id("search")
+                    .w(px(372.0))
+                    .h(px(32.0))
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .rounded_lg()
+                    .bg(rgb(SOLID_HEX))
+                    .border_1()
+                    .border_color(rgb(if self.search_focused {
+                        0x98515a
+                    } else {
+                        SEARCH_BORDER_HEX
+                    }))
+                    .cursor_pointer()
+                    .text_size(px(13.0))
+                    .text_color(bone(
+                        if self.filter.query.is_empty() && !self.search_focused {
+                            0.64
+                        } else {
+                            1.0
+                        },
+                    ))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.search_focused = true;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child(search_label),
+            )
+            .children(filter_active.then(|| {
+                button("reset-filters", "Reset".to_string(), false)
+                    .h(px(30.0))
+                    .flex()
+                    .items_center()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.filter.reset();
+                        this.matches_only = false;
+                        this.page = 0;
+                        this.selection.clear();
+                        cx.notify();
+                    }))
+            }))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .p_1()
+                    .rounded_lg()
+                    .bg(rgb(SOLID_HEX))
+                    .child(
+                        button("all-files", "All files".to_string(), !self.matches_only)
+                            .w(px(80.0))
+                            .flex()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.matches_only = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button("matches-only", "Matches only".to_string(), self.matches_only)
+                            .w(px(104.0))
+                            .flex()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.matches_only = true;
+                                cx.notify();
+                            })),
+                    ),
             );
 
-        // Volumes row.
         let volumes_row = self.show_volumes.then(|| {
             let buttons: Vec<AnyElement> = self
                 .volumes
@@ -1667,7 +1824,6 @@ impl Render for LeechView {
                     };
                     let active = volume.path == self.root_path;
                     button(("volume", index), label, active)
-                        .text_sm()
                         .on_click(cx.listener(
                             move |this, _event, _window, cx| match validate_mount(&volume) {
                                 Ok(path) => this.set_root(path, cx),
@@ -1687,810 +1843,1454 @@ impl Render for LeechView {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .px_4()
-                .bg(rgb(0x16213a))
+                .overflow_hidden()
                 .children(buttons)
         });
 
-        // Main area per view.
-        let main: AnyElement = match self.view {
-            View::Map => {
-                let sidebar_element = self.inspect.clone().map(|inspect| {
-                    let path = inspect.path.clone();
-                    let open_path = path.clone();
-                    let reveal_path = path.clone();
-                    let copy_path = path.clone();
-                    let enter_path = path.clone();
-                    let can_enter = inspect.is_dir && path != scope;
+        let update_banner = self.update.clone().map(|panel| {
+            let update_checking = self.update_checking;
+            let url = panel.url.clone();
+            div()
+                .h(px(40.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .rounded_lg()
+                .bg(rgb(0x2a0d12))
+                .child(div().text_size(px(13.0)).child(panel.heading.clone()))
+                .child(
                     div()
-                        .w(px(SIDEBAR_W))
+                        .flex_1()
+                        .text_size(px(12.0))
+                        .text_color(bone(0.8))
+                        .truncate()
+                        .child(panel.detail.clone()),
+                )
+                .children((!url.is_empty()).then(|| {
+                    button("update-open", "View release".to_string(), false).on_click(
+                        cx.listener(move |_this, _event, _window, _cx| {
+                            let url = url.clone();
+                            std::thread::spawn(move || {
+                                crate::platform::open_path(std::path::Path::new(&url));
+                            });
+                        }),
+                    )
+                }))
+                .child(
+                    button(
+                        "update-dismiss",
+                        if update_checking {
+                            "Cancel".to_string()
+                        } else {
+                            "Dismiss".to_string()
+                        },
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.update = if update_checking {
+                            Some(update_panel(&UpdateStatus::Cancelled, CURRENT_VERSION))
+                        } else {
+                            None
+                        };
+                        cx.notify();
+                    })),
+                )
+                .into_any_element()
+        });
+
+        // Map canvas with mouse/drop wiring (unchanged behaviour).
+        let drop_hover = self.drop_hover;
+        let drop_weak = cx.entity().downgrade();
+        let map_element = div()
+            .flex_1()
+            .relative()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.on_click(event, window, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                this.on_hover(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _window, cx| {
+                    this.on_mouse_up(event, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    this.on_right_click(event, cx);
+                }),
+            )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.drop_paths(paths, cx);
+            }))
+            .drag_over::<ExternalPaths>(move |style, _paths, _window, cx| {
+                let weak = drop_weak.clone();
+                weak.update(cx, |this, cx| {
+                    if !this.drop_hover {
+                        this.drop_hover = true;
+                        cx.notify();
+                    }
+                })
+                .ok();
+                style.bg(rgb(0x2a0d12))
+            })
+            .on_file_drop_exit(cx.listener(|this, _event, _window, cx| {
+                this.drop_hover = false;
+                cx.notify();
+            }))
+            .child(
+                canvas(
+                    |_bounds, _window, _cx| {},
+                    move |bounds, _state, window, cx| {
+                        paint_tiles(&tiles, paint_mode, bounds, window, cx);
+                    },
+                )
+                .size_full(),
+            )
+            .children(drop_hover.then(|| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .border_2()
+                    .border_color(rgb(FRESH_HEX))
+                    .into_any_element()
+            }));
+
+        // Footer: hint left, files-in-seconds right; 3D pills wired
+        // to the detail / 1 GB+ toggles (no fake Replay/Pause: the
+        // cutaway has no replay clock to pause).
+        let hint = self
+            .note
+            .clone()
+            .or_else(|| self.hover.clone())
+            .unwrap_or_else(|| {
+                if paint_mode == MaterialMode::ThreeD {
+                    "Drag to turn  ·  Click to open  ·  Compare sizes within each layer"
+                        .to_string()
+                } else if self.filter.trees {
+                    "Worktree sizes include source files. Review each one.".to_string()
+                } else if self.matches_only {
+                    "Area shows matching folder sizes".to_string()
+                } else if self.filter.active() {
+                    "Red shows matches in the full folder".to_string()
+                } else if reviewing {
+                    "Click to select · Double-click a folder to open".to_string()
+                } else {
+                    "Red is what your tools can build or download again.".to_string()
+                }
+            });
+        let files_text = disk
+            .as_ref()
+            .map(|disk| {
+                format!(
+                    "{} files in {:.1} s",
+                    count_text(disk.files),
+                    self.scan_seconds
+                )
+            })
+            .unwrap_or_else(|| "Scanning…".to_string());
+        let footer = div()
+            .h(px(FOOTER_H))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .children((paint_mode == MaterialMode::ThreeD && !in_cleanup).then(|| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(
+                        button("flow-detail", "File detail".to_string(), self.flow_detail)
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.flow_detail = !this.flow_detail;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button("flow-large", "1 GB+".to_string(), self.flow_large).on_click(
+                            cx.listener(|this, _event, _window, cx| {
+                                this.flow_large = !this.flow_large;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .into_any_element()
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(bone(0.6))
+                    .child(hint),
+            )
+            .child(
+                button(
+                    "updates",
+                    if self.update_checking {
+                        "Checking…".to_string()
+                    } else {
+                        "Updates".to_string()
+                    },
+                    self.update.is_some(),
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.check_updates(true, cx);
+                })),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(bone(0.86))
+                    .child(files_text),
+            );
+
+        // Sidebar bottom: inspect card, largest files (3D), or the
+        // bulk-cleanup checklist.
+        let sidebar_page = (((height - 660.0) / 36.0) as usize).clamp(1, 6);
+        let bottom: AnyElement = if let Some(inspect) = self.inspect.clone() {
+            let path = inspect.path.clone();
+            let open_path = path.clone();
+            let reveal_path = path.clone();
+            let copy_path = path.clone();
+            let enter_path = path.clone();
+            let can_enter = inspect.is_dir && path != scope;
+            let check_path = path.clone();
+            let checking = self.checking;
+            let review_lines: Vec<AnyElement> = match &self.review {
+                Some((reviewed, review)) if *reviewed == path => [
+                    review.branch.clone(),
+                    review.local.clone(),
+                    review.remote.clone(),
+                    review.pr.clone(),
+                    review.verdict.clone(),
+                ]
+                .into_iter()
+                .map(|line| {
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(bone(0.72))
+                        .child(line)
+                        .into_any_element()
+                })
+                .collect(),
+                _ => Vec::new(),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .rounded_xl()
+                .bg(rgb(SOLID_HEX))
+                .border_1()
+                .border_color(rgb(TUBE_BORDER_HEX))
+                .child(
+                    div()
                         .flex()
-                        .flex_col()
-                        .gap_2()
-                        .px_4()
-                        .py_3()
-                        .bg(rgb(0x1e293b))
-                        .child(div().text_lg().child(inspect.title.clone()))
+                        .flex_row()
+                        .items_center()
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(rgb(0xf87171))
+                                .flex_1()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(bone(0.72))
                                 .child(inspect.kind_label.clone()),
                         )
-                        .children((!inspect.status.is_empty()).then(|| {
-                            div()
-                                .text_sm()
-                                .text_color(rgb(0xfbbf24))
-                                .child(inspect.status.clone())
-                        }))
                         .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(0x94a3b8))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis_start()
-                                .child(inspect.path.to_string_lossy().into_owned()),
-                        )
-                        .child(div().child(format!(
-                            "{}  ·  changed {}",
-                            size_text(inspect.bytes),
+                            button("inspect-close", "Close".to_string(), false).on_click(
+                                cx.listener(|this, _event, _window, cx| {
+                                    this.inspect = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(inspect.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(bone(0.68))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_start()
+                        .child(inspect.path.to_string_lossy().into_owned()),
+                )
+                .child(
+                    div()
+                        .font_family(SERIF_FAMILY)
+                        .text_size(px(32.0))
+                        .child(size_text(inspect.bytes)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(bone(0.72))
+                        .child(format!(
+                            "Last change {}",
                             age_text(inspect.age_days)
-                        )))
-                        .children((!inspect.remedy.is_empty()).then(|| {
-                            div()
-                                .text_sm()
-                                .text_color(rgb(0x94a3b8))
-                                .child(inspect.remedy.clone())
+                        )),
+                )
+                .children((!inspect.status.is_empty()).then(|| {
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(0xffc9c4))
+                        .child(inspect.status.clone())
+                }))
+                .children((!inspect.remedy.is_empty()).then(|| {
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(bone(0.72))
+                        .child(inspect.remedy.clone())
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(can_enter.then(|| {
+                            button("inspect-enter", "Enter".to_string(), false).on_click(
+                                cx.listener(move |this, _event, _window, cx| {
+                                    this.enter_path(&enter_path);
+                                    cx.notify();
+                                }),
+                            )
+                        }))
+                        .child(button("inspect-open", "Open".to_string(), false).on_click(
+                            cx.listener(move |_this, _event, _window, _cx| {
+                                let path = open_path.clone();
+                                std::thread::spawn(move || {
+                                    crate::platform::open_path(&path);
+                                });
+                            }),
+                        ))
+                        .child(
+                            button("inspect-reveal", "Reveal".to_string(), false).on_click(
+                                cx.listener(move |_this, _event, _window, _cx| {
+                                    let path = reveal_path.clone();
+                                    std::thread::spawn(move || {
+                                        crate::platform::reveal_path(&path);
+                                    });
+                                }),
+                            ),
+                        )
+                        .child(
+                            button("inspect-copy", "Copy Path".to_string(), false).on_click(
+                                cx.listener(move |_this, _event, _window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_path.to_string_lossy().into_owned(),
+                                    ));
+                                }),
+                            ),
+                        ),
+                )
+                .children((inspect.status.starts_with("Linked worktree")).then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            button(
+                                "inspect-check",
+                                if checking {
+                                    "Checking…".to_string()
+                                } else {
+                                    "Check local + GitHub".to_string()
+                                },
+                                checking,
+                            )
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.check_worktree(check_path.clone(), cx);
+                            })),
+                        )
+                        .children(review_lines)
+                        .into_any_element()
+                }))
+                .into_any_element()
+        } else if paint_mode == MaterialMode::ThreeD && !self.filter.trees {
+            let mut files: Vec<(String, PathBuf, u64, u64)> = Vec::new();
+            if let Some(disk) = &disk {
+                collect_files_ui(&disk.root, &mut files);
+            }
+            files.sort_by_key(|file| std::cmp::Reverse(file.2));
+            let largest = files.first().map(|file| file.2).unwrap_or(1).max(1);
+            let rows: Vec<AnyElement> = files
+                .iter()
+                .take(sidebar_page + 2)
+                .enumerate()
+                .map(|(index, (name, path, bytes, modified))| {
+                    let (name, path, bytes, modified) =
+                        (name.clone(), path.clone(), *bytes, *modified);
+                    let inspect_name = name.clone();
+                    let ratio = bytes as f32 / largest as f32;
+                    div()
+                        .id(("largest-file", index))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(SOLID_HEX))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(LIFTED_HEX)))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.inspect = Some(inspect_file(
+                                &inspect_name,
+                                &path,
+                                bytes,
+                                modified,
+                                now_secs(),
+                            ));
+                            cx.notify();
                         }))
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
-                                .flex_wrap()
-                                .gap_2()
-                                .children(can_enter.then(|| {
-                                    button("inspect-enter", "Enter".to_string(), false).on_click(
-                                        cx.listener(move |this, _event, _window, cx| {
-                                            this.enter_path(&enter_path);
-                                            cx.notify();
-                                        }),
-                                    )
-                                }))
-                                .child(button("inspect-open", "Open".to_string(), false).on_click(
-                                    cx.listener(move |_this, _event, _window, _cx| {
-                                        let path = open_path.clone();
-                                        std::thread::spawn(move || {
-                                            crate::platform::open_path(&path);
-                                        });
-                                    }),
-                                ))
+                                .items_center()
                                 .child(
-                                    button("inspect-reveal", "Reveal".to_string(), false).on_click(
-                                        cx.listener(move |_this, _event, _window, _cx| {
-                                            let path = reveal_path.clone();
-                                            std::thread::spawn(move || {
-                                                crate::platform::reveal_path(&path);
-                                            });
-                                        }),
-                                    ),
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(name.clone()),
                                 )
                                 .child(
-                                    button("inspect-copy", "Copy Path".to_string(), false)
-                                        .on_click(cx.listener(
-                                            move |_this, _event, _window, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_path.to_string_lossy().into_owned(),
-                                                ));
-                                            },
-                                        )),
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(bone(0.86))
+                                        .child(size_text(bytes)),
                                 ),
                         )
-                        .children((inspect.status.starts_with("Linked worktree")).then(|| {
-                            let check_path = path.clone();
-                            let checking = self.checking;
-                            let review_lines: Vec<AnyElement> = match &self.review {
-                                Some((reviewed, review)) if *reviewed == path => [
-                                    review.branch.clone(),
-                                    review.local.clone(),
-                                    review.remote.clone(),
-                                    review.pr.clone(),
-                                    review.verdict.clone(),
-                                ]
-                                .into_iter()
-                                .map(|line| {
-                                    div()
-                                        .text_sm()
-                                        .text_color(rgb(0x94a3b8))
-                                        .child(line)
-                                        .into_any_element()
-                                })
-                                .collect(),
-                                _ => Vec::new(),
-                            };
+                        .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    button(
-                                        "inspect-check",
-                                        if checking {
-                                            "Checking…".to_string()
-                                        } else {
-                                            "Check local + GitHub".to_string()
-                                        },
-                                        checking,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _event, _window, cx| {
-                                            this.check_worktree(check_path.clone(), cx);
-                                        },
-                                    )),
-                                )
-                                .children(review_lines)
-                                .into_any_element()
-                        }))
+                                .h(px(2.0))
+                                .w(px(280.0 * ratio))
+                                .rounded_full()
+                                .bg(rgb(0x915b62)),
+                        )
                         .into_any_element()
-                });
-                let drop_hover = self.drop_hover;
-                let drop_weak = cx.entity().downgrade();
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_row()
-                    .child(
-                        div()
-                            .flex_1()
-                            .relative()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                    this.on_click(event, window, cx);
+                })
+                .collect();
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if self.flow_large {
+                                    "Files ≥ 1 GB"
+                                } else {
+                                    "Largest files"
                                 }),
-                            )
-                            .on_mouse_move(cx.listener(
-                                |this, event: &MouseMoveEvent, _window, cx| {
-                                    this.on_hover(event, cx);
-                                },
-                            ))
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &MouseUpEvent, _window, cx| {
-                                    this.on_mouse_up(event, cx);
-                                }),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                                    this.on_right_click(event, cx);
-                                }),
-                            )
-                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                                this.drop_paths(paths, cx);
-                            }))
-                            .drag_over::<ExternalPaths>(move |style, _paths, _window, cx| {
-                                let weak = drop_weak.clone();
-                                weak.update(cx, |this, cx| {
-                                    if !this.drop_hover {
-                                        this.drop_hover = true;
-                                        cx.notify();
-                                    }
-                                })
-                                .ok();
-                                style.bg(rgb(0x1e3a5f))
-                            })
-                            .on_file_drop_exit(cx.listener(|this, _event, _window, cx| {
-                                this.drop_hover = false;
-                                cx.notify();
-                            }))
-                            .child(
-                                canvas(
-                                    |_bounds, _window, _cx| {},
-                                    move |bounds, _state, window, cx| {
-                                        paint_tiles(&tiles, paint_mode, bounds, window, cx);
-                                    },
-                                )
-                                .size_full(),
-                            )
-                            .children(drop_hover.then(|| {
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .size_full()
-                                    .border_2()
-                                    .border_color(rgb(0x38bdf8))
-                                    .into_any_element()
-                            })),
-                    )
-                    .children(sidebar_element)
-                    .into_any_element()
-            }
-            View::Cleanup | View::Review => {
-                let reviewing = self.view == View::Review;
-                let mut results: Vec<&crate::engine::scan::Item> = match &disk {
-                    Some(disk) if reviewing => self.selection.selected_items(&disk.items),
-                    Some(disk) => {
-                        self.filter
-                            .matched_items(&disk.items, &scope, &disk.root.path, now)
-                    }
-                    None => Vec::new(),
-                };
-                if !reviewing {
-                    sort_items(&mut results, self.sort);
-                }
-                let pages = page_count(results.len(), PAGE_SIZE).max(1);
-                let page = self.page.min(pages - 1);
-                let page_items = if reviewing {
-                    &results[..]
-                } else {
-                    page_slice(&results, page, PAGE_SIZE)
-                };
-                let selected_bytes = disk
-                    .as_ref()
-                    .map(|disk| self.selection.total_bytes(&disk.items))
-                    .unwrap_or(0);
-                let rows: Vec<AnyElement> = page_items
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| {
-                        let path = item.path.clone();
-                        let checked = self.selection.contains(&item.path);
-                        let root_path = disk
-                            .as_ref()
-                            .map(|disk| disk.root.path.clone())
-                            .unwrap_or_default();
-                        let eligible = can_trash(item, &root_path);
-                        let block_reason = trash_block_reason(item, &root_path);
-                        let title = disk
-                            .as_ref()
-                            .map(|disk| item_title(item, &disk.root.path))
-                            .unwrap_or_else(|| item.name.clone());
-                        div()
-                            .id(("cleanup-row", index))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .px_4()
-                            .py_2()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x1e293b)))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                if this.view == View::Cleanup && eligible {
-                                    this.selection.toggle(&path);
-                                    this.armed = false;
+                        )
+                        .child(
+                            button("review-folders", "Review folders".to_string(), false)
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.view = View::Cleanup;
                                     cx.notify();
-                                }
-                            }))
-                            .child(div().child(if !eligible {
-                                "—"
-                            } else if checked {
-                                "☑"
-                            } else {
-                                "☐"
-                            }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().truncate().child(title))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(rgb(0x64748b))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis_start()
-                                            .child(item.path.to_string_lossy().into_owned()),
-                                    ),
-                            )
-                            .child(div().text_sm().text_color(rgb(0xf87171)).child(
-                                match block_reason {
-                                    Some(reason) => reason.to_string(),
-                                    None => item.kind.label().to_string(),
-                                },
-                            ))
-                            .child(div().child(size_text(item.bytes)))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(0x94a3b8))
-                                    .child(age_text(now.saturating_sub(item.newest) / 86_400)),
-                            )
-                            .into_any_element()
-                    })
-                    .collect();
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .px_4()
-                            .py_2()
-                            .child(div().text_lg().child(if reviewing {
-                                "Review cleanup"
-                            } else if self.filter.trees {
-                                "Git worktrees"
-                            } else {
-                                "Cleanup"
-                            }))
-                            .child(div().text_sm().text_color(rgb(0x94a3b8)).child(format!(
-                                "{} selected · {}",
-                                count_text(self.selection.len() as u64),
-                                size_text(selected_bytes)
-                            )))
-                            .child(div().flex_1())
-                            .children((!reviewing).then(|| {
-                                button("cleanup-sort", format!("{} ↓", self.sort.label()), false)
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.sort = this.sort.toggle();
-                                        this.page = 0;
-                                        cx.notify();
-                                    }))
-                            }))
-                            .children((!reviewing && page > 0).then(|| {
-                                button("cleanup-prev", "‹ Prev".to_string(), false).on_click(
-                                    cx.listener(|this, _event, _window, cx| {
-                                        this.page = this.page.saturating_sub(1);
-                                        cx.notify();
-                                    }),
-                                )
-                            }))
-                            .children((!reviewing).then(|| {
-                                div().text_sm().text_color(rgb(0x94a3b8)).child(format!(
-                                    "Page {} of {}",
-                                    page + 1,
-                                    pages
-                                ))
-                            }))
-                            .children((!reviewing && page + 1 < pages).then(|| {
-                                button("cleanup-next", "Next ›".to_string(), false).on_click(
-                                    cx.listener(|this, _event, _window, cx| {
-                                        this.page += 1;
-                                        cx.notify();
-                                    }),
-                                )
-                            }))
-                            .children((!self.selection.is_empty()).then(|| {
-                                button("cleanup-clear", "Clear".to_string(), false).on_click(
-                                    cx.listener(|this, _event, _window, cx| {
-                                        this.selection.clear();
-                                        this.view = View::Cleanup;
-                                        cx.notify();
-                                    }),
-                                )
-                            }))
-                            .children(reviewing.then(|| {
-                                button("cleanup-back", "Back".to_string(), false).on_click(
-                                    cx.listener(|this, _event, _window, cx| {
-                                        this.view = View::Cleanup;
+                                })),
+                        ),
+                )
+                .children(rows)
+                .into_any_element()
+        } else {
+            let pages = page_count(matched_rows.len(), sidebar_page).max(1);
+            let page = self.page.min(pages - 1);
+            let start = page * sidebar_page;
+            let end = (start + sidebar_page).min(matched_rows.len());
+            let rows: Vec<AnyElement> = matched_rows[start..end]
+                .iter()
+                .enumerate()
+                .map(|(index, (path, title, kind_label, bytes, newest, eligible))| {
+                    let path = path.clone();
+                    let inspect_path = path.clone();
+                    let checked = self.selection.contains(&path);
+                    let eligible = *eligible;
+                    div()
+                        .id(("check-row", start + index))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .h(px(35.0))
+                        .child(
+                            div()
+                                .id(("check-box", start + index))
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(if checked { FRESH_HEX } else { 0x726065 }))
+                                .bg(rgb(if checked { FRESH_HEX } else { SOLID_HEX }))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(0x523037)))
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    if eligible {
+                                        this.selection.toggle(&path);
                                         this.armed = false;
                                         cx.notify();
-                                    }),
+                                    }
+                                }))
+                                .child(if checked { "✓" } else { "" }),
+                        )
+                        .child(
+                            div()
+                                .id(("check-entry", start + index))
+                                .flex_1()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(LIFTED_HEX)))
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    if let Some(disk) = this.disk.clone()
+                                        && let Some(item) = disk
+                                            .items
+                                            .iter()
+                                            .find(|item| item.path == inspect_path)
+                                    {
+                                        this.inspect = Some(inspect_item(
+                                            item,
+                                            &disk.root.path,
+                                            now_secs(),
+                                        ));
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.0))
+                                                .text_color(bone(0.64))
+                                                .child(format!(
+                                                    "{}  ·  {}",
+                                                    kind_label,
+                                                    age_text(
+                                                        now.saturating_sub(*newest) / 86_400
+                                                    )
+                                                )),
+                                        ),
                                 )
-                            }))
-                            .children(reviewing.then(|| {
-                                let label = if self.busy {
-                                    "Moving…".to_string()
-                                } else if self.armed {
-                                    format!(
-                                        "Confirm move {} · {}",
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(bone(0.72))
+                                        .child(size_text(*bytes)),
+                                ),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .h(px(28.0))
+                        .children(if self.selection.is_empty() {
+                            vec![
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(bone(0.8))
+                                    .child("Check folders for bulk cleanup")
+                                    .into_any_element(),
+                            ]
+                        } else {
+                            vec![
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!(
+                                        "{} selected · {}",
                                         count_text(self.selection.len() as u64),
                                         size_text(selected_bytes)
-                                    )
-                                } else {
-                                    "Move to Trash".to_string()
-                                };
-                                button("cleanup-trash", label, self.armed).on_click(cx.listener(
-                                    |this, _event, _window, cx| {
-                                        if this.armed {
-                                            this.move_to_trash(cx);
-                                        } else if !this.selection.is_empty() && !this.busy {
-                                            this.armed = true;
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                            }))
-                            .children((!reviewing).then(|| {
-                                button(
-                                    "cleanup-review",
-                                    "Review".to_string(),
-                                    !self.selection.is_empty(),
-                                )
-                                .on_click(cx.listener(
-                                    |this, _event, _window, cx| {
+                                    ))
+                                    .into_any_element(),
+                                button("bulk-clear", "Clear".to_string(), false)
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.selection.clear();
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
+                                button("bulk-review", "Review".to_string(), true)
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
                                         if !this.selection.is_empty() {
                                             this.view = View::Review;
                                             this.armed = false;
                                             cx.notify();
                                         }
-                                    },
-                                ))
+                                    }))
+                                    .into_any_element(),
+                            ]
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .h(px(32.0))
+                        .child(
+                            button(
+                                "cleanup-sort",
+                                format!("{} ↓", self.sort.label()),
+                                false,
+                            )
+                            .w(px(102.0))
+                            .flex()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.sort = this.sort.toggle();
+                                this.page = 0;
+                                cx.notify();
                             })),
-                    )
-                    .children(reviewing.then(|| {
+                        )
+                        .child(div().flex_1())
+                        .children((!matched_rows.is_empty()).then(|| {
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(bone(0.65))
+                                .child(format!(
+                                    "{}–{} of {}",
+                                    start + 1,
+                                    end,
+                                    count_text(matched_rows.len() as u64)
+                                ))
+                        }))
+                        .children((page > 0).then(|| {
+                            button("check-prev", "‹".to_string(), false).on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.page = this.page.saturating_sub(1);
+                                    cx.notify();
+                                },
+                            ))
+                        }))
+                        .children((page + 1 < pages).then(|| {
+                            button("check-next", "›".to_string(), false).on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.page += 1;
+                                    cx.notify();
+                                },
+                            ))
+                        })),
+                )
+                .children(if rows.is_empty() {
+                    vec![
                         div()
-                            .px_4()
-                            .py_1()
-                            .text_sm()
-                            .text_color(rgb(0x94a3b8))
-                            .child(if self.armed {
-                                "Press Confirm to move these folders to the Trash. \
-                                 Nothing is emptied; you can restore them from Trash."
+                            .py_2()
+                            .text_size(px(12.0))
+                            .text_color(bone(0.62))
+                            .child(if self.filter.trees {
+                                "No linked worktrees here"
                             } else {
-                                "Check all paths. Folders include all contents. \
-                                 Every path is revalidated before anything moves."
+                                "No matching folders here."
                             })
+                            .into_any_element(),
+                    ]
+                } else {
+                    rows
+                })
+                .into_any_element()
+        };
+
+        // Category rows: red-gradient bar = share of the largest.
+        let mut kinds: Vec<(Kind, u64, u64)> = KINDS
+            .iter()
+            .map(|kind| (*kind, sums[kind.index()].0, sums[kind.index()].1))
+            .filter(|(kind, bytes, _)| *bytes > 0 || self.filter.kind_selected(*kind))
+            .collect();
+        kinds.sort_by_key(|(_, bytes, _)| std::cmp::Reverse(*bytes));
+        let most = kinds.first().map(|(_, bytes, _)| *bytes).unwrap_or(1).max(1);
+        let inner_w = SIDEBAR_W - 40.0;
+        let category_rows: Vec<AnyElement> = kinds
+            .iter()
+            .map(|(kind, bytes, count)| {
+                let kind = *kind;
+                let selected = self.filter.kind_selected(kind);
+                let dim = if self.filter.categories != 0 && !selected {
+                    0.65
+                } else {
+                    1.0
+                };
+                let bar_w = if *bytes == 0 {
+                    0.0
+                } else {
+                    (inner_w * (*bytes as f32 / most as f32)).max(3.0)
+                };
+                div()
+                    .id(("category", kind.index()))
+                    .relative()
+                    .h(px(29.0))
+                    .rounded_lg()
+                    .bg(rgb(SOLID_HEX))
+                    .border_1()
+                    .border_color(bone(if selected { 0.8 } else { 0.0 }))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(LIFTED_HEX)))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.filter.toggle_kind(kind);
+                        this.filter_changed();
+                        cx.notify();
                     }))
                     .child(
                         div()
-                            .id("cleanup-scroll")
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .children(if rows.is_empty() {
-                                vec![
-                                    div()
-                                        .px_4()
-                                        .py_3()
-                                        .text_color(rgb(0x64748b))
-                                        .child(if reviewing {
-                                            "Nothing selected"
-                                        } else if self.filter.trees {
-                                            "No linked worktrees match in this folder"
-                                        } else {
-                                            "No cleanup candidates match in this folder"
-                                        })
-                                        .into_any_element(),
-                                ]
-                            } else {
-                                rows
-                            }),
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .h(px(29.0))
+                            .w(px(bar_w))
+                            .bg(gradient_h(
+                                with_alpha(rgb(CATEGORY_FROM_HEX).into(), dim),
+                                with_alpha(rgb(CATEGORY_TO_HEX).into(), dim),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .h(px(29.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(bone(0.96 * dim))
+                                    .child(if selected {
+                                        format!("✓  {}", kind.label())
+                                    } else {
+                                        kind.label().to_string()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(bone(0.70 * dim))
+                                    .child(count_text(*count)),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(bone(0.96 * dim))
+                                    .child(size_text(*bytes)),
+                            ),
                     )
                     .into_any_element()
-            }
-        };
-
-        let footer = self
-            .note
-            .clone()
-            .or_else(|| self.hover.clone())
-            .or_else(|| {
-                (paint_mode == MaterialMode::ThreeD)
-                    .then(|| "Drag to turn · Click to select".to_string())
             })
-            .unwrap_or_else(|| match &disk {
-                Some(disk) => match disk
-                    .items
-                    .iter()
-                    .find(|item| item.kind != Kind::Tree)
-                    .or_else(|| disk.items.first())
-                {
-                    Some(item) => {
-                        let inspect = inspect_item(item, &disk.root.path, now);
-                        format!(
-                            "Largest: {} ({}) · {} · {} · changed {} · {}",
-                            inspect.title,
-                            item.path.display(),
-                            item.kind.label(),
-                            size_text(item.bytes),
-                            age_text(inspect.age_days),
-                            item.kind.remedy()
-                        )
-                    }
-                    None => "Click to inspect · double-click to enter · Ctrl+O opens a folder"
-                        .to_string(),
-                },
-                None => "Scanning…".to_string(),
-            });
-        let can_go_up = !self.stack.is_empty();
-        let in_cleanup = self.view != View::Map;
+            .collect();
+        let kind_room = (((height - 600.0) / 33.0) as usize).clamp(1, 8);
+        let categories_overflow = kinds.len() > kind_room;
 
-        // Estimate meter: kept vs cleanup share of the shown
-        // folder, captioned with the volume's free-of-total. On
-        // Windows sizes are logical, so the tube shows capacity
-        // only and the header carries the not-space-freed line.
-        let (kept_bytes, cleanup_bytes) = match &disk {
-            Some(disk) => {
-                let node = self.current(disk);
-                (
-                    node.bytes.saturating_sub(node.bloat_bytes()),
-                    node.bloat_bytes(),
-                )
-            }
-            None => (0, 0),
+        let share = if scope_bytes > 0 {
+            matched_bytes as f64 / scope_bytes as f64
+        } else {
+            0.0
         };
-        #[cfg(windows)]
-        let (segment_a, segment_b) = (
-            150.0 * self.space.used_fraction().unwrap_or(0.0) as f32,
-            0.0,
-        );
-        #[cfg(not(windows))]
-        let (segment_a, segment_b) = {
-            let total = kept_bytes + cleanup_bytes;
-            if total == 0 {
-                (0.0, 0.0)
-            } else {
-                let kept = 150.0 * kept_bytes as f32 / total as f32;
-                (kept, 150.0 - kept)
-            }
-        };
-        let meter_caption = if self.space.total > 0 {
-            self.space.gauge_text()
+        let tube_total = root_bytes.max(1) as f32;
+        let keep_w = inner_w
+            * (root_bytes.saturating_sub(matched_bytes.min(root_bytes)) as f32 / tube_total);
+        let red_w = inner_w * (matched_bytes.min(root_bytes) as f32 / tube_total);
+        let lead = if self.scanning {
+            format!(
+                "Reading {} files",
+                count_text(disk.as_ref().map(|disk| disk.files).unwrap_or(0))
+            )
+        } else if self.filter.trees {
+            format!(
+                "{} {} to review",
+                count_text(matched_count as u64),
+                if matched_count == 1 {
+                    "worktree"
+                } else {
+                    "worktrees"
+                }
+            )
         } else {
             format!(
-                "{} kept · {} cleanup",
-                size_text(kept_bytes),
-                size_text(cleanup_bytes)
+                "{} {} to review",
+                count_text(matched_count as u64),
+                if matched_count == 1 { "folder" } else { "folders" }
             )
         };
-        let meter = div()
+        let tube_caption = if self.space.total > 0 {
+            self.space.gauge_text()
+        } else {
+            format!("{} in {}", size_text(root_bytes), root_name)
+        };
+        let denied = disk.as_ref().map(|disk| disk.denied).unwrap_or(0);
+
+        let panel: AnyElement = if reviewing {
+            let items: Vec<(String, String, u64)> = disk
+                .as_ref()
+                .map(|disk| {
+                    self.selection
+                        .selected_items(&disk.items)
+                        .iter()
+                        .map(|item| {
+                            (
+                                item_title(item, &disk.root.path),
+                                item.path.to_string_lossy().into_owned(),
+                                item.bytes,
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let count = items.len();
+            let rows: Vec<AnyElement> = items
+                .into_iter()
+                .map(|(title, path, bytes)| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .pb_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(bone(0.82))
+                                        .child(size_text(bytes)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(bone(0.70))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_start()
+                                .child(path),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .w(px(SIDEBAR_W))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px_5()
+                .py_4()
+                .child(
+                    div()
+                        .text_size(px(21.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Review cleanup"),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(bone(0.84))
+                        .child(format!(
+                            "{} {}  ·  {}",
+                            count_text(count as u64),
+                            if count == 1 { "item" } else { "items" },
+                            size_text(selected_bytes)
+                        )),
+                )
+                .child(
+                    div()
+                        .id("review-scroll")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .children(rows),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(bone(0.8))
+                        .child(if self.armed {
+                            "Press Confirm to move these folders to the Trash. \
+                             Nothing is emptied; you can restore them from Trash."
+                        } else {
+                            "Check all paths. Folders include all contents."
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            button("review-back", "Back".to_string(), false)
+                                .w(px(70.0))
+                                .h(px(34.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.view = View::Map;
+                                    this.armed = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("review-trash")
+                                .flex_1()
+                                .h(px(34.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_lg()
+                                .bg(rgb(if self.armed { BONE_HEX } else { FRESH_HEX }))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if self.armed { 0x4a0410 } else { BONE_HEX }))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(0xec2a40)))
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    if this.armed {
+                                        this.move_to_trash(cx);
+                                    } else if !this.selection.is_empty() && !this.busy {
+                                        this.armed = true;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(if self.busy {
+                                    "Moving…".to_string()
+                                } else if self.armed {
+                                    format!(
+                                        "Confirm move {} · {}",
+                                        count_text(count as u64),
+                                        size_text(selected_bytes)
+                                    )
+                                } else {
+                                    format!(
+                                        "Move {} {} to Trash",
+                                        count_text(count as u64),
+                                        if count == 1 { "item" } else { "items" }
+                                    )
+                                }),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w(px(SIDEBAR_W))
+                .flex()
+                .flex_col()
+                .px_5()
+                .py_4()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(bone(0.72))
+                                        .child(lead),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(SERIF_FAMILY)
+                                        .text_size(px(if matched_bytes >= 100_000_000_000 {
+                                            36.0
+                                        } else {
+                                            41.0
+                                        }))
+                                        .child(size_text(matched_bytes)),
+                                )
+                                .children(cfg!(windows).then(|| {
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(bone(0.72))
+                                        .child("Logical size · not space freed")
+                                })),
+                        )
+                        .child(
+                            div().w(px(88.0)).h(px(101.0)).child(
+                                canvas(
+                                    |_bounds, _window, _cx| {},
+                                    move |bounds, _state, window, _cx| {
+                                        paint_drop_logo(bounds, Some(share), window);
+                                    },
+                                )
+                                .size_full(),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .mt_2()
+                        .h(px(12.0))
+                        .flex()
+                        .flex_row()
+                        .rounded_full()
+                        .bg(rgb(SOLID_HEX))
+                        .border_1()
+                        .border_color(rgb(TUBE_BORDER_HEX))
+                        .overflow_hidden()
+                        .child(div().w(px(keep_w)).h(px(12.0)).bg(rgb(TUBE_KEEP_HEX)))
+                        .child(div().w(px(red_w)).h(px(12.0)).bg(rgb(TUBE_RED_HEX))),
+                )
+                .child(
+                    div()
+                        .mt_2()
+                        .text_size(px(12.0))
+                        .text_color(bone(0.62))
+                        .truncate()
+                        .child(tube_caption),
+                )
+                .children((denied > 0).then(|| {
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(bone(0.62))
+                        .child(format!(
+                            "Could not read all entries in {} folders.",
+                            count_text(denied)
+                        ))
+                }))
+                .child(
+                    div()
+                        .mt_3()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .child(
+                            button("source-cleanup", "Cleanup".to_string(), !self.filter.trees)
+                                .flex_1()
+                                .h(px(28.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    if this.filter.trees {
+                                        this.filter.trees = false;
+                                        this.filter_changed();
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            button(
+                                "source-trees",
+                                format!(
+                                    "Worktrees  {}",
+                                    count_text(
+                                        disk.as_ref()
+                                            .map(|disk| disk.linked_worktrees)
+                                            .unwrap_or(0)
+                                    )
+                                ),
+                                self.filter.trees,
+                            )
+                            .flex_1()
+                            .h(px(28.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                if !this.filter.trees {
+                                    this.filter.trees = true;
+                                    this.filter_changed();
+                                    cx.notify();
+                                }
+                            })),
+                        ),
+                )
+                .child(
+                    div()
+                        .mt_3()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(bone(0.82))
+                        .child("Minimum size"),
+                )
+                .child(segmented(cx, "size", &SIZE_LABELS, self.filter.size_idx, true))
+                .child(
+                    div()
+                        .mt_2()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(bone(0.82))
+                        .child("Unchanged for at least"),
+                )
+                .child(segmented(cx, "age", &AGE_LABELS, self.filter.age_idx, false))
+                .children((!self.filter.trees).then(|| {
+                    div()
+                        .mt_3()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .h(px(22.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(bone(0.84))
+                                        .child("Categories"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(bone(0.6))
+                                        .child(if self.filter.categories == 0 {
+                                            "Select one or more".to_string()
+                                        } else {
+                                            format!(
+                                                "{} selected",
+                                                self.filter.categories.count_ones()
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("categories-scroll")
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .when(categories_overflow, |style| {
+                                    style
+                                        .h(px(kind_room as f32 * 33.0))
+                                        .overflow_y_scroll()
+                                })
+                                .children(if category_rows.is_empty() {
+                                    vec![
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(bone(0.62))
+                                            .child("No matching folders here.")
+                                            .into_any_element(),
+                                    ]
+                                } else {
+                                    category_rows
+                                }),
+                        )
+                        .children(categories_overflow.then(|| {
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(bone(0.64))
+                                .child(format!("Scroll for all {} categories", kinds.len()))
+                        }))
+                        .into_any_element()
+                }))
+                .child(div().flex_1())
+                .child(bottom)
+                .into_any_element()
+        };
+
+        // Full cleanup list (the sidebar checklist's big sibling).
+        let cleanup_list: AnyElement = {
+            let pages = page_count(matched_rows.len(), PAGE_SIZE).max(1);
+            let page = self.page.min(pages - 1);
+            let start = page * PAGE_SIZE;
+            let end = (start + PAGE_SIZE).min(matched_rows.len());
+            let rows: Vec<AnyElement> = matched_rows[start..end]
+                .iter()
+                .enumerate()
+                .map(|(index, (path, title, kind_label, bytes, newest, eligible))| {
+                    let path = path.clone();
+                    let checked = self.selection.contains(&path);
+                    let eligible = *eligible;
+                    div()
+                        .id(("cleanup-row", start + index))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .px_4()
+                        .py_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(LIFTED_HEX)))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            if eligible {
+                                this.selection.toggle(&path);
+                                this.armed = false;
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(if checked { FRESH_HEX } else { 0x726065 }))
+                                .bg(rgb(if checked { FRESH_HEX } else { SOLID_HEX }))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if !eligible {
+                                    "—"
+                                } else if checked {
+                                    "✓"
+                                } else {
+                                    ""
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(div().truncate().child(title.clone()))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(bone(0.55))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis_start()
+                                        .child(path.to_string_lossy().into_owned()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(0xff8a7a))
+                                .child(kind_label.clone()),
+                        )
+                        .child(div().child(size_text(*bytes)))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(bone(0.62))
+                                .child(age_text(now.saturating_sub(*newest) / 86_400)),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .py_2()
+                        .child(
+                            div()
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if self.filter.trees {
+                                    "Git worktrees"
+                                } else {
+                                    "Cleanup"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(bone(0.62))
+                                .child(format!(
+                                    "{} selected · {}",
+                                    count_text(self.selection.len() as u64),
+                                    size_text(selected_bytes)
+                                )),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            button(
+                                "cleanup-list-sort",
+                                format!("{} ↓", self.sort.label()),
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.sort = this.sort.toggle();
+                                this.page = 0;
+                                cx.notify();
+                            })),
+                        )
+                        .children((page > 0).then(|| {
+                            button("cleanup-prev", "‹ Prev".to_string(), false).on_click(
+                                cx.listener(|this, _event, _window, cx| {
+                                    this.page = this.page.saturating_sub(1);
+                                    cx.notify();
+                                }),
+                            )
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(bone(0.62))
+                                .child(format!("Page {} of {}", page + 1, pages)),
+                        )
+                        .children((page + 1 < pages).then(|| {
+                            button("cleanup-next", "Next ›".to_string(), false).on_click(
+                                cx.listener(|this, _event, _window, cx| {
+                                    this.page += 1;
+                                    cx.notify();
+                                }),
+                            )
+                        }))
+                        .children((!self.selection.is_empty()).then(|| {
+                            button("cleanup-clear", "Clear".to_string(), false).on_click(
+                                cx.listener(|this, _event, _window, cx| {
+                                    this.selection.clear();
+                                    cx.notify();
+                                }),
+                            )
+                        }))
+                        .child(
+                            button(
+                                "cleanup-review",
+                                "Review".to_string(),
+                                !self.selection.is_empty(),
+                            )
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                if !this.selection.is_empty() {
+                                    this.view = View::Review;
+                                    this.armed = false;
+                                    cx.notify();
+                                }
+                            })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("cleanup-scroll")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .children(if rows.is_empty() {
+                            vec![
+                                div()
+                                    .py_3()
+                                    .text_color(bone(0.55))
+                                    .child(if self.filter.trees {
+                                        "No linked worktrees match in this folder"
+                                    } else {
+                                        "No cleanup candidates match in this folder"
+                                    })
+                                    .into_any_element(),
+                            ]
+                        } else {
+                            rows
+                        }),
+                )
+                .into_any_element()
+        };
+
+        let left_column = div()
+            .flex_1()
             .flex()
             .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .w(px(150.0))
-                    .h(px(10.0))
-                    .rounded_full()
-                    .bg(rgb(0x0f172a))
-                    .flex()
-                    .flex_row()
-                    .overflow_hidden()
-                    .child(div().w(px(segment_a)).h(px(10.0)).bg(rgb(0x475569)))
-                    .child(div().w(px(segment_b)).h(px(10.0)).bg(rgb(0xb91c1c))),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x94a3b8))
-                    .child(meter_caption),
-            );
-        let mode_buttons = div().flex().flex_row().gap_1().children(
-            [
-                ("mode-flat", "Flat", MaterialMode::Flat),
-                ("mode-liquid", "Liquid", MaterialMode::Liquid),
-                ("mode-3d", "3D", MaterialMode::ThreeD),
-            ]
-            .into_iter()
-            .map(|(id, label, mode)| {
-                button(id, label.to_string(), self.mode == mode)
-                    .text_sm()
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.set_mode(mode, cx);
-                    }))
-                    .into_any_element()
-            }),
-        );
+            .pl_4()
+            .child(header)
+            .child(toolbar)
+            .children(volumes_row)
+            .children(update_banner)
+            .child(if in_cleanup {
+                cleanup_list
+            } else {
+                map_element.into_any_element()
+            })
+            .child(footer);
 
         div()
             .relative()
             .size_full()
             .flex()
-            .flex_col()
-            .bg(rgb(0x0f172a))
-            .text_color(rgb(0xe2e8f0))
+            .flex_row()
+            .bg(rgb(BG_HEX))
+            .text_color(rgb(BONE_HEX))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key))
-            .child(
-                div()
-                    .h(px(HEADER_H))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .px_4()
-                    .bg(rgb(0x1e293b))
-                    .child(div().text_xl().child("🩸 Leech"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .children(crumb_elements),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(0x94a3b8))
-                                    .truncate()
-                                    .child(summary),
-                            )
-                            .children(cfg!(windows).then(|| {
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x64748b))
-                                    .child("Logical size · not space freed")
-                            })),
-                    )
-                    .child(meter)
-                    .child(mode_buttons)
-                    .child(
-                        button(
-                            "home",
-                            if cfg!(target_os = "macos") {
-                                "This Mac".to_string()
-                            } else {
-                                "Home".to_string()
-                            },
-                            false,
-                        )
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                if cfg!(target_os = "macos") {
-                                    this.set_root(PathBuf::from("/"), cx);
-                                } else if let Some(home) = crate::platform::home_dir() {
-                                    this.set_root(home, cx);
-                                }
-                            },
-                        )),
-                    )
-                    .child(
-                        button("open-folder", "Open…".to_string(), false).on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.pick_folder(cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        button(
-                            "volumes",
-                            if cfg!(windows) {
-                                "This PC".to_string()
-                            } else {
-                                "Volumes".to_string()
-                            },
-                            self.show_volumes,
-                        )
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.show_volumes = !this.show_volumes;
-                                if this.show_volumes {
-                                    this.volumes = list_volumes();
-                                }
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        button(
-                            "cleanup-toggle",
-                            if in_cleanup {
-                                "Map".to_string()
-                            } else {
-                                "Cleanup".to_string()
-                            },
-                            in_cleanup,
-                        )
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.view = if this.view == View::Map {
-                                    View::Cleanup
-                                } else {
-                                    View::Map
-                                };
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .children(can_go_up.then(|| {
-                        button("up", "Up".to_string(), false).on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.stack.pop();
-                                this.inspect = None;
-                                this.hover = None;
-                                cx.notify();
-                            },
-                        ))
-                    }))
-                    .child(
-                        button(
-                            "updates",
-                            if self.update_checking {
-                                "Checking…".to_string()
-                            } else {
-                                "Updates".to_string()
-                            },
-                            self.update.is_some(),
-                        )
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.check_updates(true, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        button(
-                            "rescan",
-                            if self.scanning {
-                                "Scanning…".to_string()
-                            } else {
-                                "Rescan".to_string()
-                            },
-                            false,
-                        )
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.start_scan(cx);
-                            },
-                        )),
-                    )
-                    .children(self.scanning.then(|| {
-                        button("cancel-scan", "Cancel".to_string(), false).on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.cancel_scan(cx);
-                            },
-                        ))
-                    })),
-            )
-            .child(toolbar)
-            .children(volumes_row)
-            .children(self.update.clone().map(|panel| {
-                let update_checking = self.update_checking;
-                let url = panel.url.clone();
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .px_4()
-                    .py_2()
-                    .bg(rgb(0x422006))
-                    .child(div().child(panel.heading.clone()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .text_color(rgb(0xfde68a))
-                            .child(panel.detail.clone()),
-                    )
-                    .children((!url.is_empty()).then(|| {
-                        button("update-open", "View release".to_string(), false).on_click(
-                            cx.listener(move |_this, _event, _window, _cx| {
-                                let url = url.clone();
-                                std::thread::spawn(move || {
-                                    crate::platform::open_path(std::path::Path::new(&url));
-                                });
-                            }),
-                        )
-                    }))
-                    .child(
-                        button(
-                            "update-dismiss",
-                            if update_checking {
-                                "Cancel".to_string()
-                            } else {
-                                "Dismiss".to_string()
-                            },
-                            false,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _event, _window, cx| {
-                                this.update = if update_checking {
-                                    Some(update_panel(&UpdateStatus::Cancelled, CURRENT_VERSION))
-                                } else {
-                                    None
-                                };
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .into_any_element()
-            }))
-            .child(main)
+            .child(left_column)
+            .children((!in_cleanup).then(|| panel))
             .children(self.menu.clone().map(|(x, y, path, is_dir)| {
                 let enter = path.clone();
                 let open = path.clone();
@@ -2505,10 +3305,10 @@ impl Render for LeechView {
                     .flex_col()
                     .gap_1()
                     .p_2()
-                    .rounded_md()
-                    .bg(rgb(0x1e293b))
+                    .rounded_lg()
+                    .bg(rgb(SOLID_HEX))
                     .border_1()
-                    .border_color(rgb(0x475569))
+                    .border_color(rgb(TUBE_BORDER_HEX))
                     .children(is_dir.then(|| {
                         button("menu-enter", "Enter".to_string(), false).on_click(cx.listener(
                             move |this, _event, _window, cx| {
@@ -2553,17 +3353,80 @@ impl Render for LeechView {
                     )
                     .into_any_element()
             }))
-            .child(
-                div()
-                    .h(px(FOOTER_H))
-                    .flex()
-                    .items_center()
-                    .px_4()
-                    .bg(rgb(0x1e293b))
-                    .text_sm()
-                    .text_color(rgb(0x94a3b8))
-                    .child(div().truncate().child(footer)),
-            )
+    }
+}
+
+/// Segmented range pills (Minimum size / Unchanged for at least):
+/// solid track, selected pill `0x513339`, click sets the step.
+fn segmented(
+    cx: &mut Context<LeechView>,
+    id: &'static str,
+    labels: &[&str; 5],
+    selected: usize,
+    is_size: bool,
+) -> Div {
+    let cells: Vec<AnyElement> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let active = index == selected;
+            div()
+                .id((id, index))
+                .flex_1()
+                .h(px(25.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .bg(rgb(if active { PILL_ON_HEX } else { SOLID_HEX }))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(bone(if active { 1.0 } else { 0.75 }))
+                .cursor_pointer()
+                .hover(move |style| {
+                    style.bg(rgb(if active {
+                        PILL_ON_HOVER_HEX
+                    } else {
+                        LIFTED_HEX
+                    }))
+                })
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    if is_size {
+                        this.filter.size_idx = index;
+                    } else {
+                        this.filter.age_idx = index;
+                    }
+                    this.filter_changed();
+                    cx.notify();
+                }))
+                .child(label.to_string())
+                .into_any_element()
+        })
+        .collect();
+    div()
+        .mt_1()
+        .flex()
+        .flex_row()
+        .p_1()
+        .rounded_lg()
+        .bg(rgb(SOLID_HEX))
+        .children(cells)
+}
+
+/// Every loose file under `node`, for the 3D largest-files list.
+fn collect_files_ui(node: &Node, out: &mut Vec<(String, PathBuf, u64, u64)>) {
+    for file in &node.loose {
+        if file.bytes > 0 {
+            out.push((
+                file.name.clone(),
+                file.path.clone(),
+                file.bytes,
+                file.modified,
+            ));
+        }
+    }
+    for child in &node.children {
+        collect_files_ui(child, out);
     }
 }
 
@@ -2586,6 +3449,15 @@ fn gradient(top: Hsla, bottom: Hsla) -> Background {
         180.0,
         linear_color_stop(top, 0.0),
         linear_color_stop(bottom, 1.0),
+    )
+}
+
+/// Horizontal gradient, left colour first (category bars).
+fn gradient_h(left: Hsla, right: Hsla) -> Background {
+    linear_gradient(
+        90.0,
+        linear_color_stop(left, 0.0),
+        linear_color_stop(right, 1.0),
     )
 }
 
@@ -2617,13 +3489,36 @@ fn paint_text(
     font_px: f32,
     color: Hsla,
 ) {
+    paint_text_styled(window, cx, position, text, font_px, color, false, false);
+}
+
+/// Canvas text; `serif` swaps the family to the platform serif
+/// (New York / Georgia / DejaVu Serif), `semibold` the weight.
+#[allow(clippy::too_many_arguments)]
+fn paint_text_styled(
+    window: &mut Window,
+    cx: &mut App,
+    position: Point<Pixels>,
+    text: &str,
+    font_px: f32,
+    color: Hsla,
+    serif: bool,
+    semibold: bool,
+) {
     if text.is_empty() {
         return;
     }
     let shared: SharedString = text.to_string().into();
+    let mut font = window.text_style().font();
+    if serif {
+        font.family = SERIF_FAMILY.into();
+    }
+    if semibold {
+        font.weight = FontWeight::SEMIBOLD;
+    }
     let run = TextRun {
         len: shared.len(),
-        font: window.text_style().font(),
+        font,
         color,
         ..Default::default()
     };
@@ -2660,21 +3555,25 @@ fn paint_polygon(
     }
 }
 
-fn paint_polygon_stroke(
+fn paint_polyline(
     window: &mut Window,
     origin: Point<Pixels>,
     points: &[MatPoint],
+    width: f32,
     color: Hsla,
+    close: bool,
 ) {
     if points.len() < 2 {
         return;
     }
-    let mut builder = PathBuilder::stroke(px(1.0));
+    let mut builder = PathBuilder::stroke(px(width));
     builder.move_to(origin + point(px(points[0].x as f32), px(points[0].y as f32)));
     for vertex in &points[1..] {
         builder.line_to(origin + point(px(vertex.x as f32), px(vertex.y as f32)));
     }
-    builder.close();
+    if close {
+        builder.close();
+    }
     if let Ok(path) = builder.build() {
         window.paint_path(path, color);
     }
@@ -2689,103 +3588,267 @@ fn rect_corners(rect: Rect) -> [MatPoint; 4] {
     ]
 }
 
-fn paint_label(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    if tile.rect.w > 72.0 && tile.rect.h > 34.0 {
-        let max_chars = (tile.rect.w / 7.0) as usize;
-        let color = with_alpha(rgb(0xf8fafc).into(), 0.95 * tile.alpha);
-        paint_text(
+/// Blood drop in `bounds`: the logo (level `None`, full red
+/// gradient + highlight) or the sidebar gauge (liquid fills
+/// `level` under a wavy surface, dark glass above, rim stroke).
+fn paint_drop_logo(bounds: Bounds<Pixels>, level: Option<f64>, window: &mut Window) {
+    let origin = bounds.origin;
+    let width = f32::from(bounds.size.width) as f64;
+    let height = f32::from(bounds.size.height) as f64;
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let outline = drop_outline(width, height);
+    let fill = level.unwrap_or(1.0).clamp(0.0, 1.0);
+    if level.is_some() {
+        // Dark glass body, then the liquid below the surface.
+        paint_polygon(
             window,
-            cx,
-            origin + point(px(tile.rect.x as f32 + 7.0), px(tile.rect.y as f32 + 5.0)),
-            &truncate_to(&tile.label, max_chars),
-            13.0,
-            color,
+            origin,
+            &outline,
+            gradient(rgb(0x2a0d12).into(), rgb(0x170609).into()),
         );
-        paint_text(
+        let surface_y = height * (1.0 - fill);
+        let steps = 24usize;
+        let mut liquid: Vec<MatPoint> = (0..=steps)
+            .map(|step| {
+                let x = width * step as f64 / steps as f64;
+                let wave = (x * 0.11).sin() * 2.2 + (x * 0.23).cos() * 1.2;
+                MatPoint::new(x, (surface_y + wave).clamp(0.0, height))
+            })
+            .collect();
+        // Clip the liquid polygon to the drop by walking the
+        // outline below the surface between the surface ends.
+        let below: Vec<MatPoint> = outline
+            .iter()
+            .filter(|point| point.y >= surface_y)
+            .copied()
+            .collect();
+        if fill > 0.001 && !below.is_empty() {
+            liquid.extend(below);
+            paint_polygon(
+                window,
+                origin,
+                &liquid,
+                gradient(rgb(0xe01731).into(), rgb(0x5a0412).into()),
+            );
+        }
+    } else {
+        paint_polygon(
             window,
-            cx,
-            origin + point(px(tile.rect.x as f32 + 7.0), px(tile.rect.y as f32 + 23.0)),
-            &size_text(tile.bytes),
-            11.0,
-            with_alpha(rgb(0xe2e8f0).into(), 0.75 * tile.alpha),
+            origin,
+            &outline,
+            gradient(rgb(0xe01731).into(), rgb(0x5a0412).into()),
+        );
+    }
+    paint_polyline(
+        window,
+        origin,
+        &outline,
+        1.2,
+        with_alpha(rgb(0xff7a6a).into(), 0.45),
+        true,
+    );
+    // Specular highlight on the belly.
+    let highlight = Bounds {
+        origin: origin
+            + point(
+                px((width * 0.26) as f32),
+                px((height * 0.56) as f32),
+            ),
+        size: size(px((width * 0.20) as f32), px((height * 0.20) as f32)),
+    };
+    window.paint_quad(
+        fill(highlight, with_alpha(rgb(0xffffff).into(), 0.28))
+            .corner_radii(px((width * 0.10) as f32)),
+    );
+}
+
+/// Marble vein strokes across a tile: seeded wandering polylines
+/// in translucent bone, denser/brighter on wet red marble. This
+/// is the stroke approximation of the shader's caustic web; the
+/// CPU shot samples the same field per pixel (`marble_vein`).
+fn paint_veins(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    rect: Rect,
+    seed: u64,
+    strength: f32,
+    alpha: f32,
+) {
+    if rect.w < 36.0 || rect.h < 28.0 {
+        return;
+    }
+    let area = rect.w * rect.h;
+    let count = ((area / 9000.0) as usize).clamp(3, 11);
+    for index in 0..count {
+        let line = vein_polyline(seed, rect.w, rect.h, index);
+        let points: Vec<MatPoint> = line
+            .into_iter()
+            .map(|point| MatPoint::new(rect.x + point.x, rect.y + point.y))
+            .collect();
+        // Sample the field at the midpoint so some veins glow
+        // and others stay faint, like contour crests vs pools.
+        let mid = points[points.len() / 2];
+        let crest = marble_vein(
+            seed,
+            (mid.x - rect.x) as f32,
+            (mid.y - rect.y) as f32,
+            (rect.w.min(rect.h) as f32 * 0.55).clamp(36.0, 110.0),
+        );
+        let width = 0.8 + crest * 1.6;
+        paint_polyline(
+            window,
+            origin,
+            &points,
+            width,
+            with_alpha(rgb(BONE_HEX).into(), alpha * strength * (0.25 + 0.75 * crest)),
+            false,
         );
     }
 }
 
-/// A folder frame: near-black gradient, rim, and the head band
-/// with its title. Children paint over the interior afterwards
-/// (frames precede children in the tile list).
-fn paint_frame(
-    tile: &Tile,
-    mode: MaterialMode,
-    origin: Point<Pixels>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let rim = bounds_of(origin, tile.rect, 0.0);
-    window.paint_quad(
-        fill(rim, with_alpha(rgb(0x475569).into(), 0.35 * tile.alpha)).corner_radii(px(6.0)),
-    );
-    let body = bounds_of(origin, tile.rect, 1.0);
+fn paint_label(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    // Hero label on a large cleanup tile (upstream label()).
+    if tile.is_item && tile.rect.w > 174.0 && tile.rect.h > 111.0 {
+        let big = tile.rect.w > 260.0 && tile.rect.h > 150.0;
+        let number = if big { 36.0 } else { 24.0 };
+        let base = tile.rect.y + tile.rect.h - if big { 100.0 } else { 85.0 };
+        let max_chars = (tile.rect.w / 8.5) as usize;
+        paint_text_styled(
+            window,
+            cx,
+            origin + point(px(tile.rect.x as f32 + 14.0), px(base as f32)),
+            &truncate_to(&tile.hero_title, max_chars),
+            14.0,
+            with_alpha(rgb(BONE_HEX).into(), tile.alpha),
+            false,
+            true,
+        );
+        paint_text(
+            window,
+            cx,
+            origin + point(px(tile.rect.x as f32 + 14.0), px(base as f32 + 20.0)),
+            &truncate_to(&tile.hero_detail, max_chars),
+            12.0,
+            with_alpha(rgb(BONE_HEX).into(), 0.80 * tile.alpha),
+        );
+        paint_text_styled(
+            window,
+            cx,
+            origin + point(px(tile.rect.x as f32 + 14.0), px(base as f32 + 39.0)),
+            &size_text(tile.bytes),
+            number,
+            with_alpha(rgb(BONE_HEX).into(), tile.alpha),
+            true,
+            false,
+        );
+        return;
+    }
+    if tile.rect.w > 46.0 && tile.rect.h > 22.0 {
+        let size = if tile.rect.w > 140.0 && tile.rect.h > 80.0 {
+            13.0
+        } else {
+            11.0
+        };
+        let max_chars = (tile.rect.w / 7.0) as usize;
+        paint_text_styled(
+            window,
+            cx,
+            origin + point(px(tile.rect.x as f32 + 7.0), px(tile.rect.y as f32 + 5.0)),
+            &truncate_to(&tile.label, max_chars),
+            size,
+            with_alpha(rgb(BONE_HEX).into(), tile.alpha),
+            false,
+            true,
+        );
+        if tile.rect.h > 40.0 {
+            paint_text(
+                window,
+                cx,
+                origin
+                    + point(
+                        px(tile.rect.x as f32 + 7.0),
+                        px(tile.rect.y as f32 + 5.0 + size * 1.35),
+                    ),
+                &size_text(tile.bytes),
+                11.0,
+                with_alpha(rgb(BONE_HEX).into(), 0.91 * tile.alpha),
+            );
+        }
+    }
+}
+
+/// A folder frame: near-black body, faint rim, head band with
+/// the name left and size right. Children paint over afterwards.
+fn paint_frame(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let body = bounds_of(origin, tile.rect, 0.5);
     if body.size.width <= px(0.0) || body.size.height <= px(0.0) {
         return;
     }
-    let background = if mode == MaterialMode::Liquid {
-        let stops = glass_stops(GLASS_TINT);
-        gradient(
-            hsla_of(stops[0].color.scaled(0.55), tile.alpha),
-            hsla_of(stops[2].color.scaled(0.55), tile.alpha),
+    window.paint_quad(
+        fill(
+            body,
+            gradient(
+                with_alpha(rgb(0x171114).into(), tile.alpha),
+                with_alpha(rgb(0x0d090a).into(), tile.alpha),
+            ),
         )
-    } else {
-        gradient(
-            with_alpha(rgb(0x141c2c).into(), tile.alpha),
-            with_alpha(rgb(0x070b14).into(), tile.alpha),
-        )
-    };
-    window.paint_quad(fill(body, background).corner_radii(px(5.0)));
+        .corner_radii(px(11.0)),
+    );
+    paint_polyline(
+        window,
+        origin,
+        &rect_corners(tile.rect),
+        1.0,
+        with_alpha(rgb(BONE_HEX).into(), 0.14 * tile.alpha),
+        true,
+    );
     if tile.head_height > 0.0 {
-        let head = Rect::new(tile.rect.x, tile.rect.y, tile.rect.w, tile.head_height);
-        window.paint_quad(
-            fill(
-                bounds_of(origin, head, 1.0),
-                gradient(
-                    with_alpha(rgb(0xe7e5e4).into(), 0.08 * tile.alpha),
-                    with_alpha(rgb(0xe7e5e4).into(), 0.02 * tile.alpha),
-                ),
-            )
-            .corner_radii(px(5.0)),
-        );
         let (font_px, alpha) = if tile.depth == 0 {
             (12.5, 0.92)
         } else {
             (11.0, 0.62)
         };
-        let title = if tile.rect.w > 170.0 {
-            format!("{}  ·  {}", tile.label, size_text(tile.bytes))
-        } else {
-            tile.label.clone()
-        };
+        let size_label = size_text(tile.bytes);
+        let size_width = size_label.len() as f32 * 6.2;
+        paint_text_styled(
+            window,
+            cx,
+            origin
+                + point(
+                    px(tile.rect.x as f32 + 9.0),
+                    px(tile.rect.y as f32 + (tile.head_height as f32 - font_px) * 0.5),
+                ),
+            &truncate_to(
+                &tile.label,
+                ((tile.rect.w - size_width as f64 - 26.0) / 7.0).max(1.0) as usize,
+            ),
+            font_px,
+            with_alpha(rgb(BONE_HEX).into(), alpha * tile.alpha),
+            false,
+            true,
+        );
         paint_text(
             window,
             cx,
             origin
                 + point(
-                    px(tile.rect.x as f32 + 8.0),
-                    px(tile.rect.y as f32 + (tile.head_height as f32 - font_px) * 0.5),
+                    px(tile.rect.x as f32 + tile.rect.w as f32 - 8.0 - size_width),
+                    px(tile.rect.y as f32 + (tile.head_height as f32 - 11.0) * 0.5),
                 ),
-            &truncate_to(&title, (tile.rect.w / 6.5) as usize),
-            font_px,
-            with_alpha(rgb(0xe7e5e4).into(), alpha * tile.alpha),
+            &size_label,
+            11.0,
+            with_alpha(rgb(BONE_HEX).into(), alpha * 0.62 * tile.alpha),
         );
     }
 }
 
-/// A liquid vessel: glass gradient, wavy liquid surface with the
-/// skin strip and depth gradient, highlight streak and rim. A
-/// dry tile is tinted glass with a faint streak. This is the
-/// CPU approximation of the upstream shader material.
+/// A liquid marble vessel: tinted glass, marble veins, wavy
+/// surface with skin strip, depth-graded red body, top light
+/// band, inner glow rim. Dry tiles are muted marble by tint.
 fn paint_vessel(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    let body = bounds_of(origin, tile.rect, 1.0);
+    let body = bounds_of(origin, tile.rect, 0.5);
     if body.size.width <= px(0.0) || body.size.height <= px(0.0) {
         return;
     }
@@ -2802,13 +3865,19 @@ fn paint_vessel(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mu
                 hsla_of(stops[2].color, tile.alpha),
             ),
         )
-        .corner_radii(px(4.0)),
+        .corner_radii(px(9.0)),
     );
     let rect = Rect::new(
         tile.rect.x + 1.0,
         tile.rect.y + 1.0,
         (tile.rect.w - 2.0).max(0.0),
         (tile.rect.h - 2.0).max(0.0),
+    );
+    let seed = seed_of(
+        tile.path()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| tile.label.clone())
+            .as_str(),
     );
     let vessel = Vessel::with_level(rect.w, rect.h, tile.level);
     if tile.level > 0.001 && vessel.depth > 0.5 {
@@ -2841,6 +3910,8 @@ fn paint_vessel(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mu
                 hsla_of(liquid_color(vessel.depth as f32, reach), tile.alpha),
             ),
         );
+        // Marble veins over the liquid, brighter than dry glass.
+        paint_veins(window, origin, rect, seed, 0.55, tile.alpha);
         // Skin strip: the far surface band, one lip above the front.
         let mut skin: Vec<MatPoint> = surface
             .iter()
@@ -2856,52 +3927,65 @@ fn paint_vessel(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mu
                 hsla_of(skin_color(1.0), tile.alpha),
             ),
         );
-        if rect.w > 24.0 && vessel.depth > 18.0 {
-            let streak = Rect::new(
-                rect.x + 6.0,
-                rect.y + vessel.surface_y + 5.0,
-                3.0,
-                vessel.depth - 10.0,
-            );
-            window.paint_quad(
-                fill(
-                    bounds_of(origin, streak, 0.0),
-                    with_alpha(rgb(0xffffff).into(), 0.10 * tile.alpha),
-                )
-                .corner_radii(px(2.0)),
-            );
-        }
-    } else if rect.w > 24.0 && rect.h > 18.0 {
-        // Dry glass: a faint highlight streak down the vessel.
-        let streak = Rect::new(rect.x + 6.0, rect.y + 5.0, 3.0, rect.h - 10.0);
+        // Top light band and inner glow rim.
+        let band = Rect::new(rect.x, rect.y, rect.w, 7.0_f64.min(rect.h));
         window.paint_quad(
             fill(
-                bounds_of(origin, streak, 0.0),
-                with_alpha(rgb(0xffffff).into(), 0.06 * tile.alpha),
+                bounds_of(origin, band, 0.0),
+                gradient(
+                    with_alpha(rgb(0xff8a7a).into(), 0.30 * tile.alpha),
+                    with_alpha(rgb(0xff8a7a).into(), 0.0),
+                ),
             )
-            .corner_radii(px(2.0)),
+            .corner_radii(px(9.0)),
+        );
+        paint_polyline(
+            window,
+            origin,
+            &rect_corners(rect),
+            2.0,
+            with_alpha(rgb(FRESH_HEX).into(), 0.55 * tile.alpha),
+            true,
+        );
+    } else {
+        paint_veins(window, origin, rect, seed, 0.34, tile.alpha);
+        paint_polyline(
+            window,
+            origin,
+            &rect_corners(rect),
+            1.0,
+            with_alpha(rgb(BONE_HEX).into(), 0.16 * tile.alpha),
+            true,
         );
     }
-    paint_polygon_stroke(
-        window,
-        origin,
-        &rect_corners(rect),
-        with_alpha(rgb(0xe7e5e4).into(), 0.18 * tile.alpha),
-    );
     paint_label(tile, origin, window, cx);
 }
 
-/// The 3D cutaway: detail-layout cells as extruded slabs, one
-/// layer per frame depth, sides shaded under their roofs. Painted
-/// layer by layer so a deeper layer's sides cover the roof below.
-fn paint_tiles_3d(tiles: &[Tile], origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
+/// The 3D cutaway: three isometric slabs (detail frames per
+/// layer), red branch region, dark grey rest, vein tube between
+/// layer anchors with glow, LEVEL gutter labels, dark chips.
+fn paint_tiles_3d(
+    tiles: &[Tile],
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let origin: Point<Pixels> = bounds.origin;
+    let map = Rect::new(
+        0.0,
+        0.0,
+        f32::from(bounds.size.width) as f64,
+        f32::from(bounds.size.height) as f64,
+    );
     let layers = tiles
         .iter()
-        .map(|tile| tile.depth as usize + 1)
+        .map(|tile| (tile.depth as usize).min(2) + 1)
         .max()
         .unwrap_or(0);
+    // Anchor per layer: centre of its largest wet depth-0 tile.
+    let mut anchors: Vec<MatPoint> = Vec::new();
     for layer in 0..layers {
-        for tile in tiles.iter().filter(|tile| tile.depth as usize == layer) {
+        for tile in tiles.iter().filter(|tile| (tile.depth as usize).min(2) == layer) {
             let Some(faces) = tile.faces else {
                 continue;
             };
@@ -2916,7 +4000,7 @@ fn paint_tiles_3d(tiles: &[Tile], origin: Point<Pixels>, window: &mut Window, cx
                 paint_polygon(window, origin, &polygon, color.into());
             }
         }
-        for tile in tiles.iter().filter(|tile| tile.depth as usize == layer) {
+        for tile in tiles.iter().filter(|tile| (tile.depth as usize).min(2) == layer) {
             let Some(faces) = tile.faces else {
                 continue;
             };
@@ -2925,43 +4009,217 @@ fn paint_tiles_3d(tiles: &[Tile], origin: Point<Pixels>, window: &mut Window, cx
                 tile.alpha,
             );
             paint_polygon(window, origin, &faces.roof, color.into());
+            // Marble veins sheared onto the roof: vein walks in
+            // tile space, bilinearly mapped to the roof quad.
+            if tile.rect.w > 60.0 && tile.rect.h > 36.0 {
+                let seed = seed_of(
+                    tile.path()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| tile.label.clone())
+                        .as_str(),
+                );
+                let wet = tile.level > 0.001 || tile.is_item;
+                for index in 0..4 {
+                    let line = vein_polyline(seed, tile.rect.w, tile.rect.h, index);
+                    let points: Vec<MatPoint> = line
+                        .into_iter()
+                        .map(|point| {
+                            let u = point.x / tile.rect.w.max(1.0);
+                            let v = point.y / tile.rect.h.max(1.0);
+                            let top = MatPoint::new(
+                                faces.roof[0].x + (faces.roof[1].x - faces.roof[0].x) * u,
+                                faces.roof[0].y + (faces.roof[1].y - faces.roof[0].y) * u,
+                            );
+                            let bottom = MatPoint::new(
+                                faces.roof[3].x + (faces.roof[2].x - faces.roof[3].x) * u,
+                                faces.roof[3].y + (faces.roof[2].y - faces.roof[3].y) * u,
+                            );
+                            MatPoint::new(
+                                top.x + (bottom.x - top.x) * v,
+                                top.y + (bottom.y - top.y) * v,
+                            )
+                        })
+                        .collect();
+                    paint_polyline(
+                        window,
+                        origin,
+                        &points,
+                        1.1,
+                        with_alpha(
+                            rgb(if wet { 0xff8a7a } else { BONE_HEX }).into(),
+                            tile.alpha * if wet { 0.40 } else { 0.16 },
+                        ),
+                        false,
+                    );
+                }
+            }
+            paint_polyline(
+                window,
+                origin,
+                &faces.roof,
+                1.0,
+                with_alpha(rgb(BONE_HEX).into(), 0.18 * tile.alpha),
+                true,
+            );
             if tile.selected {
-                paint_polygon_stroke(
+                paint_polyline(
                     window,
                     origin,
                     &faces.roof,
-                    with_alpha(rgb(0xf8fafc).into(), tile.alpha),
+                    2.0,
+                    with_alpha(rgb(BONE_HEX).into(), tile.alpha),
+                    true,
                 );
             }
+        }
+        // LEVEL label in the left gutter + anchor for the tube.
+        let target = layer_target(map, layer, layers.max(1));
+        let label_y = target.y + target.h / 2.0 - 30.0;
+        let layer_tiles: Vec<&Tile> = tiles
+            .iter()
+            .filter(|tile| tile.depth as usize == layer)
+            .collect();
+        if let Some(largest) = layer_tiles.iter().max_by_key(|tile| tile.bytes) {
+            paint_text_styled(
+                window,
+                cx,
+                origin + point(px(4.0), px(label_y as f32)),
+                &format!("LEVEL 0{}", layer + 1),
+                10.5,
+                with_alpha(rgb(0xff7782).into(), 1.0),
+                false,
+                true,
+            );
+            paint_text_styled(
+                window,
+                cx,
+                origin + point(px(4.0), px(label_y as f32 + 18.0)),
+                &truncate_to(&largest.label, 14),
+                14.0,
+                rgb(BONE_HEX).into(),
+                false,
+                true,
+            );
+            paint_text(
+                window,
+                cx,
+                origin + point(px(4.0), px(label_y as f32 + 39.0)),
+                &size_text(largest.bytes),
+                12.0,
+                rgb(0xcaa7ac).into(),
+            );
+        }
+        if let Some(anchor_tile) = tiles
+            .iter()
+            .filter(|tile| {
+                tile.depth as usize == layer && (tile.is_item || tile.level > 0.5)
+            })
+            .max_by_key(|tile| tile.bytes)
+            .or_else(|| {
+                tiles
+                    .iter()
+                    .filter(|tile| tile.depth as usize == layer)
+                    .max_by_key(|tile| tile.bytes)
+            })
+            && let Some(faces) = anchor_tile.faces
+        {
+            let center = MatPoint::new(
+                faces.roof.iter().map(|p| p.x).sum::<f64>() / 4.0,
+                faces.roof.iter().map(|p| p.y).sum::<f64>() / 4.0,
+            );
+            anchors.push(center);
+        }
+        // Dark label chips on large depth-0 tiles.
+        for tile in tiles.iter().filter(|tile| tile.depth as usize == layer) {
+            let Some(faces) = tile.faces else {
+                continue;
+            };
             let roof_w = faces.roof.iter().map(|p| p.x).fold(f64::MIN, f64::max)
                 - faces.roof.iter().map(|p| p.x).fold(f64::MAX, f64::min);
             let roof_h = faces.roof.iter().map(|p| p.y).fold(f64::MIN, f64::max)
                 - faces.roof.iter().map(|p| p.y).fold(f64::MAX, f64::min);
-            if roof_w > 72.0 && roof_h > 26.0 {
-                let at = origin
-                    + point(
-                        px(faces.roof[0].x as f32 + 6.0),
-                        px(faces.roof[0].y as f32 + 4.0),
-                    );
-                paint_text(
-                    window,
-                    cx,
-                    at,
-                    &truncate_to(&tile.label, (roof_w / 7.0) as usize),
-                    12.0,
-                    with_alpha(rgb(0xf8fafc).into(), 0.95 * tile.alpha),
-                );
-                if roof_h > 44.0 {
-                    paint_text(
-                        window,
-                        cx,
-                        at + point(px(0.0), px(17.0)),
-                        &size_text(tile.bytes),
-                        11.0,
-                        with_alpha(rgb(0xe2e8f0).into(), 0.75 * tile.alpha),
-                    );
-                }
+            if roof_w < 90.0 || roof_h < 30.0 {
+                continue;
             }
+            let center = MatPoint::new(
+                faces.roof.iter().map(|p| p.x).sum::<f64>() / 4.0,
+                faces.roof.iter().map(|p| p.y).sum::<f64>() / 4.0,
+            );
+            let chip_w = (roof_w - 12.0).min(155.0);
+            let chip = Rect::new(center.x - chip_w / 2.0, center.y - 21.0, chip_w, 43.0);
+            window.paint_quad(
+                fill(
+                    bounds_of(origin, chip, 0.0),
+                    with_alpha(rgb(BG_HEX).into(), 0.91 * tile.alpha),
+                )
+                .corner_radii(px(5.0)),
+            );
+            paint_text_styled(
+                window,
+                cx,
+                origin + point(px(chip.x as f32 + 7.0), px(chip.y as f32 + 3.0)),
+                &truncate_to(&tile.label, (chip_w / 8.5) as usize),
+                14.0,
+                with_alpha(rgb(BONE_HEX).into(), tile.alpha),
+                false,
+                true,
+            );
+            paint_text(
+                window,
+                cx,
+                origin + point(px(chip.x as f32 + 7.0), px(chip.y as f32 + 23.0)),
+                &size_text(tile.bytes),
+                12.0,
+                with_alpha(rgb(0xffc9c4).into(), tile.alpha),
+            );
+        }
+    }
+    // Vein tube between anchors: glow, core, nodes, funnel.
+    if anchors.len() > 1 {
+        let path = vein_path(&anchors);
+        paint_polyline(
+            window,
+            origin,
+            &path,
+            11.0,
+            with_alpha(rgb(FRESH_HEX).into(), 0.16),
+            false,
+        );
+        paint_polyline(
+            window,
+            origin,
+            &path,
+            6.0,
+            with_alpha(rgb(FRESH_HEX).into(), 0.35),
+            false,
+        );
+        paint_polyline(
+            window,
+            origin,
+            &path,
+            2.6,
+            with_alpha(rgb(0xff4654).into(), 0.95),
+            false,
+        );
+        for (index, point) in path.iter().enumerate() {
+            if index % 7 == 3 {
+                let node = Bounds {
+                    origin: origin + point(px(point.x as f32 - 2.6), px(point.y as f32 - 2.6)),
+                    size: size(px(5.2), px(5.2)),
+                };
+                window.paint_quad(
+                    fill(node, with_alpha(rgb(0xff8a7a).into(), 0.9)).corner_radii(px(2.6)),
+                );
+            }
+        }
+        if let Some(top) = anchors.last() {
+            let funnel = Bounds {
+                origin: origin + point(px(top.x as f32 - 9.0), px(top.y as f32 - 5.0)),
+                size: size(px(18.0), px(10.0)),
+            };
+            window.paint_quad(
+                fill(funnel, with_alpha(rgb(FRESH_HEX).into(), 0.35)).corner_radii(px(5.0)),
+            );
         }
     }
 }
@@ -2975,8 +4233,26 @@ fn paint_tiles(
 ) {
     let origin: Point<Pixels> = bounds.origin;
     if mode == MaterialMode::ThreeD {
-        paint_tiles_3d(tiles, origin, window, cx);
+        paint_tiles_3d(tiles, bounds, window, cx);
         return;
+    }
+    // Halo pass under strongly wet tiles.
+    for tile in tiles {
+        if !tile.is_group && tile.level > 0.5 && tile.rect.w > 0.0 {
+            let halo = Rect::new(
+                tile.rect.x - 7.0,
+                tile.rect.y - 7.0,
+                tile.rect.w + 14.0,
+                tile.rect.h + 14.0,
+            );
+            window.paint_quad(
+                fill(
+                    bounds_of(origin, halo, 0.0),
+                    with_alpha(rgb(FRESH_HEX).into(), 0.16 * tile.alpha),
+                )
+                .corner_radii(px(14.0)),
+            );
+        }
     }
     for tile in tiles {
         if tile.rect.w <= 0.0 || tile.rect.h <= 0.0 {
@@ -2985,23 +4261,18 @@ fn paint_tiles(
         if tile.selected {
             window.paint_quad(
                 fill(
-                    bounds_of(origin, tile.rect, 0.0),
-                    with_alpha(rgb(0xf8fafc).into(), tile.alpha),
+                    bounds_of(origin, tile.rect, -1.5),
+                    with_alpha(rgb(BONE_HEX).into(), tile.alpha),
                 )
-                .corner_radii(px(4.0)),
+                .corner_radii(px(10.0)),
             );
         }
         if tile.is_group {
-            paint_frame(tile, mode, origin, window, cx);
-        } else if mode == MaterialMode::Liquid {
-            paint_vessel(tile, origin, window, cx);
+            paint_frame(tile, origin, window, cx);
         } else {
-            let body = bounds_of(origin, tile.rect, 1.0);
-            if body.size.width <= px(0.0) || body.size.height <= px(0.0) {
-                continue;
-            }
-            window.paint_quad(fill(body, with_alpha(tile.color, tile.alpha)).corner_radii(px(3.0)));
-            paint_label(tile, origin, window, cx);
+            // Flat and Liquid both paint the marble vessel; the
+            // upstream flat map is the liquid material.
+            paint_vessel(tile, origin, window, cx);
         }
     }
 }

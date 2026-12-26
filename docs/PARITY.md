@@ -137,10 +137,37 @@ need a real-window verdict on a desktop.
 | Windows build in CI | windows-2025 job | DONE — windows-latest clippy/test/release/CLI smoke, own rust-cache key | `.github/workflows/windows.yml` |
 | Test suite | `blood test` (1,761-line suite + desktop/Linux suites) | PARTIAL — engine unit tests for scan/classify/treemap/format | `leech_tests.blood` |
 
+## Visual fidelity
+
+Added in the Wave 5 redirect: the earlier rows measured
+behaviour, not look — the window was slate-blue with a toolbar
+where upstream is near-black/bone/blood with a right panel.
+These rows score the rebuild against the upstream reference
+screenshots (`docs/treemap.jpg`, `docs/leech.png`,
+`docs/review.jpg`) and `look.blood` tokens. Proof is the CI
+`visual-proof` artifact: `--shot` renders the full 1440x900
+window layout headless (flat + 3D) from a screenshot-shaped
+fixture; the upstream screenshots are not committed. Every row
+stays PARTIAL until a human compares the artifact and a real
+window side by side — green CI does not prove the look.
+
+| Feature | Upstream | Port | Source |
+|---|---|---|---|
+| Layout / header | drop logo + serif wordmark, breadcrumb pills, search pill, Flat\|3D\|Rescan, All files\|Matches only, 340pt right panel, footer hint + files-in-seconds | PARTIAL — layout/tokens rebuilt to `look.blood` proportions (PAD 16, TOP 100, FOOT 40, PANEL 340); navigation pills (Volumes/Home/Folder…/Cleanup) are extra vs macOS reference; real-window verdict owed | `look.blood` |
+| Sidebar panel | N folders to review, serif total, drop gauge, tube, Cleanup\|Worktrees, size/age segmented pills, category proportion bars, bulk checklist / largest files | PARTIAL — all wired to real filter/selection state; category bars are gradient rects (no liquid bar shader), checklist page size is height-derived, inspect card replaces the list as upstream | `look.blood` |
+| Tiles / marble texture | rounded nested frames, liquid marble veins, red bloat marble + glow rim + top light, muted extension marble, hero label | PARTIAL — deterministic seeded value-noise contour veins (per-pixel in `--shot`/`--render` liquid, stroke polylines in GPUI canvas); approximation of the shader caustic web, not pixel-identical, no bubbles/refraction | `liquid.blood`, `look.blood` |
+| Typography | New York serif wordmark/total/hero sizes, system sans UI | PARTIAL — GPUI family names: New York (macOS) / Georgia (Windows) / DejaVu Serif (Linux), no embedded/downloaded font; `--shot` text is a stroke font, not the real faces | `look.blood` |
+| 3D layers + vein | 3 isometric slabs, detail frames per layer, red branch, vein tube with funnel, LEVEL labels, label chips, footer pills | PARTIAL — 3 slabs capped from detail depth, chips/LEVEL/vein tube painted, File detail + 1 GB+ footer pills wired; no Replay/Pause (no replay clock), no animated stream shading, layer roots are depth layers not the navigation chain | `flow.blood`, `look.blood` |
+| Review screen | map + Review cleanup panel, items, Back + red Move N items to Trash | PARTIAL — panel rebuilt to reference with arm/confirm; selected tiles are not bone-outlined on the map yet | `look.blood` |
+| Drop logo / gauge | drawn blood drop, gauge liquid level = cleanup share with wavy surface | PARTIAL — parametric drop outline, gradient + highlight, wavy gauge surface; no shader swirl inside the drop | `look.blood`, `flow.blood` |
+
 ## Wave counts
 
-78 rows: wave 1 **26 DONE, 10 PARTIAL, 42 MISSING** → wave 2
-**36 DONE, 14 PARTIAL, 28 MISSING** → wave 3
+78 behaviour rows: wave 1 **26 DONE, 10 PARTIAL, 42 MISSING** →
+wave 2 **36 DONE, 14 PARTIAL, 28 MISSING** → wave 3
 **40 DONE, 18 PARTIAL, 20 MISSING** → wave 4
 **43 DONE, 22 PARTIAL, 13 MISSING** → wave 5
-**45 DONE, 29 PARTIAL, 4 MISSING**. Recount when rows move.
+**45 DONE, 29 PARTIAL, 4 MISSING**. The visual-fidelity section
+adds 7 PARTIAL rows the earlier counts never measured:
+**85 rows total, 45 DONE, 36 PARTIAL, 4 MISSING**.
+Recount when rows move.

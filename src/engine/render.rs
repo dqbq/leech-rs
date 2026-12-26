@@ -37,12 +37,18 @@ use std::path::PathBuf;
 
 use super::classify::Kind;
 use super::frames::{FrameCell, FrameOptions, layout_frames};
+use super::filter::{AGE_LABELS, Filter, SIZE_LABELS};
+use super::format::{age_text, count_text, size_text};
+use super::inspect::item_title;
 use super::material::{
-    DEFAULT_TURN, GLASS_TINT, MaterialMode, Point, Rgba, Vessel, air_glow, dry_tint,
-    extrude_polygon, face_shade, glass_stops, layer_projection, liquid_color, liquid_reach,
-    point_in_polygon, sample_gradient, skin_color, skin_glow, stir_wave_y, wall_factor,
+    BG_HEX, BONE_HEX, CATEGORY_FROM_HEX, CATEGORY_TO_HEX, DEFAULT_TURN, FRESH_HEX, GLASS_TINT,
+    FaceKind, MaterialMode, PILL_ON_HEX, Point, Rgba, SEARCH_BORDER_HEX, SOLID_HEX,
+    TUBE_BORDER_HEX, TUBE_KEEP_HEX, TUBE_RED_HEX, Vessel, air_glow, drop_outline, dry_tint,
+    extrude_polygon, face_shade, glass_stops, layer_projection, layer_target, liquid_color,
+    liquid_reach, marble_pool, marble_vein, point_in_polygon, sample_gradient, seed_of,
+    skin_color, skin_glow, stir_wave_y, vein_path, wall_factor,
 };
-use super::scan::Disk;
+use super::scan::{Disk, Node};
 use super::treemap::{Rect, squarify};
 
 /// Upstream logical window size, in points (`shots.blood` W/H).
@@ -198,7 +204,9 @@ pub fn render_at_mode(disk: &Disk, spec: FrameSpec, progress: f64, mode: Materia
     if mode == MaterialMode::Flat {
         return render_at(disk, spec, progress);
     }
-    let mut pixels = BACKGROUND
+    // Liquid/3D sit on the upstream near-black; the flat frame
+    // keeps its pinned background byte-for-byte.
+    let mut pixels = bgra(BG_HEX)
         .as_slice()
         .repeat(spec.width as usize * spec.height as usize);
     if spec.width == 0 || spec.height == 0 {
@@ -449,6 +457,9 @@ fn paint_liquid(pixels: &mut [u8], spec: FrameSpec, scale: f64, cell: &FrameCell
     };
     let stops = glass_stops(tint);
     let glass_factor = if cell.is_group { 0.55 } else { 1.0 };
+    let seed = seed_of(&cell.path.to_string_lossy());
+    let marble_scale = (rect.w.min(rect.h) as f32 * 0.55).clamp(36.0, 110.0);
+    let radius = if cell.is_group { 11.0 } else { 9.0 };
     // Groups are frames, not vessels: no liquid of their own.
     let level = if cell.is_group { 0.0 } else { cell.level() };
     let vessel = Vessel::with_level(rect.w, rect.h, level);
@@ -483,15 +494,48 @@ fn paint_liquid(pixels: &mut [u8], spec: FrameSpec, scale: f64, cell: &FrameCell
         let row = y as usize * stride;
         for (index, x) in (x0..x1).enumerate() {
             let (front, back, wall) = columns[index];
+            let local_x = (x as f64 + 0.5) / scale - rect.x;
+            // Rounded corners: outside the corner arc the tile
+            // does not paint, leaving the frame gap showing.
+            let corner_x = local_x.min(rect.w - local_x);
+            let corner_y = local_y.min(rect.h - local_y);
+            if corner_x < radius && corner_y < radius {
+                let dx = radius - corner_x;
+                let dy = radius - corner_y;
+                if dx * dx + dy * dy > radius * radius {
+                    continue;
+                }
+            }
+            // Liquid marble: vein crests brighten toward bone,
+            // pools deepen; dry glass gets the same web fainter.
+            let vein = marble_vein(seed, local_x as f32, local_y as f32, marble_scale);
+            let pool = marble_pool(seed, local_x as f32, local_y as f32, marble_scale);
+            let marble = |base: Rgba, strength: f32| {
+                base.scaled(0.72 + 0.45 * pool)
+                    .plus(Rgba::rgb(0.30, 0.20, 0.19).scaled(vein * strength))
+            };
             let color = if !wet {
-                glass
+                if cell.is_group {
+                    glass
+                } else {
+                    marble(glass, 0.55)
+                }
             } else if local_y < back {
-                glass.plus(air_glow((back - local_y) as f32, small))
+                marble(glass, 0.4).plus(air_glow((back - local_y) as f32, small))
             } else if local_y < front {
                 let across = ((local_y - back) / (front - back).max(0.5)) as f32;
                 skin_color(across)
             } else {
-                liquid.scaled(wall)
+                marble(liquid, 0.85).scaled(wall)
+            };
+            // Inner glow rim on wet tiles, top light band.
+            let inset = corner_x.min(corner_y) as f32;
+            let color = if wet && inset < 3.0 {
+                color.plus(Rgba::rgb(0.35, 0.03, 0.03).scaled(1.0 - inset / 3.0))
+            } else if wet && local_y < 7.0 {
+                color.plus(Rgba::rgb(0.10, 0.02, 0.02).scaled(1.0 - local_y as f32 / 7.0))
+            } else {
+                color
             };
             let at = row + x as usize * 4;
             pixels[at..at + 4].copy_from_slice(&color.to_bgra());
@@ -582,6 +626,1460 @@ fn fill_rect(pixels: &mut [u8], spec: FrameSpec, rect: Rect, inset: f64, color: 
             pixel.copy_from_slice(&color);
         }
     }
+}
+
+/// Full-window proof shot (`--shot`): the whole 1440x900 layout —
+/// header, search, pills, sidebar, marble tiles, footer — painted
+/// on the CPU from the same tokens, frame layout and marble field
+/// as the GPUI view, so CI can upload a visual-proof artifact
+/// without a window. Text is a small stroke font (no font crate):
+/// shapes and proportions match the window, glyphs do not pretend
+/// to be New York/system sans. That gap is stated in PARITY.md.
+pub const SHOT_WIDTH: u32 = 1440;
+pub const SHOT_HEIGHT: u32 = 900;
+
+type Col = [u8; 3];
+
+fn hex_col(hex: u32) -> Col {
+    [
+        ((hex >> 16) & 0xff) as u8,
+        ((hex >> 8) & 0xff) as u8,
+        (hex & 0xff) as u8,
+    ]
+}
+
+fn lerp_col(a: Col, b: Col, t: f32) -> Col {
+    let t = t.clamp(0.0, 1.0);
+    [
+        (f32::from(a[0]) + (f32::from(b[0]) - f32::from(a[0])) * t).round() as u8,
+        (f32::from(a[1]) + (f32::from(b[1]) - f32::from(a[1])) * t).round() as u8,
+        (f32::from(a[2]) + (f32::from(b[2]) - f32::from(a[2])) * t).round() as u8,
+    ]
+}
+
+fn scale_col(color: Col, factor: f32) -> Col {
+    [
+        (f32::from(color[0]) * factor).clamp(0.0, 255.0) as u8,
+        (f32::from(color[1]) * factor).clamp(0.0, 255.0) as u8,
+        (f32::from(color[2]) * factor).clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// RGBA canvas for the shot renderer; sRGB bytes, source-over.
+struct Canvas {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl Canvas {
+    fn new(width: u32, height: u32, background: Col) -> Self {
+        let pixels = [background[0], background[1], background[2], 255]
+            .repeat(width as usize * height as usize);
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    fn blend(&mut self, x: i32, y: i32, color: Col, alpha: f32) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let alpha = alpha.clamp(0.0, 1.0);
+        let at = (y as usize * self.width as usize + x as usize) * 4;
+        for channel in 0..3 {
+            let under = f32::from(self.pixels[at + channel]);
+            self.pixels[at + channel] =
+                (under + (f32::from(color[channel]) - under) * alpha).round() as u8;
+        }
+    }
+
+    fn rounded_rect(&mut self, rect: Rect, radius: f64, color: Col, alpha: f32) {
+        self.gradient_rect(rect, radius, color, color, false, alpha);
+    }
+
+    fn gradient_rect(
+        &mut self,
+        rect: Rect,
+        radius: f64,
+        from: Col,
+        to: Col,
+        horizontal: bool,
+        alpha: f32,
+    ) {
+        let x0 = rect.x.floor() as i32;
+        let y0 = rect.y.floor() as i32;
+        let x1 = (rect.x + rect.w).ceil() as i32;
+        let y1 = (rect.y + rect.h).ceil() as i32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let local_x = f64::from(x) + 0.5 - rect.x;
+                let local_y = f64::from(y) + 0.5 - rect.y;
+                if local_x < 0.0 || local_y < 0.0 || local_x > rect.w || local_y > rect.h {
+                    continue;
+                }
+                let corner_x = local_x.min(rect.w - local_x);
+                let corner_y = local_y.min(rect.h - local_y);
+                if corner_x < radius && corner_y < radius {
+                    let dx = radius - corner_x;
+                    let dy = radius - corner_y;
+                    if dx * dx + dy * dy > radius * radius {
+                        continue;
+                    }
+                }
+                let t = if horizontal {
+                    (local_x / rect.w.max(1.0)) as f32
+                } else {
+                    (local_y / rect.h.max(1.0)) as f32
+                };
+                self.blend(x, y, lerp_col(from, to, t), alpha);
+            }
+        }
+    }
+
+    fn stroke_rounded_rect(&mut self, rect: Rect, radius: f64, color: Col, alpha: f32) {
+        let x0 = rect.x.floor() as i32;
+        let y0 = rect.y.floor() as i32;
+        let x1 = (rect.x + rect.w).ceil() as i32;
+        let y1 = (rect.y + rect.h).ceil() as i32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let local_x = f64::from(x) + 0.5 - rect.x;
+                let local_y = f64::from(y) + 0.5 - rect.y;
+                let edge = local_x
+                    .min(rect.w - local_x)
+                    .min(local_y)
+                    .min(rect.h - local_y);
+                if !(0.0..1.2).contains(&edge) {
+                    continue;
+                }
+                let corner_x = local_x.min(rect.w - local_x);
+                let corner_y = local_y.min(rect.h - local_y);
+                if corner_x < radius && corner_y < radius {
+                    let dx = radius - corner_x;
+                    let dy = radius - corner_y;
+                    if dx * dx + dy * dy > radius * radius {
+                        continue;
+                    }
+                }
+                self.blend(x, y, color, alpha);
+            }
+        }
+    }
+
+    fn fill_polygon(&mut self, points: &[Point], color: Col, alpha: f32) {
+        if points.len() < 3 {
+            return;
+        }
+        let min_x = points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let max_x = points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        let max_y = points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+        for y in min_y.floor() as i32..max_y.ceil() as i32 {
+            for x in min_x.floor() as i32..max_x.ceil() as i32 {
+                if point_in_polygon(points, f64::from(x) + 0.5, f64::from(y) + 0.5) {
+                    self.blend(x, y, color, alpha);
+                }
+            }
+        }
+    }
+
+    fn stroke_polyline(&mut self, points: &[Point], width: f64, color: Col, alpha: f32) {
+        for pair in points.windows(2) {
+            self.stroke_segment(pair[0], pair[1], width, color, alpha);
+        }
+    }
+
+    fn stroke_segment(&mut self, a: Point, b: Point, width: f64, color: Col, alpha: f32) {
+        let half = width.max(0.6) / 2.0;
+        let min_x = a.x.min(b.x) - half - 1.0;
+        let max_x = a.x.max(b.x) + half + 1.0;
+        let min_y = a.y.min(b.y) - half - 1.0;
+        let max_y = a.y.max(b.y) + half + 1.0;
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let length_sq = (dx * dx + dy * dy).max(f64::EPSILON);
+        for y in min_y.floor() as i32..max_y.ceil() as i32 {
+            for x in min_x.floor() as i32..max_x.ceil() as i32 {
+                let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let t = (((px - a.x) * dx + (py - a.y) * dy) / length_sq).clamp(0.0, 1.0);
+                let dist = ((px - (a.x + dx * t)).powi(2) + (py - (a.y + dy * t)).powi(2)).sqrt();
+                if dist <= half + 0.5 {
+                    let coverage = ((half + 0.5 - dist) / 1.0).clamp(0.0, 1.0) as f32;
+                    self.blend(x, y, color, alpha * coverage);
+                }
+            }
+        }
+    }
+
+    fn circle(&mut self, center: Point, radius: f64, color: Col, alpha: f32) {
+        for y in (center.y - radius).floor() as i32..(center.y + radius).ceil() as i32 {
+            for x in (center.x - radius).floor() as i32..(center.x + radius).ceil() as i32 {
+                let dist = ((f64::from(x) + 0.5 - center.x).powi(2)
+                    + (f64::from(y) + 0.5 - center.y).powi(2))
+                .sqrt();
+                if dist <= radius {
+                    self.blend(x, y, color, alpha);
+                }
+            }
+        }
+    }
+}
+
+/// Stroke glyphs on a 4x6 grid (x 0..4, y 0..6, y down): each
+/// stroke is digit pairs `xy xy ...`, strokes split by `|`.
+/// Lowercase without its own form reuses the capital at x-height.
+/// Unknown characters render as `?`.
+fn glyph(ch: char) -> &'static str {
+    match ch {
+        'A' => "06 20 46|14 34",
+        'B' => "00 06|00 30 41 42 31 33|33 42 45 46 06",
+        'C' => "41 30 10 01 05 16 36 45",
+        'D' => "00 06|00 30 42 44 36 06",
+        'E' => "40 00 06 46|03 33",
+        'F' => "40 00 06|03 33",
+        'G' => "41 30 10 01 05 16 36 46 43 23",
+        'H' => "00 06|40 46|03 43",
+        'I' => "20 26|10 30|16 36",
+        'J' => "40 45 36 16 05",
+        'K' => "00 06|40 13 03|14 46",
+        'L' => "00 06 46",
+        'M' => "06 00 23 40 46",
+        'N' => "06 00 46 40",
+        'O' | '0' => "10 30 41 45 36 16 01 05 10",
+        'P' => "06 00 30 41 42 33 03",
+        'Q' => "10 30 41 45 36 16 01 05 10|24 46",
+        'R' => "06 00 30 41 42 33 03|23 46",
+        'S' => "41 30 10 02 13 33 44 45 36 16 05",
+        'T' => "00 40|20 26",
+        'U' => "00 05 16 36 45 40",
+        'V' => "00 26 40",
+        'W' => "00 16 23 36 40",
+        'X' => "00 46|40 06",
+        'Y' => "00 23 40|23 26",
+        'Z' => "00 40 06 46",
+        'a' => "42 32 22 13 14 15 26 46|42 46",
+        'b' => "00 06|02 33 44 45 36 16 06",
+        'd' => "40 46|42 13 04 05 16 36 46",
+        'e' => "04 44|44 42 31 13 14 25 36 46",
+        'f' => "42 31 20 26|03 33",
+        'g' => "42 13 04 05 16 36 46|40 45 36 16",
+        'h' => "00 06|02 32 42 46",
+        'i' => "22 26|20 21",
+        'j' => "42 46 36 16|40 41",
+        'k' => "00 06|42 13 03|14 46",
+        'l' => "20 25 36",
+        'm' => "02 06|02 22 26|22 42 46",
+        'n' => "02 06|02 32 42 46",
+        'p' => "02 06|02 32 43 44 35 15 05",
+        'q' => "42 46|42 12 03 04 15 35 45",
+        'r' => "02 06|02 32 42",
+        't' => "20 25 36|03 33",
+        'u' => "02 05 16 36 45 42|42 46",
+        'y' => "02 24 42|24 26 16",
+        '1' => "12 20 26|16 36",
+        '2' => "01 10 30 41 42 06 46",
+        '3' => "01 30 41 32 23 33 44 45 36 16 05",
+        '4' => "30 03 43|30 36",
+        '5' => "40 00 03 33 44 45 36 16 05",
+        '6' => "41 20 01 04 15 36 45 44 33 13 04",
+        '7' => "00 40 26",
+        '8' => "10 30 41 42 33 23 12 01 02 13 33 44 45 36 16 05 04 13",
+        '9' => "05 24 45 42 31 10 01 02 13 33 43 42",
+        '.' => "26 26",
+        ',' => "26 15",
+        ':' => "22 22|25 25",
+        ';' => "22 22|25 15",
+        '-' | '–' => "03 33",
+        '—' => "03 43",
+        '_' => "06 46",
+        '+' => "13 33|22 24",
+        '=' => "02 42|04 44",
+        '(' => "31 12 13 14 35",
+        ')' => "11 32 33 34 15",
+        '[' => "31 11 16 36",
+        ']' => "11 31 36 16",
+        '%' => "01 12 21 10 01|40 06|35 46 45 34 35",
+        '\'' => "20 21",
+        '"' => "10 11|30 31",
+        '!' => "20 24|26 26",
+        '?' => "01 10 30 41 42 23 24|26 26",
+        '/' => "06 40",
+        '\\' => "00 46",
+        '|' => "20 26",
+        '›' => "12 24 16",
+        '‹' => "32 24 36",
+        '·' | '•' => "23 23",
+        '✓' => "03 15 40",
+        '≥' => "41 03 45|06 46",
+        '×' => "01 45|41 05",
+        '~' => "03 12 23 34 43",
+        '#' => "10 16|30 36|02 42|04 44",
+        '$' => "41 30 10 02 13 33 44 45 36 16 05|20 26",
+        '*' => "20 26|03 43|01 45|41 05",
+        '<' => "42 03 44",
+        '>' => "02 43 04",
+        '…' => "26 26|16 16|36 36",
+        _ => "",
+    }
+}
+
+fn glyph_advance(ch: char, size: f64) -> f64 {
+    if ch == ' ' {
+        size * 0.34
+    } else {
+        size * 0.62
+    }
+}
+
+fn text_width(text: &str, size: f64) -> f64 {
+    text.chars().map(|ch| glyph_advance(ch, size)).sum()
+}
+
+/// Draw stroke text with its cap top at `y`; returns the width.
+#[allow(clippy::too_many_arguments)]
+/// `weight` scales the stroke (1.0 regular, ~1.5 semibold).
+fn draw_text(
+    canvas: &mut Canvas,
+    x: f64,
+    y: f64,
+    size: f64,
+    color: Col,
+    alpha: f32,
+    weight: f64,
+    text: &str,
+) -> f64 {
+    let unit = size / 6.0;
+    let stroke = (size * 0.085 * weight).max(0.8);
+    let mut cursor = x;
+    for ch in text.chars() {
+        let advance = glyph_advance(ch, size);
+        if ch != ' ' {
+            let (form, x_height) = if ch.is_ascii_lowercase() && glyph(ch).is_empty() {
+                (glyph(ch.to_ascii_uppercase()), true)
+            } else if glyph(ch).is_empty() {
+                (glyph('?'), false)
+            } else {
+                (glyph(ch), false)
+            };
+            for stroke_def in form.split('|') {
+                let points: Vec<Point> = stroke_def
+                    .split_whitespace()
+                    .filter_map(|pair| {
+                        let bytes = pair.as_bytes();
+                        if bytes.len() != 2 {
+                            return None;
+                        }
+                        let gx = f64::from(bytes[0] - b'0');
+                        let gy = f64::from(bytes[1] - b'0');
+                        let gy = if x_height { 2.0 + gy * 4.0 / 6.0 } else { gy };
+                        Some(Point::new(cursor + gx * unit * 0.92, y + gy * unit))
+                    })
+                    .collect();
+                if points.len() == 1 {
+                    canvas.circle(points[0], stroke * 0.62, color, alpha);
+                } else {
+                    canvas.stroke_polyline(&points, stroke, color, alpha);
+                }
+            }
+        }
+        cursor += advance;
+    }
+    cursor - x
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_right(
+    canvas: &mut Canvas,
+    right: f64,
+    y: f64,
+    size: f64,
+    color: Col,
+    alpha: f32,
+    weight: f64,
+    text: &str,
+) {
+    draw_text(
+        canvas,
+        right - text_width(text, size),
+        y,
+        size,
+        color,
+        alpha,
+        weight,
+        text,
+    );
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// One marble tile body: dry tinted glass above the liquid
+/// surface, saturated red marble below it, vein crests toward
+/// bone, pools deepening, top light band and inner glow rim on
+/// wet tiles. `level` is the bloat share.
+fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, level: f64, alpha: f32) {
+    let radius = 9.0f64.min(rect.w / 2.0).min(rect.h / 2.0);
+    let dry_top = scale_col(hex_col(dry_hex), 1.55);
+    let dry_bottom = scale_col(hex_col(dry_hex), 0.52);
+    let wet_top = hex_col(0xc11128);
+    let wet_bottom = hex_col(0x38030d);
+    let vessel = Vessel::with_level(rect.w, rect.h, level);
+    let wet = level > 0.0015;
+    let scale = (rect.w.min(rect.h) as f32 * 0.55).clamp(36.0, 110.0);
+    let x0 = rect.x.floor() as i32;
+    let y0 = rect.y.floor() as i32;
+    let x1 = (rect.x + rect.w).ceil() as i32;
+    let y1 = (rect.y + rect.h).ceil() as i32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let local_x = f64::from(x) + 0.5 - rect.x;
+            let local_y = f64::from(y) + 0.5 - rect.y;
+            if local_x < 0.0 || local_y < 0.0 || local_x > rect.w || local_y > rect.h {
+                continue;
+            }
+            let corner_x = local_x.min(rect.w - local_x);
+            let corner_y = local_y.min(rect.h - local_y);
+            if corner_x < radius && corner_y < radius {
+                let dx = radius - corner_x;
+                let dy = radius - corner_y;
+                if dx * dx + dy * dy > radius * radius {
+                    continue;
+                }
+            }
+            let surface = vessel.surface_y + stir_wave_y(local_x, rect.w, RENDER_STIR);
+            let in_liquid = wet && local_y >= surface;
+            let t = (local_y / rect.h.max(1.0)) as f32;
+            let base = if in_liquid {
+                let sunk = ((local_y - surface) / vessel.depth.max(1.0)) as f32;
+                lerp_col(wet_top, wet_bottom, sunk.powf(0.65))
+            } else {
+                lerp_col(dry_top, dry_bottom, t)
+            };
+            let vein = marble_vein(seed, local_x as f32, local_y as f32, scale);
+            let pool = marble_pool(seed, local_x as f32, local_y as f32, scale);
+            let strength = if in_liquid { 0.42 } else { 0.30 };
+            let mut color = scale_col(base, 0.74 + 0.42 * pool);
+            color = lerp_col(color, hex_col(BONE_HEX), vein * strength);
+            if in_liquid {
+                // Bright skin just under the surface, glow rim,
+                // and the light band across the top of the tile.
+                let sunk = (local_y - surface) as f32;
+                if sunk < 3.0 {
+                    color = lerp_col(color, hex_col(0xff5a4d), (1.0 - sunk / 3.0) * 0.55);
+                }
+                let inset = corner_x.min(corner_y) as f32;
+                if inset < 3.0 {
+                    color = lerp_col(color, hex_col(FRESH_HEX), (1.0 - inset / 3.0) * 0.5);
+                }
+                if local_y < 7.0 {
+                    color = lerp_col(color, hex_col(0xff8a7a), (1.0 - local_y as f32 / 7.0) * 0.28);
+                }
+            }
+            canvas.blend(x, y, color, alpha);
+        }
+    }
+}
+
+/// Blood drop: logo (level `None`, full) or gauge (liquid fills
+/// `level` of the height under a wavy surface, dark glass above).
+fn paint_drop(canvas: &mut Canvas, rect: Rect, level: Option<f64>) {
+    let outline: Vec<Point> = drop_outline(rect.w, rect.h)
+        .into_iter()
+        .map(|p| Point::new(rect.x + p.x, rect.y + p.y))
+        .collect();
+    let fill = level.unwrap_or(1.0).clamp(0.0, 1.0);
+    let surface_y = rect.y + rect.h * (1.0 - fill);
+    let x0 = rect.x.floor() as i32;
+    let y0 = rect.y.floor() as i32;
+    let x1 = (rect.x + rect.w).ceil() as i32;
+    let y1 = (rect.y + rect.h).ceil() as i32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+            if !point_in_polygon(&outline, px, py) {
+                continue;
+            }
+            let wave = (px * 0.11).sin() * 2.2 + (px * 0.23).cos() * 1.2;
+            let t = ((py - rect.y) / rect.h.max(1.0)) as f32;
+            let color = if py >= surface_y + wave {
+                let sunk = ((py - surface_y) / rect.h.max(1.0)) as f32;
+                let vein = marble_vein(seed_of("leech-drop"), px as f32, py as f32, 46.0);
+                let base = lerp_col(hex_col(0xe01731), hex_col(0x5a0412), sunk.powf(0.6));
+                lerp_col(base, hex_col(0xff9a8a), vein * 0.30)
+            } else {
+                lerp_col(hex_col(0x2a0d12), hex_col(0x170609), t)
+            };
+            canvas.blend(x, y, color, 1.0);
+        }
+    }
+    // Rim and a specular highlight on the belly.
+    let mut rim = outline.clone();
+    if let Some(first) = outline.first() {
+        rim.push(*first);
+    }
+    canvas.stroke_polyline(&rim, 1.4, hex_col(0xff7a6a), 0.45);
+    canvas.circle(
+        Point::new(rect.x + rect.w * 0.36, rect.y + rect.h * 0.66),
+        rect.w * 0.10,
+        hex_col(0xffffff),
+        0.28,
+    );
+    canvas.circle(
+        Point::new(rect.x + rect.w * 0.42, rect.y + rect.h * 0.60),
+        rect.w * 0.05,
+        hex_col(0xffffff),
+        0.35,
+    );
+}
+
+fn pill(canvas: &mut Canvas, rect: Rect, label: &str, selected: bool) {
+    canvas.rounded_rect(
+        rect,
+        6.0,
+        hex_col(if selected { PILL_ON_HEX } else { SOLID_HEX }),
+        1.0,
+    );
+    let size = 12.0;
+    draw_text(
+        canvas,
+        rect.x + (rect.w - text_width(label, size)) / 2.0,
+        rect.y + (rect.h - size) / 2.0,
+        size,
+        hex_col(BONE_HEX),
+        if selected { 1.0 } else { 0.75 },
+        1.35,
+        label,
+    );
+}
+
+fn segmented(canvas: &mut Canvas, x: f64, y: f64, width: f64, labels: &[&str], selected: usize) {
+    canvas.rounded_rect(Rect::new(x, y, width, 31.0), 9.0, hex_col(SOLID_HEX), 1.0);
+    let each = (width - 6.0) / labels.len() as f64;
+    for (index, label) in labels.iter().enumerate() {
+        if index == selected {
+            canvas.rounded_rect(
+                Rect::new(x + 3.0 + each * index as f64, y + 3.0, each, 25.0),
+                6.0,
+                hex_col(PILL_ON_HEX),
+                1.0,
+            );
+        }
+        draw_text(
+            canvas,
+            x + 3.0 + each * index as f64 + (each - text_width(label, 12.0)) / 2.0,
+            y + 9.5,
+            12.0,
+            hex_col(BONE_HEX),
+            if index == selected { 1.0 } else { 0.75 },
+            1.35,
+            label,
+        );
+    }
+}
+
+fn collect_files<'a>(node: &'a Node, out: &mut Vec<(&'a str, u64)>) {
+    for file in &node.loose {
+        if file.bytes > 0 {
+            out.push((&file.name, file.bytes));
+        }
+    }
+    for child in &node.children {
+        collect_files(child, out);
+    }
+}
+
+/// Paint the flat map cells into `map` (window coordinates).
+fn shot_tiles(canvas: &mut Canvas, disk: &Disk, map: Rect, now: u64) {
+    let cells = layout_frames(
+        &disk.root,
+        Rect::new(0.0, 0.0, map.w, map.h),
+        FrameOptions::default(),
+    );
+    let at = |rect: Rect| Rect::new(map.x + rect.x, map.y + rect.y, rect.w, rect.h);
+    // Halo pass under strongly wet tiles, as upstream.
+    for cell in &cells {
+        if !cell.is_group && cell.level() > 0.5 {
+            let rect = at(cell.rect);
+            canvas.rounded_rect(
+                Rect::new(rect.x - 7.0, rect.y - 7.0, rect.w + 14.0, rect.h + 14.0),
+                14.0,
+                hex_col(FRESH_HEX),
+                0.16,
+            );
+        }
+    }
+    for cell in &cells {
+        let rect = at(cell.rect);
+        if cell.is_group {
+            canvas.gradient_rect(rect, 11.0, hex_col(0x171114), hex_col(0x0d090a), false, 1.0);
+            canvas.stroke_rounded_rect(rect, 11.0, hex_col(BONE_HEX), 0.14);
+            if cell.head_height > 0.0 {
+                let (size, alpha) = if cell.depth == 0 {
+                    (12.5, 0.92)
+                } else {
+                    (11.0, 0.62)
+                };
+                let name = truncate_chars(&cell.title, (rect.w / 7.0) as usize);
+                draw_text(
+                    canvas,
+                    rect.x + 9.0,
+                    rect.y + (cell.head_height - size) / 2.0,
+                    size,
+                    hex_col(BONE_HEX),
+                    alpha,
+                    1.4,
+                    &name,
+                );
+                draw_text_right(
+                    canvas,
+                    rect.x + rect.w - 8.0,
+                    rect.y + (cell.head_height - 11.0) / 2.0,
+                    11.0,
+                    hex_col(BONE_HEX),
+                    alpha * 0.62,
+                    1.0,
+                    &size_text(cell.bytes),
+                );
+            }
+            continue;
+        }
+        let dry = if cell.is_dir || cell.is_rest {
+            GLASS_TINT
+        } else {
+            dry_tint(&cell.name)
+        };
+        marble_tile(
+            canvas,
+            rect,
+            seed_of(&cell.path.to_string_lossy()),
+            dry,
+            cell.level(),
+            1.0,
+        );
+        canvas.stroke_rounded_rect(rect, 9.0, hex_col(BONE_HEX), 0.16);
+        // Hero label on a large cleanup tile: title, detail and
+        // the serif size at the bottom-left, as upstream.
+        let hero = cell.is_item && rect.w > 174.0 && rect.h > 111.0;
+        if hero {
+            let relative = cell
+                .path
+                .strip_prefix(&disk.root.path)
+                .unwrap_or(&cell.path);
+            let title = relative
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(|parent| parent.display().to_string())
+                .unwrap_or_else(|| cell.name.clone());
+            let age = disk
+                .items
+                .iter()
+                .find(|item| item.path == cell.path)
+                .map(|item| age_text(now.saturating_sub(item.newest) / 86_400))
+                .unwrap_or_else(|| "today".to_string());
+            let big = rect.w > 260.0 && rect.h > 150.0;
+            let number = if big { 36.0 } else { 24.0 };
+            let base = rect.y + rect.h - if big { 100.0 } else { 85.0 };
+            draw_text(
+                canvas,
+                rect.x + 14.0,
+                base,
+                14.0,
+                hex_col(BONE_HEX),
+                1.0,
+                1.45,
+                &truncate_chars(&title, (rect.w / 8.5) as usize),
+            );
+            draw_text(
+                canvas,
+                rect.x + 14.0,
+                base + 20.0,
+                12.0,
+                hex_col(BONE_HEX),
+                0.80,
+                1.1,
+                &format!("{}  ·  {}", cell.name, age),
+            );
+            draw_text(
+                canvas,
+                rect.x + 14.0,
+                base + 39.0,
+                number,
+                hex_col(BONE_HEX),
+                1.0,
+                1.15,
+                &size_text(cell.bytes),
+            );
+        } else if rect.w > 46.0 && rect.h > 22.0 {
+            let size = if rect.w > 140.0 && rect.h > 80.0 {
+                13.0
+            } else {
+                11.0
+            };
+            let name = if cell.is_rest {
+                "small files".to_string()
+            } else {
+                cell.title.clone()
+            };
+            draw_text(
+                canvas,
+                rect.x + 7.0,
+                rect.y + 5.0,
+                size,
+                hex_col(BONE_HEX),
+                if cell.is_rest { 0.38 } else { 1.0 },
+                1.25,
+                &truncate_chars(&name, (rect.w / 7.0) as usize),
+            );
+            if rect.h > 40.0 {
+                draw_text(
+                    canvas,
+                    rect.x + 7.0,
+                    rect.y + 5.0 + size * 1.35,
+                    11.0,
+                    hex_col(BONE_HEX),
+                    0.91,
+                    1.0,
+                    &size_text(cell.bytes),
+                );
+            }
+        }
+    }
+}
+
+/// Paint the 3D cutaway into `map`: up to three detail layers
+/// along the heaviest bloat branch, red branch region, dark grey
+/// rest, vein tube between layer anchors, LEVEL gutter labels
+/// and dark label chips.
+fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
+    let mut chain: Vec<&Node> = vec![&disk.root];
+    while chain.len() < 3 {
+        let next = chain
+            .last()
+            .unwrap()
+            .children
+            .iter()
+            .filter(|child| child.bytes > 0)
+            .max_by_key(|child| child.bloat_bytes());
+        match next {
+            Some(child) => chain.push(child),
+            None => break,
+        }
+    }
+    let layers = chain.len();
+    let full = Rect::new(0.0, 0.0, map.w, map.h);
+    let mut anchors: Vec<Point> = Vec::new();
+    for (layer, node) in chain.iter().enumerate() {
+        let projection = layer_projection(full, layer, layers, 1.0, DEFAULT_TURN);
+        let cells = layout_frames(node, full, FrameOptions::detail());
+        let branch = chain.get(layer + 1).map(|next| &next.path);
+        let mut anchor: Option<Point> = None;
+        for cell in &cells {
+            let corners = projection.project_rect(full, cell.rect);
+            let corners: [Point; 4] =
+                corners.map(|p| Point::new(map.x + p.x, map.y + p.y));
+            let depth = if cell.depth == 0 { 13.0 } else { 5.0 };
+            let faces = extrude_polygon(corners, depth, DEFAULT_TURN);
+            let on_branch = cell.is_item
+                || branch.is_some_and(|path| {
+                    cell.path == *path || path.starts_with(&cell.path)
+                });
+            let base = if on_branch {
+                hex_col(0x9d0d22)
+            } else if cell.is_group {
+                hex_col(0x241b1e)
+            } else {
+                hex_col(0x2e2428)
+            };
+            canvas.fill_polygon(
+                &faces.side_b,
+                scale_col(base, face_shade(FaceKind::SideB)),
+                1.0,
+            );
+            canvas.fill_polygon(
+                &faces.side_a,
+                scale_col(base, face_shade(FaceKind::SideA)),
+                1.0,
+            );
+            // Marble roof: vein field in flat-map coordinates so
+            // it shears with the slab.
+            let seed = seed_of(&cell.path.to_string_lossy());
+            let min_x = faces.roof.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            let max_x = faces
+                .roof
+                .iter()
+                .map(|p| p.x)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let min_y = faces.roof.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+            let max_y = faces
+                .roof
+                .iter()
+                .map(|p| p.y)
+                .fold(f64::NEG_INFINITY, f64::max);
+            for y in min_y.floor() as i32..max_y.ceil() as i32 {
+                for x in min_x.floor() as i32..max_x.ceil() as i32 {
+                    let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+                    if !point_in_polygon(&faces.roof, px, py) {
+                        continue;
+                    }
+                    let flat = projection.unproject(full, px - map.x, py - map.y);
+                    let vein = marble_vein(
+                        seed,
+                        (flat.x - cell.rect.x) as f32,
+                        (flat.y - cell.rect.y) as f32,
+                        80.0,
+                    );
+                    let pool = marble_pool(
+                        seed,
+                        (flat.x - cell.rect.x) as f32,
+                        (flat.y - cell.rect.y) as f32,
+                        80.0,
+                    );
+                    let color = lerp_col(
+                        scale_col(base, 0.78 + 0.40 * pool),
+                        hex_col(if on_branch { 0xff8a7a } else { BONE_HEX }),
+                        vein * if on_branch { 0.38 } else { 0.16 },
+                    );
+                    canvas.blend(x, y, color, 1.0);
+                }
+            }
+            let mut rim = faces.roof.to_vec();
+            rim.push(faces.roof[0]);
+            canvas.stroke_polyline(&rim, 1.0, hex_col(BONE_HEX), 0.18);
+            if cell.depth == 0 && on_branch && anchor.is_none() {
+                let center = projection.project(
+                    full,
+                    cell.rect.x + cell.rect.w / 2.0,
+                    cell.rect.y + cell.rect.h / 2.0,
+                );
+                anchor = Some(Point::new(map.x + center.x, map.y + center.y));
+            }
+        }
+        if let Some(anchor) = anchor {
+            anchors.push(anchor);
+        }
+        // LEVEL gutter label and depth-0 chips.
+        let target = layer_target(full, layer, layers);
+        let label_y = map.y + target.y + target.h / 2.0 - 30.0;
+        draw_text(
+            canvas,
+            map.x + 4.0,
+            label_y,
+            10.5,
+            hex_col(0xff7782),
+            1.0,
+            1.4,
+            &format!("LEVEL 0{}", layer + 1),
+        );
+        draw_text(
+            canvas,
+            map.x + 4.0,
+            label_y + 18.0,
+            14.0,
+            hex_col(BONE_HEX),
+            1.0,
+            1.4,
+            &truncate_chars(&node.name, 14),
+        );
+        draw_text(
+            canvas,
+            map.x + 4.0,
+            label_y + 39.0,
+            12.0,
+            hex_col(0xcaa7ac),
+            1.0,
+            1.1,
+            &size_text(node.bytes),
+        );
+        for cell in cells.iter().filter(|cell| cell.depth == 0) {
+            let projected_w = cell.rect.w / full.w * target.w;
+            let projected_h = cell.rect.h / full.h * target.h;
+            if projected_w < 90.0 || projected_h < 30.0 {
+                continue;
+            }
+            let center = projection.project(
+                full,
+                cell.rect.x + cell.rect.w / 2.0,
+                cell.rect.y + cell.rect.h / 2.0,
+            );
+            let chip_w = (projected_w - 12.0).min(155.0);
+            let chip = Rect::new(
+                map.x + center.x - chip_w / 2.0,
+                map.y + center.y - 21.0,
+                chip_w,
+                43.0,
+            );
+            canvas.rounded_rect(chip, 5.0, hex_col(BG_HEX), 0.91);
+            draw_text(
+                canvas,
+                chip.x + 7.0,
+                chip.y + 3.0,
+                14.0,
+                hex_col(BONE_HEX),
+                1.0,
+                1.4,
+                &truncate_chars(&cell.title, (chip_w / 8.5) as usize),
+            );
+            draw_text(
+                canvas,
+                chip.x + 7.0,
+                chip.y + 23.0,
+                12.0,
+                hex_col(0xffc9c4),
+                1.0,
+                1.1,
+                &size_text(cell.bytes),
+            );
+        }
+    }
+    // Vein tube between anchors: glow passes, core, nodes, funnel.
+    if anchors.len() > 1 {
+        let path = vein_path(&anchors);
+        canvas.stroke_polyline(&path, 11.0, hex_col(FRESH_HEX), 0.16);
+        canvas.stroke_polyline(&path, 6.0, hex_col(FRESH_HEX), 0.35);
+        canvas.stroke_polyline(&path, 2.6, hex_col(0xff4654), 0.95);
+        for (index, point) in path.iter().enumerate() {
+            if index % 7 == 3 {
+                canvas.circle(*point, 2.6, hex_col(0xff8a7a), 0.9);
+            }
+        }
+        if let Some(top) = anchors.last() {
+            canvas.circle(*top, 9.0, hex_col(FRESH_HEX), 0.35);
+            canvas.circle(*top, 5.0, hex_col(0xff4654), 0.9);
+        }
+    }
+}
+
+/// The full-window shot. `three_d` selects the cutaway map and
+/// the largest-files sidebar list; otherwise the flat map and
+/// the bulk-cleanup checklist. Returns RGBA pixels.
+pub fn render_shot(
+    disk: &Disk,
+    three_d: bool,
+    now: u64,
+    scan_seconds: f64,
+) -> (u32, u32, Vec<u8>) {
+    let mut canvas = Canvas::new(SHOT_WIDTH, SHOT_HEIGHT, hex_col(BG_HEX));
+    let bone = hex_col(BONE_HEX);
+    // Layout: pad 16, panel 340, top 100, foot 40 (upstream).
+    let map = Rect::new(16.0, 100.0, 1084.0, 760.0);
+    let inner_x = 1122.0;
+    let inner_w = 296.0;
+    let filter = Filter::default();
+    let matched = filter.matched_items(&disk.items, &disk.root.path, &disk.root.path, now);
+    let matched_bytes: u64 = matched.iter().map(|item| item.bytes).sum();
+    let sums = filter.category_sums(&disk.items, &disk.root.path, &disk.root.path, now);
+
+    // Header: drop logo, serif wordmark, breadcrumb, view pills.
+    paint_drop(&mut canvas, Rect::new(16.0, 10.0, 30.0, 34.0), None);
+    draw_text(&mut canvas, 54.0, 10.0, 32.0, bone, 1.0, 1.15, "Leech");
+    draw_text(
+        &mut canvas,
+        196.0,
+        19.0,
+        15.0,
+        bone,
+        0.95,
+        1.4,
+        &truncate_chars(&disk.root.name, 28),
+    );
+    let pills_x = map.x + map.w - (52.0 + 4.0 + 60.0 + 4.0 + 72.0);
+    pill(
+        &mut canvas,
+        Rect::new(pills_x, 13.0, 52.0, 26.0),
+        "Flat",
+        !three_d,
+    );
+    pill(
+        &mut canvas,
+        Rect::new(pills_x + 56.0, 13.0, 60.0, 26.0),
+        "3D",
+        three_d,
+    );
+    pill(
+        &mut canvas,
+        Rect::new(pills_x + 120.0, 13.0, 72.0, 26.0),
+        "Rescan",
+        false,
+    );
+    // Search pill and All files / Matches only.
+    let search = Rect::new(16.0, 60.0, 372.0, 32.0);
+    canvas.rounded_rect(search, 8.0, hex_col(SOLID_HEX), 1.0);
+    canvas.stroke_rounded_rect(search, 8.0, hex_col(SEARCH_BORDER_HEX), 1.0);
+    draw_text(
+        &mut canvas,
+        27.0,
+        69.5,
+        13.0,
+        bone,
+        0.64,
+        1.0,
+        "Search cleanup paths or categories",
+    );
+    let layout_box = Rect::new(map.x + map.w - 190.0, 60.0, 190.0, 32.0);
+    canvas.rounded_rect(layout_box, 8.0, hex_col(SOLID_HEX), 1.0);
+    pill(
+        &mut canvas,
+        Rect::new(layout_box.x + 3.0, 63.0, 80.0, 26.0),
+        "All files",
+        true,
+    );
+    pill(
+        &mut canvas,
+        Rect::new(layout_box.x + 83.0, 63.0, 104.0, 26.0),
+        "Matches only",
+        false,
+    );
+
+    if three_d {
+        shot_3d(&mut canvas, disk, map);
+    } else {
+        shot_tiles(&mut canvas, disk, map, now);
+    }
+
+    // Footer.
+    if three_d {
+        let mut x = 16.0;
+        for (label, selected) in [
+            ("Replay path", false),
+            ("Pause", false),
+            ("File detail", true),
+            ("1 GB+", false),
+        ] {
+            let width = text_width(label, 12.0) + 24.0;
+            pill(&mut canvas, Rect::new(x, 867.0, width, 26.0), label, selected);
+            x += width + 8.0;
+        }
+        draw_text(
+            &mut canvas,
+            470.0,
+            874.0,
+            12.0,
+            hex_col(0xcaa7ac),
+            1.0,
+            1.1,
+            "Drag to turn  ·  Click to open  ·  Compare sizes within each layer",
+        );
+    } else {
+        draw_text(
+            &mut canvas,
+            16.0,
+            874.0,
+            12.0,
+            bone,
+            0.60,
+            1.0,
+            "Red is what your tools can build or download again.",
+        );
+        draw_text_right(
+            &mut canvas,
+            map.x + map.w,
+            874.0,
+            12.0,
+            bone,
+            0.86,
+            1.25,
+            &format!(
+                "{} files in {:.1} s",
+                count_text(disk.files),
+                scan_seconds.max(0.0)
+            ),
+        );
+    }
+
+    // Sidebar summary: lead, serif total, drop gauge, tube.
+    let unit = if matched.len() == 1 { "folder" } else { "folders" };
+    draw_text(
+        &mut canvas,
+        inner_x,
+        22.0,
+        13.0,
+        bone,
+        0.72,
+        1.25,
+        &format!("{} {} to review", count_text(matched.len() as u64), unit),
+    );
+    let total_size = if matched_bytes >= 100_000_000_000 {
+        36.0
+    } else {
+        41.0
+    };
+    draw_text(
+        &mut canvas,
+        inner_x,
+        42.0,
+        total_size,
+        bone,
+        1.0,
+        1.15,
+        &size_text(matched_bytes),
+    );
+    let share = if disk.root.bytes > 0 {
+        matched_bytes as f64 / disk.root.bytes as f64
+    } else {
+        0.0
+    };
+    paint_drop(
+        &mut canvas,
+        Rect::new(inner_x + inner_w - 88.0, 18.0, 88.0, 101.0),
+        Some(share),
+    );
+    let tube = Rect::new(inner_x, 128.0, inner_w, 12.0);
+    canvas.rounded_rect(tube, 6.0, hex_col(SOLID_HEX), 1.0);
+    let total = disk.root.bytes.max(1) as f64;
+    let keep_w = inner_w * ((disk.root.bytes - matched_bytes.min(disk.root.bytes)) as f64 / total);
+    let red_w = inner_w * (matched_bytes.min(disk.root.bytes) as f64 / total);
+    if keep_w > 0.0 {
+        canvas.rounded_rect(
+            Rect::new(inner_x, 128.0, keep_w, 12.0),
+            6.0,
+            hex_col(TUBE_KEEP_HEX),
+            1.0,
+        );
+    }
+    if red_w > 0.0 {
+        canvas.rounded_rect(
+            Rect::new(inner_x + keep_w, 128.0, red_w, 12.0),
+            6.0,
+            hex_col(TUBE_RED_HEX),
+            1.0,
+        );
+    }
+    canvas.stroke_rounded_rect(tube, 6.0, hex_col(TUBE_BORDER_HEX), 1.0);
+    draw_text(
+        &mut canvas,
+        inner_x,
+        148.0,
+        12.5,
+        bone,
+        0.62,
+        1.0,
+        &format!("{} in {}", size_text(disk.root.bytes), disk.root.name),
+    );
+    let half = (inner_w - 5.0) / 2.0;
+    pill(
+        &mut canvas,
+        Rect::new(inner_x, 172.0, half, 28.0),
+        "Cleanup",
+        true,
+    );
+    pill(
+        &mut canvas,
+        Rect::new(inner_x + half + 5.0, 172.0, half, 28.0),
+        &format!("Worktrees  {}", count_text(disk.linked_worktrees)),
+        false,
+    );
+    draw_text(
+        &mut canvas,
+        inner_x,
+        212.0,
+        12.0,
+        bone,
+        0.82,
+        1.4,
+        "Minimum size",
+    );
+    segmented(&mut canvas, inner_x, 232.0, inner_w, &SIZE_LABELS, 0);
+    draw_text(
+        &mut canvas,
+        inner_x,
+        278.0,
+        12.0,
+        bone,
+        0.82,
+        1.4,
+        "Unchanged for at least",
+    );
+    segmented(&mut canvas, inner_x, 298.0, inner_w, &AGE_LABELS, 0);
+
+    // Categories: red-gradient proportion bars.
+    draw_text(
+        &mut canvas,
+        inner_x,
+        344.0,
+        12.0,
+        bone,
+        0.84,
+        1.4,
+        "Categories",
+    );
+    draw_text_right(
+        &mut canvas,
+        inner_x + inner_w,
+        344.0,
+        11.5,
+        bone,
+        0.60,
+        1.25,
+        "Select one or more",
+    );
+    let mut kinds: Vec<(Kind, u64, u64)> = super::classify::KINDS
+        .iter()
+        .map(|kind| (*kind, sums[kind.index()].0, sums[kind.index()].1))
+        .filter(|(_, bytes, _)| *bytes > 0)
+        .collect();
+    kinds.sort_by_key(|(_, bytes, _)| Reverse(*bytes));
+    let most = kinds.first().map(|(_, bytes, _)| *bytes).unwrap_or(1).max(1);
+    for (index, (kind, bytes, count)) in kinds.iter().take(6).enumerate() {
+        let y = 368.0 + index as f64 * 33.0;
+        let row = Rect::new(inner_x, y, inner_w, 29.0);
+        canvas.rounded_rect(row, 7.0, hex_col(SOLID_HEX), 1.0);
+        let bar_w = (inner_w * (*bytes as f64 / most as f64)).max(3.0);
+        canvas.gradient_rect(
+            Rect::new(inner_x, y, bar_w, 29.0),
+            7.0,
+            hex_col(CATEGORY_FROM_HEX),
+            hex_col(CATEGORY_TO_HEX),
+            true,
+            1.0,
+        );
+        draw_text(
+            &mut canvas,
+            inner_x + 10.0,
+            y + 8.0,
+            13.0,
+            bone,
+            0.96,
+            1.25,
+            kind.label(),
+        );
+        draw_text(
+            &mut canvas,
+            inner_x + 10.0 + text_width(kind.label(), 13.0) + 7.0,
+            y + 9.0,
+            11.0,
+            bone,
+            0.70,
+            1.0,
+            &count_text(*count),
+        );
+        draw_text_right(
+            &mut canvas,
+            inner_x + inner_w - 10.0,
+            y + 8.0,
+            13.0,
+            bone,
+            0.96,
+            1.25,
+            &size_text(*bytes),
+        );
+    }
+    if kinds.len() > 6 {
+        draw_text(
+            &mut canvas,
+            inner_x,
+            368.0 + 6.0 * 33.0,
+            11.5,
+            bone,
+            0.64,
+            1.0,
+            &format!("Scroll for all {} categories", kinds.len()),
+        );
+    }
+
+    // Bottom list: checklist (flat) or largest files (3D).
+    if three_d {
+        draw_text(
+            &mut canvas,
+            inner_x,
+            648.0,
+            13.0,
+            bone,
+            0.94,
+            1.4,
+            "Largest files",
+        );
+        pill(
+            &mut canvas,
+            Rect::new(inner_x + inner_w - 110.0, 644.0, 110.0, 24.0),
+            "Review folders",
+            false,
+        );
+        let mut files = Vec::new();
+        collect_files(&disk.root, &mut files);
+        files.sort_by_key(|(_, bytes)| Reverse(*bytes));
+        let largest = files.first().map(|(_, bytes)| *bytes).unwrap_or(1).max(1);
+        for (index, (name, bytes)) in files.iter().take(5).enumerate() {
+            let y = 680.0 + index as f64 * 36.0;
+            canvas.rounded_rect(
+                Rect::new(inner_x, y, inner_w, 35.0),
+                5.0,
+                hex_col(SOLID_HEX),
+                0.85,
+            );
+            draw_text(
+                &mut canvas,
+                inner_x + 8.0,
+                y + 6.0,
+                13.0,
+                bone,
+                0.96,
+                1.25,
+                &truncate_chars(name, 24),
+            );
+            draw_text_right(
+                &mut canvas,
+                inner_x + inner_w - 8.0,
+                y + 6.0,
+                12.0,
+                bone,
+                0.86,
+                1.1,
+                &size_text(*bytes),
+            );
+            let ratio = *bytes as f64 / largest as f64;
+            canvas.rounded_rect(
+                Rect::new(inner_x + 7.0, y + 29.0, (inner_w - 14.0) * ratio, 2.0),
+                1.0,
+                hex_col(0x915b62),
+                1.0,
+            );
+        }
+    } else {
+        draw_text(
+            &mut canvas,
+            inner_x,
+            648.0,
+            12.0,
+            bone,
+            0.80,
+            1.25,
+            "Check folders for bulk cleanup",
+        );
+        pill(
+            &mut canvas,
+            Rect::new(inner_x, 672.0, 102.0, 25.0),
+            "Largest first ↓",
+            false,
+        );
+        let shown = matched.len().min(3);
+        if !matched.is_empty() {
+            draw_text_right(
+                &mut canvas,
+                inner_x + inner_w,
+                678.0,
+                11.5,
+                bone,
+                0.65,
+                1.25,
+                &format!("1–{} of {}", shown, count_text(matched.len() as u64)),
+            );
+        }
+        for (index, item) in matched.iter().take(3).enumerate() {
+            let y = 706.0 + index as f64 * 36.0;
+            canvas.rounded_rect(
+                Rect::new(inner_x, y + 4.0, 20.0, 20.0),
+                5.0,
+                hex_col(SOLID_HEX),
+                1.0,
+            );
+            canvas.stroke_rounded_rect(
+                Rect::new(inner_x, y + 4.0, 20.0, 20.0),
+                5.0,
+                hex_col(0x726065),
+                1.0,
+            );
+            draw_text(
+                &mut canvas,
+                inner_x + 28.0,
+                y,
+                12.5,
+                bone,
+                0.96,
+                1.25,
+                &truncate_chars(&item_title(item, &disk.root.path), 26),
+            );
+            draw_text(
+                &mut canvas,
+                inner_x + 28.0,
+                y + 16.0,
+                11.0,
+                bone,
+                0.64,
+                1.0,
+                &format!(
+                    "{}  ·  {}",
+                    item.kind.label(),
+                    age_text(now.saturating_sub(item.newest) / 86_400)
+                ),
+            );
+            draw_text_right(
+                &mut canvas,
+                inner_x + inner_w,
+                y + 4.0,
+                12.5,
+                bone,
+                0.72,
+                1.1,
+                &size_text(item.bytes),
+            );
+        }
+    }
+    (SHOT_WIDTH, SHOT_HEIGHT, canvas.pixels)
+}
+
+/// Hand-rolled PNG encoder (stored zlib blocks, no new crate):
+/// signature, IHDR, one IDAT, IEND. Larger than a compressed
+/// PNG (~5 MB at 1440x900) but dependency-free and exact.
+pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        let mut crc_data = Vec::with_capacity(4 + data.len());
+        crc_data.extend_from_slice(name);
+        crc_data.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    }
+    let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
+    for row in rgba.chunks_exact(width as usize * 4).take(height as usize) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let mut idat = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(65_535).peekable();
+    while let Some(block) = chunks.next() {
+        idat.push(if chunks.peek().is_none() { 1 } else { 0 });
+        idat.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        idat.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        idat.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    idat.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
 }
 
 #[cfg(test)]
@@ -801,7 +2299,8 @@ mod tests {
                 render_at_mode(&fixture(), spec, 1.0, mode).pixels,
                 frame.pixels
             );
-            // Growth starts from the bare background in every mode.
+            // Growth starts from the bare background in every mode
+            // (near-black for liquid/3D, the pinned flat slate).
             let start = render_at_mode(&fixture(), spec, 0.0, mode);
             assert!(
                 start
@@ -809,7 +2308,7 @@ mod tests {
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .all(|px| *px == BACKGROUND),
+                    .all(|px| *px == bgra(BG_HEX)),
                 "{mode:?} start is not background"
             );
         }
@@ -824,6 +2323,46 @@ mod tests {
             .filter(|px| px[2] > 100 && u16::from(px[2]) > u16::from(px[1]) * 3)
             .count();
         assert!(red > 100, "only {red} red liquid pixels");
+    }
+
+    #[test]
+    fn shot_is_full_window_with_sidebar_and_marble() {
+        for three_d in [false, true] {
+            let (width, height, pixels) = render_shot(&fixture(), three_d, 1_800_000_000, 0.0);
+            assert_eq!((width, height), (SHOT_WIDTH, SHOT_HEIGHT));
+            assert_eq!(pixels.len(), 1440 * 900 * 4);
+            let colors: HashSet<&[u8; 4]> = pixels.as_chunks::<4>().0.iter().collect();
+            assert!(colors.len() > 60, "{three_d} only {} colours", colors.len());
+            // Sidebar (x > 1100) and map both painted, red present.
+            let red = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] > 110 && u16::from(px[0]) > u16::from(px[1]) * 3)
+                .count();
+            assert!(red > 5_000, "{three_d} only {red} red pixels");
+            let sidebar_lit = (0..900usize)
+                .flat_map(|y| (1122..1418usize).map(move |x| (y * 1440 + x) * 4))
+                .filter(|at| pixels[*at] > 40 || pixels[*at + 1] > 40)
+                .count();
+            assert!(sidebar_lit > 3_000, "{three_d} sidebar {sidebar_lit}");
+            // Deterministic.
+            assert_eq!(
+                render_shot(&fixture(), three_d, 1_800_000_000, 0.0).2,
+                pixels
+            );
+        }
+    }
+
+    #[test]
+    fn png_encoder_writes_a_valid_signature_and_ihdr() {
+        let rgba = vec![10u8, 20, 30, 255, 40, 50, 60, 255];
+        let png = encode_png(2, 1, &rgba);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(&png[16..20], &2u32.to_be_bytes());
+        assert_eq!(&png[20..24], &1u32.to_be_bytes());
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
     }
 
     #[test]

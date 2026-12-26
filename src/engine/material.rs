@@ -663,9 +663,283 @@ pub fn hit_test_boxes(boxes: &[BoxFaces], x: f64, y: f64) -> Option<(usize, Face
         .find_map(|(index, faces)| faces.hit(x, y).map(|face| (index, face)))
 }
 
+/// Window/panel palette from upstream `look.blood`, shared by the
+/// GPUI view and the CPU `--shot` renderer so both paint the same
+/// near-black/bone/blood scheme.
+pub const BG_HEX: u32 = 0x0b0809;
+pub const BONE_HEX: u32 = 0xf4eae4;
+pub const FRESH_HEX: u32 = 0xd8152d;
+pub const DEEP_HEX: u32 = 0x4a0410;
+pub const SOLID_HEX: u32 = 0x1a1416;
+pub const LIFTED_HEX: u32 = 0x2a2123;
+/// Selected pill fill / its hover (`control` upstream).
+pub const PILL_ON_HEX: u32 = 0x513339;
+pub const PILL_ON_HOVER_HEX: u32 = 0x624046;
+/// Search field border at rest; category bar gradient ends; tube
+/// keep/red/border (`look.blood`).
+pub const SEARCH_BORDER_HEX: u32 = 0x392c2e;
+pub const CATEGORY_FROM_HEX: u32 = 0x5a0714;
+pub const CATEGORY_TO_HEX: u32 = 0xb81128;
+pub const TUBE_KEEP_HEX: u32 = 0x6b5a58;
+pub const TUBE_RED_HEX: u32 = 0xf0223c;
+pub const TUBE_BORDER_HEX: u32 = 0x382c2e;
+
+/// Deterministic per-tile seed (FNV-1a over the path/name), so a
+/// tile's marble veins are stable across frames and runs.
+pub fn seed_of(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Small deterministic PRNG step (splitmix64) for vein walks.
+pub fn next_random(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// `next_random` folded to `0.0..1.0`.
+pub fn random01(state: &mut u64) -> f64 {
+    (next_random(state) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+fn lattice_hash(seed: u64, x: i64, y: i64) -> f32 {
+    let mut state = seed
+        ^ (x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (y as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+    (next_random(&mut state) >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// Smooth value noise at lattice scale 1, `0.0..1.0`.
+fn value_noise(seed: u64, x: f32, y: f32) -> f32 {
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (sx, sy) = (smooth(fx), smooth(fy));
+    let (ix, iy) = (x0 as i64, y0 as i64);
+    let top = lattice_hash(seed, ix, iy) * (1.0 - sx) + lattice_hash(seed, ix + 1, iy) * sx;
+    let bottom =
+        lattice_hash(seed, ix, iy + 1) * (1.0 - sx) + lattice_hash(seed, ix + 1, iy + 1) * sx;
+    top * (1.0 - sy) + bottom * sy
+}
+
+/// Fractal value noise, three octaves, roughly `0.0..1.0`.
+fn fbm(seed: u64, x: f32, y: f32) -> f32 {
+    0.55 * value_noise(seed, x, y)
+        + 0.30 * value_noise(seed ^ 0x51_7c_c1_b7, x * 2.13 + 7.3, y * 2.13 + 3.1)
+        + 0.15 * value_noise(seed ^ 0x27_22_0a_95, x * 4.41 + 13.7, y * 4.41 + 9.2)
+}
+
+/// Marble vein field for one tile: `0.0` in the pools between
+/// veins, approaching `1.0` on a vein crest. Domain-warped fbm
+/// contours (`|sin|` bands of a warped coordinate) give the
+/// branching, wavy bright filaments of the upstream shader's
+/// caustic web, deterministically per tile seed. `x`/`y` are
+/// points from the tile's top-left; `scale` is points per noise
+/// cell (larger = broader veins).
+pub fn marble_vein(seed: u64, x: f32, y: f32, scale: f32) -> f32 {
+    let scale = scale.max(4.0);
+    let (u, v) = (x / scale, y / scale);
+    // Warp the domain by a second noise field so contours bend
+    // and branch instead of running in parallel bands.
+    let warp_x = fbm(seed ^ 0x9e37_79b9, u * 0.9 + 31.0, v * 0.9 + 17.0) - 0.5;
+    let warp_y = fbm(seed ^ 0x85eb_ca6b, u * 0.9 + 47.0, v * 0.9 + 23.0) - 0.5;
+    let field = fbm(seed, u + warp_x * 2.4, v + warp_y * 2.4);
+    // Contour bands of the field: crests where the sine crosses
+    // zero, sharpened so veins stay thin against darker pools.
+    let band = (field * std::f32::consts::TAU * 2.2).sin().abs();
+    let vein = (1.0 - band).powf(6.0);
+    // A second, finer web at lower strength fills the pools.
+    let fine = (1.0 - (field * std::f32::consts::TAU * 5.7 + 1.3).sin().abs()).powf(10.0);
+    (vein + 0.35 * fine).clamp(0.0, 1.0)
+}
+
+/// Pool shading of the same field: `0.0..1.0`, darker where the
+/// marble pools deepen away from the veins.
+pub fn marble_pool(seed: u64, x: f32, y: f32, scale: f32) -> f32 {
+    let scale = scale.max(4.0);
+    fbm(seed ^ 0x27d4_eb2f, x / scale + 5.0, y / scale + 11.0).clamp(0.0, 1.0)
+}
+
+/// One wandering vein polyline across a tile, in tile-local
+/// points, for stroke-based painters (GPUI canvas) that cannot
+/// sample [`marble_vein`] per pixel. The walk is seeded, smoothed
+/// by construction (heading changes are small), and clamped
+/// inside the tile inset so strokes never spill over the rim.
+pub fn vein_polyline(seed: u64, width: f64, height: f64, index: usize) -> Vec<Point> {
+    if width < 8.0 || height < 8.0 {
+        return Vec::new();
+    }
+    let mut state = seed ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let horizontal = random01(&mut state) < 0.72;
+    let steps = 14usize;
+    let mut points = Vec::with_capacity(steps + 1);
+    // Start on one edge, wander to the opposite edge; the cross
+    // coordinate random-walks with a pull back toward its lane.
+    let lane = 0.12 + 0.76 * random01(&mut state);
+    let mut cross = lane;
+    let mut drift = 0.0f64;
+    for step in 0..=steps {
+        let along = step as f64 / steps as f64;
+        drift += (random01(&mut state) - 0.5) * 0.16;
+        drift *= 0.82;
+        cross = (cross + drift + (lane - cross) * 0.10).clamp(0.05, 0.95);
+        let (x, y) = if horizontal {
+            (along * width, cross * height)
+        } else {
+            (cross * width, along * height)
+        };
+        points.push(Point::new(
+            x.clamp(2.0, width - 2.0),
+            y.clamp(2.0, height - 2.0),
+        ));
+    }
+    points
+}
+
+/// Blood-drop outline as a polygon in a `width`x`height` box with
+/// its top-left at the origin: pointed top, round belly. Two
+/// cubic Beziers sampled evenly; painters fill it, clip a liquid
+/// level inside it, and stroke the rim.
+pub fn drop_outline(width: f64, height: f64) -> Vec<Point> {
+    let (w, h) = (width.max(1.0), height.max(1.0));
+    let tip = Point::new(w * 0.5, 0.0);
+    let right = Point::new(w, h * 0.68);
+    let bottom = Point::new(w * 0.5, h);
+    let left = Point::new(0.0, h * 0.68);
+    let cubic = |p0: Point, p1: Point, p2: Point, p3: Point, t: f64| {
+        let u = 1.0 - t;
+        Point::new(
+            u * u * u * p0.x + 3.0 * u * u * t * p1.x + 3.0 * u * t * t * p2.x + t * t * t * p3.x,
+            u * u * u * p0.y + 3.0 * u * u * t * p1.y + 3.0 * u * t * t * p2.y + t * t * t * p3.y,
+        )
+    };
+    let segments = [
+        (
+            tip,
+            Point::new(w * 0.56, h * 0.30),
+            Point::new(w * 0.98, h * 0.44),
+            right,
+        ),
+        (
+            right,
+            Point::new(w * 1.0, h * 0.90),
+            Point::new(w * 0.78, h),
+            bottom,
+        ),
+        (
+            bottom,
+            Point::new(w * 0.22, h),
+            Point::new(0.0, h * 0.90),
+            left,
+        ),
+        (
+            left,
+            Point::new(w * 0.02, h * 0.44),
+            Point::new(w * 0.44, h * 0.30),
+            tip,
+        ),
+    ];
+    let mut points = Vec::with_capacity(segments.len() * 16);
+    for (p0, p1, p2, p3) in segments {
+        for step in 0..16 {
+            points.push(cubic(p0, p1, p2, p3, step as f64 / 16.0));
+        }
+    }
+    points
+}
+
+/// Smooth tube centreline through layer anchors (bottom to top),
+/// Catmull-Rom sampled, for the 3D vein connecting the slabs.
+/// Endpoints are preserved exactly.
+pub fn vein_path(anchors: &[Point]) -> Vec<Point> {
+    if anchors.len() < 2 {
+        return anchors.to_vec();
+    }
+    let mut points = Vec::new();
+    for pair in anchors.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        // Control points bow sideways like the upstream stream.
+        let bow = (b.y - a.y).abs() * 0.22;
+        let c1 = Point::new(a.x + bow, a.y + (b.y - a.y) * 0.35);
+        let c2 = Point::new(b.x - bow, a.y + (b.y - a.y) * 0.65);
+        for step in 0..20 {
+            let t = step as f64 / 20.0;
+            let u = 1.0 - t;
+            points.push(Point::new(
+                u * u * u * a.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * b.x,
+                u * u * u * a.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * b.y,
+            ));
+        }
+    }
+    points.push(*anchors.last().unwrap());
+    points
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marble_is_deterministic_bounded_and_veined() {
+        let seed = seed_of("/fixture/Projects/Orchard/node_modules");
+        let mut crest = 0.0f32;
+        let mut pool = 1.0f32;
+        for y in 0..40 {
+            for x in 0..40 {
+                let vein = marble_vein(seed, x as f32 * 7.0, y as f32 * 7.0, 90.0);
+                assert!((0.0..=1.0).contains(&vein), "{vein}");
+                crest = crest.max(vein);
+                pool = pool.min(vein);
+                assert_eq!(vein, marble_vein(seed, x as f32 * 7.0, y as f32 * 7.0, 90.0));
+            }
+        }
+        // Both bright crests and dark pools exist: not flat.
+        assert!(crest > 0.7, "crest {crest}");
+        assert!(pool < 0.1, "pool {pool}");
+        // A different tile seeds a different web.
+        let other = seed_of("/fixture/Movies/Field.mov");
+        assert_ne!(
+            marble_vein(seed, 40.0, 40.0, 90.0),
+            marble_vein(other, 40.0, 40.0, 90.0)
+        );
+        let line = vein_polyline(seed, 300.0, 200.0, 0);
+        assert!(line.len() > 8);
+        assert!(
+            line.iter()
+                .all(|p| p.x >= 2.0 && p.x <= 298.0 && p.y >= 2.0 && p.y <= 198.0)
+        );
+        assert!(vein_polyline(seed, 4.0, 4.0, 0).is_empty());
+    }
+
+    #[test]
+    fn drop_outline_and_vein_path_geometry() {
+        let drop = drop_outline(88.0, 100.0);
+        assert!(drop.len() >= 48);
+        assert!(drop.iter().all(|p| p.x >= -0.01 && p.x <= 88.01));
+        assert!(drop.iter().all(|p| p.y >= -0.01 && p.y <= 100.01));
+        // Tip at the top centre, belly reaching the bottom.
+        assert!(drop[0].y.abs() < 0.01 && (drop[0].x - 44.0).abs() < 0.01);
+        assert!(drop.iter().map(|p| p.y).fold(0.0, f64::max) > 99.0);
+        assert!(point_in_polygon(&drop, 44.0, 80.0));
+        assert!(!point_in_polygon(&drop, 2.0, 5.0));
+        let anchors = [
+            Point::new(100.0, 700.0),
+            Point::new(160.0, 450.0),
+            Point::new(220.0, 200.0),
+        ];
+        let path = vein_path(&anchors);
+        assert_eq!(path.first(), Some(&anchors[0]));
+        assert_eq!(path.last(), Some(&anchors[2]));
+        assert!(path.len() > 30);
+        assert_eq!(vein_path(&anchors[..1]), anchors[..1].to_vec());
+    }
 
     #[test]
     fn mode_arg_parsing() {
