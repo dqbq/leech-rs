@@ -37,9 +37,10 @@ use crate::engine::material::{
     BG_HEX, BONE_HEX, BoxFaces, CATEGORY_FROM_HEX, CATEGORY_TO_HEX, DEFAULT_TURN, FRESH_HEX,
     FaceKind, GLASS_TINT, LIFTED_HEX, MaterialMode, PILL_ON_HEX, PILL_ON_HOVER_HEX,
     Point as MatPoint, Rgba, SEARCH_BORDER_HEX, SOLID_HEX, TUBE_BORDER_HEX, TUBE_KEEP_HEX,
-    TUBE_RED_HEX, Vessel, clamp_range, clamp_turn, drop_outline, dry_tint, extrude_polygon, face_shade,
-    glass_stops, hit_test_boxes, layer_projection, layer_target, liquid_color, liquid_reach,
-    marble_vein, seed_of, skin_color, skin_glow, stir_wave_y, vein_path, vein_polyline, wave_y,
+    TUBE_RED_HEX, Vessel, clamp_range, clamp_turn, drop_outline, dry_tint, extrude_polygon,
+    face_shade, glass_stops, hit_test_boxes, layer_projection, layer_target, liquid_color,
+    liquid_reach, marble_vein, seed_of, skin_color, skin_glow, stir_wave_y, vein_path,
+    vein_polyline, wave_y,
 };
 use crate::engine::menu_summary::{clear_summary, save_summary, summary_for_disk};
 use crate::engine::scan::{Disk, Node, ProgressFn, scan_with};
