@@ -647,7 +647,9 @@ mod tests {
         // every window size from tiny to 4K, fractional scales,
         // must lay out finite, non-negative rects.
         let root = fixture();
-        for width in [0.0, 1.0, 17.0, 320.0, 741.2, 800.0, 1024.0, 1440.0, 1920.0, 3840.0] {
+        for width in [
+            0.0, 1.0, 17.0, 320.0, 741.2, 800.0, 1024.0, 1440.0, 1920.0, 3840.0,
+        ] {
             for height in [0.0, 1.0, 3.91, 200.0, 600.0, 900.0, 2160.0] {
                 for scale in [0.5, 1.0, 1.25, 1.5, 2.0] {
                     let cells = layout(&root, width * scale, height * scale);

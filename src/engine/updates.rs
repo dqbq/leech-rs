@@ -901,7 +901,11 @@ impl Updater {
 
     /// The current snapshot, without advancing policy.
     pub fn snapshot(&self) -> Snapshot {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot
+            .clone()
     }
 
     /// Start a manual check. Refused while checking, installing, or
@@ -1147,7 +1151,10 @@ impl Updater {
     /// (the restart decision window closed). The snapshot stays
     /// `RestartRequired`, so a fresh request can be issued.
     pub fn expire_quit_request(&self) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).outstanding_quit = None;
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outstanding_quit = None;
     }
 }
 
@@ -1967,7 +1974,12 @@ impl Updater {
         if let (Installation::Homebrew(HomebrewState::Ready), Some(kind)) =
             (snapshot.installation, snapshot.homebrew_kind)
         {
-            let config = self.inner.lock().unwrap_or_else(|e| e.into_inner()).config.clone();
+            let config = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .config
+                .clone();
             let token = match kind {
                 HomebrewKind::Formula => &config.formula,
                 HomebrewKind::Cask => &config.cask,
@@ -1999,7 +2011,12 @@ pub fn run_check(
     runner: &dyn CommandRunner,
     exe_path: &Path,
 ) -> Snapshot {
-    let config = updater.inner.lock().unwrap_or_else(|e| e.into_inner()).config.clone();
+    let config = updater
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .clone();
     match source.latest_release_json() {
         None => {
             updater.fail_check(CheckFailure::new(ErrorKind::Network));
