@@ -231,7 +231,8 @@ fn parts<'a>(node: &'a Node, area: f64) -> Vec<Part<'a>> {
     if total == 0 || area <= 0.0 {
         return Vec::new();
     }
-    let least = (total as f64 * MIN_CELL_AREA_PT / area) as u64 + 1;
+    let least = (total as f64 * MIN_CELL_AREA_PT / area.max(1.0)) as u64;
+    let least = least.saturating_add(1);
     let mut kept: Vec<Part<'a>> = Vec::new();
     let mut rest_bytes: u64 = 0;
     let mut rest_bloat: u64 = 0;
@@ -239,15 +240,15 @@ fn parts<'a>(node: &'a Node, area: f64) -> Vec<Part<'a>> {
         if part.bytes() >= least {
             kept.push(part);
         } else {
-            rest_bytes += part.bytes();
-            rest_bloat += part.bloat_bytes();
+            rest_bytes = rest_bytes.saturating_add(part.bytes());
+            rest_bloat = rest_bloat.saturating_add(part.bloat_bytes());
         }
     }
     sort_parts(&mut kept);
     if kept.len() > MAX_PARTS {
         for part in kept.drain(MAX_PARTS..) {
-            rest_bytes += part.bytes();
-            rest_bloat += part.bloat_bytes();
+            rest_bytes = rest_bytes.saturating_add(part.bytes());
+            rest_bloat = rest_bloat.saturating_add(part.bloat_bytes());
         }
     }
     if !kept.is_empty() && rest_bytes >= least {
@@ -638,6 +639,26 @@ mod tests {
             Some(leaf)
         );
         assert_eq!(hit_test(&cells, -5.0, -5.0), None);
+    }
+
+    #[test]
+    fn layout_sweep_window_sizes_never_panics() {
+        // Regression sweep for the v0.3.0 startup clamp crash:
+        // every window size from tiny to 4K, fractional scales,
+        // must lay out finite, non-negative rects.
+        let root = fixture();
+        for width in [0.0, 1.0, 17.0, 320.0, 741.2, 800.0, 1024.0, 1440.0, 1920.0, 3840.0] {
+            for height in [0.0, 1.0, 3.91, 200.0, 600.0, 900.0, 2160.0] {
+                for scale in [0.5, 1.0, 1.25, 1.5, 2.0] {
+                    let cells = layout(&root, width * scale, height * scale);
+                    for cell in &cells {
+                        assert!(cell.rect.x.is_finite() && cell.rect.y.is_finite());
+                        assert!(cell.rect.w >= 0.0 && cell.rect.h >= 0.0);
+                    }
+                    let _ = layout_detail(&root, width * scale, height * scale);
+                }
+            }
+        }
     }
 
     #[test]

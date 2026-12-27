@@ -11,7 +11,7 @@
 
 use std::f64::consts::PI;
 
-use super::material::air_gap;
+use super::material::{air_gap, clamp_range};
 use super::treemap::Rect;
 
 /// Longest frame step the animation integrates; longer stalls
@@ -189,7 +189,7 @@ impl LiquidMotion {
             let most =
                 self.rate2(n, depth).sqrt() * (self.height * 0.09).min(22.0) / (n + 1) as f64;
             let push = self.push[n] + force * (self.k(n) * x).cos() / (n + 1) as f64;
-            self.push[n] = push.clamp(-most, most);
+            self.push[n] = clamp_range(push, -most, most);
         }
         self.stir = (self.stir + force.abs() * 0.012).min(1.0);
     }

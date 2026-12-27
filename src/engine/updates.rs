@@ -901,7 +901,7 @@ impl Updater {
 
     /// The current snapshot, without advancing policy.
     pub fn snapshot(&self) -> Snapshot {
-        self.inner.lock().expect("updater lock").snapshot.clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone()
     }
 
     /// Start a manual check. Refused while checking, installing, or
@@ -909,7 +909,7 @@ impl Updater {
     pub fn check(&self) -> bool {
         self.inner
             .lock()
-            .expect("updater lock")
+            .unwrap_or_else(|e| e.into_inner())
             .begin_check(false, now_unix())
     }
 
@@ -917,7 +917,7 @@ impl Updater {
     /// in particular cancel during `Installing` is refused, so an
     /// install is never interrupted halfway.
     pub fn cancel(&self) -> bool {
-        let mut inner = self.inner.lock().expect("updater lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.snapshot.status != Status::Checking {
             return false;
         }
@@ -937,7 +937,7 @@ impl Updater {
         if !automatic {
             self.inner
                 .lock()
-                .expect("updater lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .cancel_pending_automatic();
         }
     }
@@ -962,7 +962,7 @@ impl Updater {
     /// [`Updater::poll`] at an explicit time (Unix seconds), for tests
     /// and for callers with their own clock.
     pub fn poll_at(&self, policy: Policy, now_unix: u64) -> Snapshot {
-        let mut inner = self.inner.lock().expect("updater lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if policy.busy && inner.outstanding_quit.is_some() {
             inner.outstanding_quit = None;
         }
@@ -1017,7 +1017,7 @@ impl Updater {
         installation: Installation,
         homebrew_kind: Option<HomebrewKind>,
     ) -> bool {
-        let mut inner = self.inner.lock().expect("updater lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.snapshot.status != Status::Checking {
             return false;
         }
@@ -1046,7 +1046,7 @@ impl Updater {
     /// failure fixtures require. Returns `false` when no check is in
     /// flight.
     pub fn fail_check(&self, failure: CheckFailure) -> bool {
-        let mut inner = self.inner.lock().expect("updater lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.snapshot.status != Status::Checking {
             return false;
         }
@@ -1063,7 +1063,7 @@ impl Updater {
     /// `busy`, when the snapshot is not [`installable`], and under an
     /// invalid configuration.
     pub fn install(&self, busy: bool) -> bool {
-        let mut inner = self.inner.lock().expect("updater lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if busy || !inner.config.is_valid() || !installable(&inner.snapshot) {
             return false;
         }
@@ -1076,7 +1076,7 @@ impl Updater {
 
     /// Report install progress percent. Ignored unless `Installing`.
     pub fn set_progress(&self, percent: u8) {
-        let mut inner = self.inner.lock().expect("updater lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.snapshot.status == Status::Installing {
             inner.snapshot.progress = Some(percent.min(100));
         }
@@ -1086,7 +1086,7 @@ impl Updater {
     /// (`RestartRequired`); failure is `Failed(kind)` and never
     /// authorizes quit. Returns `false` when not installing.
     pub fn complete_install(&self, result: Result<(), ErrorKind>) -> bool {
-        let mut inner = self.inner.lock().expect("updater lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.snapshot.status != Status::Installing {
             return false;
         }
@@ -1109,7 +1109,7 @@ impl Updater {
     ///   `Restarting` (the provider sends its own quit event).
     /// - A failed update stays `Failed`; anything else is `NotReady`.
     pub fn restart(&self, busy: bool) -> RestartOutcome {
-        let mut inner = self.inner.lock().expect("updater lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !inner.config.is_valid() {
             return RestartOutcome::Failed(ErrorKind::Configuration);
         }
@@ -1147,7 +1147,7 @@ impl Updater {
     /// (the restart decision window closed). The snapshot stays
     /// `RestartRequired`, so a fresh request can be issued.
     pub fn expire_quit_request(&self) {
-        self.inner.lock().expect("updater lock").outstanding_quit = None;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).outstanding_quit = None;
     }
 }
 
@@ -1184,7 +1184,7 @@ impl QuitRequest {
     /// quit whose relaunch then fails lands in `Failed(Relaunch)` and
     /// returns `false` — a failed restart never authorizes quit.
     pub fn finish_with(&self, approve: bool, relaunch_ok: bool) -> bool {
-        let mut inner = self.inner.lock().expect("updater lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.outstanding_quit != Some(self.id)
             || inner.snapshot.status != Status::RestartRequired
         {
@@ -1967,7 +1967,7 @@ impl Updater {
         if let (Installation::Homebrew(HomebrewState::Ready), Some(kind)) =
             (snapshot.installation, snapshot.homebrew_kind)
         {
-            let config = self.inner.lock().expect("updater lock").config.clone();
+            let config = self.inner.lock().unwrap_or_else(|e| e.into_inner()).config.clone();
             let token = match kind {
                 HomebrewKind::Formula => &config.formula,
                 HomebrewKind::Cask => &config.cask,
@@ -1999,7 +1999,7 @@ pub fn run_check(
     runner: &dyn CommandRunner,
     exe_path: &Path,
 ) -> Snapshot {
-    let config = updater.inner.lock().expect("updater lock").config.clone();
+    let config = updater.inner.lock().unwrap_or_else(|e| e.into_inner()).config.clone();
     match source.latest_release_json() {
         None => {
             updater.fail_check(CheckFailure::new(ErrorKind::Network));

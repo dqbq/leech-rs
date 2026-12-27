@@ -43,7 +43,7 @@ use super::inspect::item_title;
 use super::material::{
     BG_HEX, BONE_HEX, DEFAULT_TURN, FRESH_HEX, FaceKind, GLASS_TINT, MaterialMode, PILL_ON_HEX,
     Point, Rgba, SEARCH_BORDER_HEX, SOLID_HEX, TUBE_BORDER_HEX, TUBE_KEEP_HEX, TUBE_RED_HEX,
-    Vessel, air_gap, air_glow, dry_tint, extrude_polygon, face_shade, glass_stops,
+    Vessel, air_gap, clamp_range, air_glow, dry_tint, extrude_polygon, face_shade, glass_stops,
     layer_projection, layer_target, liquid_color, liquid_reach, marble_pool, marble_vein,
     point_in_polygon, sample_gradient, seed_of, skin_color, skin_glow, smoothstep, stir_wave_y,
     vein_path, wall_factor,
@@ -1918,7 +1918,7 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
                 cy += chip_h * 0.5 + 12.0;
             }
         }
-        chip_x = chip_x.clamp(cx - w * 0.5, (cx + w * 0.5 - chip_w).max(cx - w * 0.5));
+        chip_x = clamp_range(chip_x, cx - w * 0.5, cx + w * 0.5 - chip_w);
         let chip = Rect::new(chip_x, cy - chip_h * 0.5, chip_w, chip_h);
         canvas.rounded_rect(
             chip,

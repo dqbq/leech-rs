@@ -404,6 +404,36 @@ pub fn clamp_turn(turn: f64) -> f64 {
     }
 }
 
+/// Clamp `value` into `min..=max` without ever panicking.
+///
+/// `f64::clamp` panics when `min > max` or either bound is NaN.
+/// Layout-derived bounds can invert on tiny tiles: the v0.3.0
+/// startup crash was a liquid surface clamped into
+/// `rect.y + 1.0 ..= rect.y + rect.h - 1.0` on a tile whose inner
+/// height was 1.91pt, so min (741.226) exceeded max (741.137).
+/// Inverted bounds collapse to `min`; NaN value/bounds fall back
+/// to the finite bound, or 0.0 when nothing is finite. Every
+/// clamp with computed (non-literal) bounds goes through here.
+pub fn clamp_range(value: f64, min: f64, max: f64) -> f64 {
+    if min.is_nan() && max.is_nan() {
+        return if value.is_nan() { 0.0 } else { value };
+    }
+    if min.is_nan() {
+        return if value.is_nan() { max } else { value.min(max) };
+    }
+    if max < min {
+        return min;
+    }
+    if max.is_nan() {
+        return if value.is_nan() { min } else { value.max(min) };
+    }
+    if value.is_nan() {
+        min
+    } else {
+        value.clamp(min, max)
+    }
+}
+
 /// A 2D point in points.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Point {
@@ -481,10 +511,10 @@ impl Projection {
 /// and 49% of the slot. Layer 0 is the bottom layer.
 pub fn layer_target(map: Rect, layer: usize, layers: usize) -> Rect {
     let layers = layers.max(1) as f64;
-    let slot = (map.h - 44.0) / layers;
+    let slot = ((map.h - 44.0) / layers).max(0.0);
     let gutter = if map.w > 720.0 { 125.0 } else { 82.0 };
-    let tw = (map.w - gutter) * 0.81;
-    let th = slot * 0.49;
+    let tw = ((map.w - gutter) * 0.81).max(0.0);
+    let th = (slot * 0.49).max(0.0);
     let x = map.x + gutter + (map.w - gutter - tw) * 0.5;
     let y = map.y + map.h - 16.0 - slot * (layer as f64 + 0.5) - th * 0.5;
     Rect::new(x, y, tw, th)
@@ -812,8 +842,8 @@ pub fn vein_polyline(seed: u64, width: f64, height: f64, index: usize) -> Vec<Po
             (cross * width, along * height)
         };
         points.push(Point::new(
-            x.clamp(2.0, width - 2.0),
-            y.clamp(2.0, height - 2.0),
+            clamp_range(x, 2.0, width - 2.0),
+            clamp_range(y, 2.0, height - 2.0),
         ));
     }
     points
@@ -1112,6 +1142,29 @@ mod tests {
         assert!((back.y - 450.0).abs() < 1e-6, "{back:?}");
         assert_eq!(clamp_turn(2.0), 0.5);
         assert_eq!(clamp_turn(-2.0), -0.5);
+    }
+
+    #[test]
+    fn clamp_range_never_panics_on_inverted_or_nan_bounds() {
+        // Exact v0.3.0 startup crash: liquid surface on a tile
+        // with inner height 1.91pt inverted the clamp bounds.
+        let y = clamp_range(741.18, 741.2263165987882, 741.1365945346329);
+        assert_eq!(y, 741.2263165987882);
+        assert_eq!(clamp_range(5.0, 0.0, 10.0), 5.0);
+        assert_eq!(clamp_range(-5.0, 0.0, 10.0), 0.0);
+        assert_eq!(clamp_range(15.0, 0.0, 10.0), 10.0);
+        assert_eq!(clamp_range(f64::NAN, 2.0, 10.0), 2.0);
+        assert_eq!(clamp_range(5.0, f64::NAN, 10.0), 5.0);
+        assert_eq!(clamp_range(50.0, f64::NAN, 10.0), 10.0);
+        assert_eq!(clamp_range(5.0, 2.0, f64::NAN), 5.0);
+        assert_eq!(clamp_range(f64::NAN, f64::NAN, f64::NAN), 0.0);
+        // Sweep tile inner sizes incl. sub-2pt: surface clamp
+        // bounds rect.y+1 ..= rect.y+h-1 must never panic.
+        for h in [0.0, 0.5, 1.0, 1.91, 2.0, 3.91, 10.0, 900.0] {
+            let rect_y = 740.2263165987882;
+            let y = clamp_range(rect_y + h * 0.5, rect_y + 1.0, rect_y + h - 1.0);
+            assert!(y.is_finite(), "h={h}");
+        }
     }
 
     #[test]

@@ -1097,6 +1097,35 @@ fn collect_items(node: &Node, inside_trash: bool, out: &mut Vec<Item>) {
     }
 }
 
+/// A zeroed node for a folder that could not be scanned at all
+/// (scan worker panic containment).
+fn empty_node(path: &Path, name: &str) -> Node {
+    Node {
+        name: name.to_string(),
+        path: path.to_path_buf(),
+        bytes: 0,
+        files: 0,
+        denied: false,
+        incomplete: false,
+        modified: 0,
+        newest: 0,
+        category: None,
+        contains_checkout: false,
+        identity: EntryId::default(),
+        marks: 0,
+        is_project: false,
+        cache_tag: false,
+        linked: false,
+        gitdir: None,
+        inspect_only: false,
+        managed_data: false,
+        contains_managed: false,
+        configured: false,
+        children: Vec::new(),
+        loose: Vec::new(),
+    }
+}
+
 /// Scan one folder. The second answer is clone protection: this
 /// folder or a descendant holds an APFS clone, so the folder's scan
 /// identity is withheld and no cleanup path can move it.
@@ -1142,7 +1171,9 @@ fn scan_dir(
         loose: Vec::new(),
     };
     node.newest = node.modified;
-    if ctx.cancelled() {
+    if ctx.cancelled() || depth > 256 {
+        // Depth cap: pathologically deep trees must not overflow
+        // the scan thread stack (uncatchable abort).
         node.incomplete = true;
         return (node, false);
     }
@@ -1317,7 +1348,7 @@ fn scan_dir(
         {
             // Hard link or clone already counted: the space exists
             // once, so only the first copy found counts.
-            let mut seen = ctx.seen_links.lock().unwrap();
+            let mut seen = ctx.seen_links.lock().unwrap_or_else(|e| e.into_inner());
             if !seen.insert(key) {
                 bytes = 0;
             }
@@ -1447,7 +1478,17 @@ fn scan_dir(
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().expect("scan worker panicked"))
+                .zip(subdirs.iter())
+                .map(|(h, entry)| {
+                    // One panicking subtree must not kill the scan:
+                    // it lands as a denied/incomplete folder.
+                    h.join().unwrap_or_else(|_| {
+                        let mut node = empty_node(&entry.path, &entry.name);
+                        node.denied = true;
+                        node.incomplete = true;
+                        (node, false)
+                    })
+                })
                 .collect()
         });
         for (child, protected) in children {
@@ -1466,8 +1507,8 @@ fn scan_dir(
         own_marks & MARK_GIT != 0 || node.children.iter().any(|c| c.contains_checkout);
     node.contains_managed = node.managed_data || node.children.iter().any(|c| c.contains_managed);
     for child in &node.children {
-        node.bytes += child.bytes;
-        node.files += child.files;
+        node.bytes = node.bytes.saturating_add(child.bytes);
+        node.files = node.files.saturating_add(child.files);
         node.newest = node.newest.max(child.newest);
         if child.incomplete {
             node.incomplete = true;

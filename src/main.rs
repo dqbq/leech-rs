@@ -500,7 +500,7 @@ fn render_visit(
         let tape = tape.clone();
         Arc::new(move |disk: Disk| {
             let at = scan_start.elapsed();
-            let mut tape = tape.lock().unwrap();
+            let mut tape = tape.lock().unwrap_or_else(|e| e.into_inner());
             if tape
                 .last()
                 .is_some_and(|(last, _)| at.saturating_sub(*last) < Duration::from_millis(16))
@@ -528,7 +528,7 @@ fn render_visit(
     drop(progress);
     let tape: Vec<(Duration, Disk)> = match Arc::try_unwrap(tape) {
         Ok(tape) => tape.into_inner().unwrap_or_default(),
-        Err(tape) => tape.lock().unwrap().clone(),
+        Err(tape) => tape.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

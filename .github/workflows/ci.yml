@@ -255,6 +255,34 @@ jobs:
           fi
           test "$(stat -c%s window-proof/window.png)" -gt 10000
           cp "$RUNNER_TEMP/window.log" window-proof/window.log || true
+          # Multi-size smoke: v0.3.0 crashed at startup on the
+          # user's PC from a clamp inverted by a tiny tile.
+          # Relaunch at small/crash-adjacent sizes; the app must
+          # stay alive and paint at every size.
+          kill "$app_pid" 2>/dev/null || true
+          wait "$app_pid" 2>/dev/null || true
+          for size in 800x600 1024x768 320x200; do
+            LEECH_WINDOW_SIZE="$size" PATH="$fakebin:$PATH" \
+              ./target/release/leech-rs "$sample" \
+              >"$RUNNER_TEMP/window-$size.log" 2>&1 &
+            app_pid=$!
+            sleep 8
+            if ! kill -0 "$app_pid" 2>/dev/null; then
+              echo "app died at $size; log:" >&2
+              cat "$RUNNER_TEMP/window-$size.log" >&2
+              exit 1
+            fi
+            import -window root "window-proof/window-$size.png" || true
+            colors="$(identify -format '%k' "window-proof/window-$size.png" 2>/dev/null || echo 0)"
+            echo "$size: alive, $colors unique colours"
+            if grep -q panicked "$RUNNER_TEMP/window-$size.log"; then
+              echo "panic at $size" >&2
+              cat "$RUNNER_TEMP/window-$size.log" >&2
+              exit 1
+            fi
+            kill "$app_pid" 2>/dev/null || true
+            wait "$app_pid" 2>/dev/null || true
+          done
           if [ -s "$RUNNER_TEMP/tool-calls.log" ]; then
             echo "window open shelled out to desktop tools:" >&2
             cat "$RUNNER_TEMP/tool-calls.log" >&2

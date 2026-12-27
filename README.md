@@ -11,7 +11,7 @@ This is a Rust port of [cyriltovena/leech](https://github.com/cyriltovena/leech)
 
 ## Status
 
-Version 0.3.0, wave 8 — **no missing rows, not 1:1 yet**
+Version 0.3.1, wave 8 (startup clamp crash fix) — **no missing rows, not 1:1 yet**
 (47 DONE / 38 PARTIAL / 0 MISSING of 85 parity rows). Waves 6–7
 closed the last missing features as working subsets: the macOS
 menu-bar helper panel (`--menu-bar`, `--menu-scan`, `--link-app` /

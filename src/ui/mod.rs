@@ -37,7 +37,7 @@ use crate::engine::material::{
     BG_HEX, BONE_HEX, BoxFaces, CATEGORY_FROM_HEX, CATEGORY_TO_HEX, DEFAULT_TURN, FRESH_HEX,
     FaceKind, GLASS_TINT, LIFTED_HEX, MaterialMode, PILL_ON_HEX, PILL_ON_HOVER_HEX,
     Point as MatPoint, Rgba, SEARCH_BORDER_HEX, SOLID_HEX, TUBE_BORDER_HEX, TUBE_KEEP_HEX,
-    TUBE_RED_HEX, Vessel, clamp_turn, drop_outline, dry_tint, extrude_polygon, face_shade,
+    TUBE_RED_HEX, Vessel, clamp_range, clamp_turn, drop_outline, dry_tint, extrude_polygon, face_shade,
     glass_stops, hit_test_boxes, layer_projection, layer_target, liquid_color, liquid_reach,
     marble_vein, seed_of, skin_color, skin_glow, stir_wave_y, vein_path, vein_polyline, wave_y,
 };
@@ -375,8 +375,14 @@ impl LeechView {
                     *slot = Some(disk);
                 }
             });
-            let disk = scan_with(&root, cancel, Some(progress));
-            if let Ok(mut slot) = thread_slot.lock() {
+            // A scan panic must end the scan, not hang the UI
+            // polling forever with scanning=true.
+            let disk = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scan_with(&root, cancel, Some(progress))
+            }));
+            if let Ok(disk) = disk
+                && let Ok(mut slot) = thread_slot.lock()
+            {
                 *slot = Some(disk);
             }
             thread_done.store(true, Ordering::Relaxed);
@@ -4337,7 +4343,7 @@ fn paint_drop_logo(bounds: Bounds<Pixels>, level: Option<f64>, window: &mut Wind
             .map(|step| {
                 let x = width * step as f64 / steps as f64;
                 let wave = (x * 0.11).sin() * 2.2 + (x * 0.23).cos() * 1.2;
-                MatPoint::new(x, (surface_y + wave).clamp(0.0, height))
+                MatPoint::new(x, clamp_range(surface_y + wave, 0.0, height))
             })
             .collect();
         // Clip the liquid polygon to the drop by walking the
@@ -4618,7 +4624,10 @@ fn paint_vessel(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mu
             .as_str(),
     );
     let vessel = Vessel::with_level(rect.w, rect.h, tile.level);
-    if tile.level > 0.001 && vessel.depth > 0.5 {
+    // Tiny tiles (inner size under 4pt) paint dry: a liquid
+    // surface band has no room and its clamp bounds invert —
+    // the v0.3.0 startup crash on a 3.91pt-high tile.
+    if tile.level > 0.001 && vessel.depth > 0.5 && rect.w >= 4.0 && rect.h >= 4.0 {
         let steps = ((rect.w / 14.0) as usize).clamp(2, 24);
         let stirred = tile.wave.iter().any(|amp| *amp != 0.0);
         let surface: Vec<MatPoint> = (0..=steps)
@@ -4631,7 +4640,11 @@ fn paint_vessel(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mu
                 };
                 MatPoint::new(
                     rect.x + x,
-                    (rect.y + vessel.surface_y + wave).clamp(rect.y + 1.0, rect.y + rect.h - 1.0),
+                    clamp_range(
+                        rect.y + vessel.surface_y + wave,
+                        rect.y + 1.0,
+                        rect.y + rect.h - 1.0,
+                    ),
                 )
             })
             .collect();
@@ -5061,13 +5074,35 @@ fn paint_tiles(
     }
 }
 
+/// Initial window size: 1440x900, overridable with
+/// `LEECH_WINDOW_SIZE=WIDTHxHEIGHT` (CI smoke runs several sizes
+/// incl. the v0.3.0 crash geometry). Parsed defensively: any
+/// malformed/non-finite value falls back to the default, sizes
+/// clamp into 320..=3840 x 200..=2160.
+fn initial_window_size() -> (f32, f32) {
+    let Ok(spec) = std::env::var("LEECH_WINDOW_SIZE") else {
+        return (1440.0, 900.0);
+    };
+    let mut parts = spec.split(['x', 'X']);
+    let parsed = (|| {
+        let width: f32 = parts.next()?.trim().parse().ok()?;
+        let height: f32 = parts.next()?.trim().parse().ok()?;
+        if parts.next().is_some() || !width.is_finite() || !height.is_finite() {
+            return None;
+        }
+        Some((width.clamp(320.0, 3840.0), height.clamp(200.0, 2160.0)))
+    })();
+    parsed.unwrap_or((1440.0, 900.0))
+}
+
 pub fn run(root_path: PathBuf) {
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             // Bundled custom fonts for all window text.
             let _ = cx.text_system().add_fonts(crate::fonts::embedded());
-            let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+            let (width, height) = initial_window_size();
+            let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
