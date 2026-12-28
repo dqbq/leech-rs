@@ -227,7 +227,11 @@ pub fn layout_frames(root: &Node, area: Rect, options: FrameOptions) -> Vec<Fram
         });
         return cells;
     }
-    let mut ctx = FillContext { options, cache: &mut cache, cells: &mut cells };
+    let mut ctx = FillContext {
+        options,
+        cache: &mut cache,
+        cells: &mut cells,
+    };
     fill(root, area, 0, None, options.matches_only, &mut ctx);
     cells
 }

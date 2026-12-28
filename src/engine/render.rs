@@ -1965,8 +1965,7 @@ fn paint_stream_segment(canvas: &mut Canvas, from: Point, to: Point, segment: us
                 [0.73, 0.003, 0.022],
                 smoothstep(-0.9, 0.89, side),
             );
-            let grain =
-                (31.0 * travel - TAU * clock + (8.0 * side + 5.0 * travel).sin()).sin();
+            let grain = (31.0 * travel - TAU * clock + (8.0 * side + 5.0 * travel).sin()).sin();
             wine = scale_lin(wine, 0.78 + 0.15 * grain + 0.36 * beat);
             // Two speeds of cells under the surface.
             for j in 0..2 {

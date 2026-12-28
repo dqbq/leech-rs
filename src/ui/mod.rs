@@ -3040,7 +3040,9 @@ impl Render for LeechView {
                 .child(
                     div()
                         .id("search")
-                        .w(px(clamp_range(f64::from(map_w) - 287.0, 120.0, 372.0) as f32))
+                        .w(px(
+                            clamp_range(f64::from(map_w) - 287.0, 120.0, 372.0) as f32
+                        ))
                         .h(px(32.0))
                         .flex()
                         .items_center()
@@ -4417,18 +4419,16 @@ impl Render for LeechView {
                         .h(px(32.0))
                         .child(
                             button("cleanup-sort", format!("{} ↓", self.sort.label()), false)
-                            .w(px(102.0))
-                            .h(px(25.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(
-                                |this, _event, _window, cx| {
+                                .w(px(102.0))
+                                .h(px(25.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.sort = this.sort.toggle();
                                     this.page = 0;
                                     cx.notify();
-                                },
-                            )),
+                                })),
                         )
                         .child(div().flex_1())
                         .child(
@@ -6613,7 +6613,14 @@ struct PaintScene<'a> {
 }
 
 fn paint_tiles(scene: PaintScene<'_>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-    let PaintScene { tiles, roots, clock, mode, picked, flow_hint } = scene;
+    let PaintScene {
+        tiles,
+        roots,
+        clock,
+        mode,
+        picked,
+        flow_hint,
+    } = scene;
     let origin: Point<Pixels> = bounds.origin;
     if mode == MaterialMode::ThreeD {
         paint_tiles_3d(tiles, roots, clock, flow_hint, bounds, window, cx);

@@ -656,6 +656,10 @@ mod tests {
 
     #[test]
     fn validate_mount_accepts_a_real_folder() {
+        // Windows volumes are exact drive roots only (audit F12).
+        #[cfg(windows)]
+        let dir = PathBuf::from(r"C:\");
+        #[cfg(not(windows))]
         let dir = temp_dir("validate");
         let volume = Volume {
             id: 0,
@@ -667,6 +671,7 @@ mod tests {
             resolved.canonicalize().unwrap(),
             dir.canonicalize().unwrap()
         );
+        #[cfg(not(windows))]
         let _ = std::fs::remove_dir_all(&dir);
     }
 

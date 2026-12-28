@@ -1,4 +1,4 @@
-//! Update check against GitHub releases of `turjaun985123/leech-rs`.
+//! Update check against GitHub releases of `dqbq/leech-rs`.
 //!
 //! Ports the update state machine of upstream `updates.blood` (v0.1.10)
 //! and its `transfusion` fixtures in `leech_tests.blood`: the
@@ -32,8 +32,8 @@
 //! the network fetch shells out without a shell — std has no HTTP client.
 //!
 //! Source-command decision ([`SystemReleaseSource`]): try `gh api
-//! repos/turjaun985123/leech-rs/releases/latest` first, then
-//! `curl -fsSL https://api.github.com/repos/turjaun985123/leech-rs/releases/latest`.
+//! repos/dqbq/leech-rs/releases/latest` first, then
+//! `curl -fsSL https://api.github.com/repos/dqbq/leech-rs/releases/latest`.
 //! `gh` is already an optional dependency of the worktree PR check and,
 //! when authenticated, avoids GitHub's low unauthenticated rate limit;
 //! prompts are disabled so an unauthenticated `gh` fails fast instead of
@@ -3120,7 +3120,7 @@ mod tests {
 
     fn release_json(tag: &str) -> String {
         format!(
-            r#"{{"tag_name":"{tag}","name":"Leech {tag}","body":"Notes.","html_url":"https://github.com/turjaun985123/leech-rs/releases/tag/{tag}","published_at":"2026-12-26T00:00:00Z","draft":false,"prerelease":false}}"#
+            r#"{{"tag_name":"{tag}","name":"Leech {tag}","body":"Notes.","html_url":"https://github.com/dqbq/leech-rs/releases/tag/{tag}","published_at":"2026-12-26T00:00:00Z","draft":false,"prerelease":false}}"#
         )
     }
 
@@ -3193,7 +3193,7 @@ mod tests {
         // top-level ones; the body carries escaped quotes, a fake
         // tag_name, \n, \/ and \u escapes.
         let json = r###"{
-            "url": "https://api.github.com/repos/turjaun985123/leech-rs/releases/1",
+            "url": "https://api.github.com/repos/dqbq/leech-rs/releases/1",
             "author": {
                 "login": "turjaun985123",
                 "name": "Nested Name",
@@ -3206,7 +3206,7 @@ mod tests {
             "draft": false,
             "prerelease": false,
             "published_at": "2026-12-26T10:00:00Z",
-            "html_url": "https://github.com/turjaun985123/leech-rs/releases/tag/v0.2.0",
+            "html_url": "https://github.com/dqbq/leech-rs/releases/tag/v0.2.0",
             "body": "## Changes\n- Said \"tag_name\": \"v9.9.9\" in prose\n- Path a\/b, dash \u2014, emoji \ud83e\udd80, tab\tend"
         }"###;
         let release = parse_release_json(json).expect("fixture parses");
@@ -3215,7 +3215,7 @@ mod tests {
         assert_eq!(release.name, "Leech 0.2.0");
         assert_eq!(
             release.url,
-            "https://github.com/turjaun985123/leech-rs/releases/tag/v0.2.0"
+            "https://github.com/dqbq/leech-rs/releases/tag/v0.2.0"
         );
         assert_eq!(release.published_at, "2026-12-26T10:00:00Z");
         assert_eq!(
@@ -3234,7 +3234,7 @@ mod tests {
         assert_eq!(release.published_at, "");
         assert_eq!(
             release.url,
-            "https://github.com/turjaun985123/leech-rs/releases/tag/0.3.1"
+            "https://github.com/dqbq/leech-rs/releases/tag/0.3.1"
         );
     }
 
@@ -3307,7 +3307,7 @@ mod tests {
         assert_eq!(available.notes, "Notes.");
         assert_eq!(
             available.url,
-            "https://github.com/turjaun985123/leech-rs/releases/tag/v0.2.0"
+            "https://github.com/dqbq/leech-rs/releases/tag/v0.2.0"
         );
 
         let current = panel(&UpdateStatus::Current, "0.1.0");
@@ -3504,7 +3504,7 @@ mod tests {
         assert_eq!(panel.notes, "<b>Map</b>");
         assert_eq!(
             panel.url,
-            "https://github.com/turjaun985123/leech-rs/releases/tag/v1.0.0"
+            "https://github.com/dqbq/leech-rs/releases/tag/v1.0.0"
         );
         assert!(!panel.can_opt_in);
         current.installation = Installation::Homebrew(HomebrewState::Unavailable);
@@ -3542,7 +3542,7 @@ mod tests {
         assert_eq!(brew.notes, "No release notes.");
         assert_eq!(
             brew.url,
-            "https://github.com/turjaun985123/leech-rs/releases/tag/v1.0.0"
+            "https://github.com/dqbq/leech-rs/releases/tag/v1.0.0"
         );
         assert!(brew.detail.contains("not available yet"));
 
@@ -3716,11 +3716,11 @@ mod tests {
     fn release_url_is_exact_tag_and_validated() {
         assert_eq!(
             release_url(REPO, "v0.2.1").as_deref(),
-            Some("https://github.com/turjaun985123/leech-rs/releases/tag/v0.2.1")
+            Some("https://github.com/dqbq/leech-rs/releases/tag/v0.2.1")
         );
         assert_eq!(
             release_url(REPO, "0.2.1").as_deref(),
-            Some("https://github.com/turjaun985123/leech-rs/releases/tag/0.2.1")
+            Some("https://github.com/dqbq/leech-rs/releases/tag/0.2.1")
         );
         for (repo, tag) in [
             ("", "v1.0.0"),
@@ -3749,7 +3749,7 @@ mod tests {
             ..Config::default()
         };
         assert!(config.probe_formula);
-        assert_eq!(config.formula, "turjaun985123/tap/leech-rs");
+        assert_eq!(config.formula, "dqbq/tap/leech-rs");
         assert_eq!(config.bundle_id, "com.github.turjaun985123.leech-rs");
         let updater = Updater::new(config);
         assert_eq!(updater.poll(Policy::default()).status, Status::Idle);
@@ -4012,8 +4012,8 @@ mod tests {
         }
     }
 
-    const FORMULA_INFO: &str = r#"{"formulae":[{"name":"leech-rs","full_name":"turjaun985123/tap/leech-rs","versions":{"stable":"2.0.0"},"installed":[{"version":"0.2.1"}],"pinned":false}],"casks":[]}"#;
-    const CASK_INFO: &str = r#"{"formulae":[],"casks":[{"token":"leech-rs","full_token":"turjaun985123/tap/leech-rs","version":"2.0.0","installed":"0.2.1","pinned":false}]}"#;
+    const FORMULA_INFO: &str = r#"{"formulae":[{"name":"leech-rs","full_name":"dqbq/tap/leech-rs","versions":{"stable":"2.0.0"},"installed":[{"version":"0.2.1"}],"pinned":false}],"casks":[]}"#;
+    const CASK_INFO: &str = r#"{"formulae":[],"casks":[{"token":"leech-rs","full_token":"dqbq/tap/leech-rs","version":"2.0.0","installed":"0.2.1","pinned":false}]}"#;
 
     #[test]
     fn classify_installation_from_exe_path() {
@@ -4071,7 +4071,7 @@ mod tests {
         assert_eq!(runner.calls.borrow().len(), 1);
         assert_eq!(
             runner.calls.borrow()[0],
-            vec!["brew", "info", "--json=v2", "turjaun985123/tap/leech-rs"]
+            vec!["brew", "info", "--json=v2", "dqbq/tap/leech-rs"]
         );
         // Cask ready, exact argv.
         let runner = FakeRunner::new(vec![FakeRunner::ok(CASK_INFO)]);
@@ -4086,7 +4086,7 @@ mod tests {
                 "info",
                 "--json=v2",
                 "--cask",
-                "turjaun985123/tap/leech-rs"
+                "dqbq/tap/leech-rs"
             ]
         );
         // Pinned formula / cask.
@@ -4198,18 +4198,18 @@ mod tests {
                 "info",
                 "--json=v2",
                 "--cask",
-                "turjaun985123/tap/leech-rs"
+                "dqbq/tap/leech-rs"
             ]
         );
         assert_eq!(
             runner.calls.borrow()[1],
-            vec!["brew", "upgrade", "--cask", "turjaun985123/tap/leech-rs"]
+            vec!["brew", "upgrade", "--cask", "dqbq/tap/leech-rs"]
         );
         assert_eq!(updater.snapshot().status, Status::RestartRequired);
         // Formula argv and upgrade failure (after a Ready re-probe).
         assert_eq!(
             brew_upgrade_argv(HomebrewKind::Formula, FORMULA),
-            vec!["brew", "upgrade", "turjaun985123/tap/leech-rs"]
+            vec!["brew", "upgrade", "dqbq/tap/leech-rs"]
         );
         let updater = updater_at("0.2.1");
         assert!(updater.check());
@@ -4393,7 +4393,7 @@ mod tests {
         .expect("valid payload parses");
         assert_eq!(
             release.url,
-            "https://github.com/turjaun985123/leech-rs/releases/tag/v0.2.0"
+            "https://github.com/dqbq/leech-rs/releases/tag/v0.2.0"
         );
     }
 
@@ -4401,7 +4401,7 @@ mod tests {
     fn brew_token_grammar() {
         for token in [
             "leech-rs",
-            "turjaun985123/tap/leech-rs",
+            "dqbq/tap/leech-rs",
             "python@3.12",
             "homebrew/core/wget",
             "a/b/c",
@@ -4450,7 +4450,7 @@ mod tests {
         let next = release("2.0.0", "");
         // Same name, different tap: not our entry.
         let other_tap = FORMULA_INFO.replace(
-            "\"full_name\":\"turjaun985123/tap/leech-rs\"",
+            "\"full_name\":\"dqbq/tap/leech-rs\"",
             "\"full_name\":\"someone-else/tap/leech-rs\"",
         );
         let runner = FakeRunner::new(vec![FakeRunner::ok(&other_tap)]);
@@ -4487,7 +4487,7 @@ mod tests {
             HomebrewState::Ready
         );
         // Two exact entries are ambiguous.
-        let entry = r#"{"name":"leech-rs","full_name":"turjaun985123/tap/leech-rs","versions":{"stable":"2.0.0"},"installed":[{"version":"0.2.1"}],"pinned":false}"#;
+        let entry = r#"{"name":"leech-rs","full_name":"dqbq/tap/leech-rs","versions":{"stable":"2.0.0"},"installed":[{"version":"0.2.1"}],"pinned":false}"#;
         let doubled = format!(r#"{{"formulae":[{entry},{entry}],"casks":[]}}"#);
         let runner = FakeRunner::new(vec![FakeRunner::ok(&doubled)]);
         assert_eq!(
