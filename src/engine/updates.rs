@@ -2233,11 +2233,7 @@ pub fn classify_installation(exe_path: &Path) -> (Installation, Option<HomebrewK
     let parts = path_parts(exe_path);
     let part = |index: usize| parts.get(index).map(String::as_str);
     if let Some(prefix_len) = brew_prefix_len(&parts) {
-        let (shape, name, after) = (
-            part(prefix_len),
-            part(prefix_len + 1),
-            part(prefix_len + 2),
-        );
+        let (shape, name, after) = (part(prefix_len), part(prefix_len + 1), part(prefix_len + 2));
         if name == Some("leech-rs") {
             match shape {
                 // Cellar/<name>/<version>/bin/<exe>
@@ -2375,8 +2371,14 @@ pub fn valid_brew_token(token: &str) -> bool {
     segments.iter().all(|segment| {
         !segment.is_empty()
             && !segment.contains("..")
-            && segment.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-            && segment.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+            && segment
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
+            && segment
+                .bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
             && segment.bytes().all(|b| {
                 b.is_ascii_lowercase()
                     || b.is_ascii_digit()
@@ -2488,7 +2490,11 @@ pub fn probe_homebrew(
     // Exactly one entry whose full name/token is the token asked
     // for. Zero is "not in this tap" (Unavailable); more than one
     // is ambiguous output (InspectionFailed).
-    let exact_entry = |entries: &[Json], key: &str| -> Result<Option<&Json>, ()> {
+    fn exact_entry<'a>(
+        entries: &'a [Json],
+        key: &str,
+        token: &str,
+    ) -> Result<Option<&'a Json>, ()> {
         let mut matches = entries
             .iter()
             .filter(|entry| entry.get(key).and_then(Json::as_str) == Some(token));
@@ -2497,13 +2503,13 @@ pub fn probe_homebrew(
             (None, _) => Ok(None),
             (Some(_), Some(_)) => Err(()),
         }
-    };
+    }
     let (stable, installed, pinned) = match kind {
         HomebrewKind::Formula => {
             let Some(formulae) = document.get("formulae").and_then(Json::as_array) else {
                 return HomebrewState::InspectionFailed;
             };
-            let entry = match exact_entry(formulae, "full_name") {
+            let entry = match exact_entry(formulae, "full_name", token) {
                 Ok(Some(entry)) => entry,
                 Ok(None) => return HomebrewState::Unavailable,
                 Err(()) => return HomebrewState::InspectionFailed,
@@ -2535,7 +2541,7 @@ pub fn probe_homebrew(
             let Some(casks) = document.get("casks").and_then(Json::as_array) else {
                 return HomebrewState::InspectionFailed;
             };
-            let entry = match exact_entry(casks, "full_token") {
+            let entry = match exact_entry(casks, "full_token", token) {
                 Ok(Some(entry)) => entry,
                 Ok(None) => return HomebrewState::Unavailable,
                 Err(()) => return HomebrewState::InspectionFailed,
@@ -3001,9 +3007,7 @@ pub fn windows_cache_path_from(
     let base = match local_app_data {
         Some(dir) if windows_absolute(dir) => PathBuf::from(dir),
         _ => match user_profile {
-            Some(dir) if windows_absolute(dir) => {
-                PathBuf::from(dir).join("AppData").join("Local")
-            }
+            Some(dir) if windows_absolute(dir) => PathBuf::from(dir).join("AppData").join("Local"),
             _ => return None,
         },
     };
@@ -4184,10 +4188,7 @@ mod tests {
             Installation::Homebrew(HomebrewState::Ready),
             Some(HomebrewKind::Cask),
         ));
-        let runner = FakeRunner::new(vec![
-            FakeRunner::ok(CASK_INFO),
-            FakeRunner::ok("upgraded"),
-        ]);
+        let runner = FakeRunner::new(vec![FakeRunner::ok(CASK_INFO), FakeRunner::ok("upgraded")]);
         assert!(updater.install_with(&runner, false));
         assert_eq!(runner.calls.borrow().len(), 2);
         assert_eq!(
@@ -4342,8 +4343,7 @@ mod tests {
             ["--max-redirs", "5"],
         ] {
             assert!(
-                args.windows(2)
-                    .any(|w| w[0] == pair[0] && w[1] == pair[1]),
+                args.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]),
                 "missing {pair:?}"
             );
         }
@@ -4352,17 +4352,14 @@ mod tests {
                 .is_some_and(|url| url.starts_with("https://api.github.com/"))
         );
 
-        let brew = system_runner_command(&["brew", "info", "--json=v2", FORMULA])
-            .expect("brew command");
+        let brew =
+            system_runner_command(&["brew", "info", "--json=v2", FORMULA]).expect("brew command");
         let envs = command_envs(&brew);
         for key in ["HOMEBREW_PREFIX", "HOMEBREW_CELLAR", "HOMEBREW_API_DOMAIN"] {
             assert!(envs.contains(&(key.to_owned(), None)), "{key} scrubbed");
         }
         assert!(envs.contains(&("GIT_DIR".to_owned(), None)));
-        assert!(envs.contains(&(
-            "HOMEBREW_NO_AUTO_UPDATE".to_owned(),
-            Some("1".to_owned())
-        )));
+        assert!(envs.contains(&("HOMEBREW_NO_AUTO_UPDATE".to_owned(), Some("1".to_owned()))));
         let program = brew.get_program().to_string_lossy().into_owned();
         assert!(program.ends_with("brew"), "{program}");
     }
@@ -4737,14 +4734,16 @@ mod tests {
         assert_eq!(cache_path_from(None, Some("relative/home")), None);
         assert_eq!(cache_path_from(None, Some("/")), None);
         assert_eq!(auto_updates_path_from(None, Some("relative")), None);
-        assert_eq!(windows_cache_path_from(Some("relative"), Some("also")), None);
         assert_eq!(
-            windows_auto_updates_path_from(Some("AppData"), None),
+            windows_cache_path_from(Some("relative"), Some("also")),
             None
         );
+        assert_eq!(windows_auto_updates_path_from(Some("AppData"), None), None);
 
-        let dir =
-            std::env::temp_dir().join(format!("leech-rs-updates-test-{}-capped", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "leech-rs-updates-test-{}-capped",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("update-check.json");
         save_cache(
@@ -4765,8 +4764,11 @@ mod tests {
         // Oversize reads as absent, for cache and preference alike.
         fs::write(&path, " ".repeat(70_000)).expect("write oversize cache");
         assert_eq!(load_cache(&path), UpdateCache::default());
-        fs::write(&path, format!("{{\"automatic\":true}}{}", " ".repeat(70_000)))
-            .expect("write oversize pref");
+        fs::write(
+            &path,
+            format!("{{\"automatic\":true}}{}", " ".repeat(70_000)),
+        )
+        .expect("write oversize pref");
         assert!(!load_auto_updates(&path));
         let _ = fs::remove_dir_all(&dir);
     }

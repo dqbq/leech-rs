@@ -671,9 +671,7 @@ fn paint_3d(pixels: &mut [u8], spec: FrameSpec, scale: f64, cell: &FrameCell, re
 /// Fill a polygon given in logical points, clipped to the frame.
 /// Pixel centres decide coverage; deterministic by construction.
 fn fill_polygon(pixels: &mut [u8], spec: FrameSpec, scale: f64, polygon: &[Point], color: [u8; 4]) {
-    if polygon
-        .iter()
-        .any(|p| !p.x.is_finite() || !p.y.is_finite())
+    if polygon.iter().any(|p| !p.x.is_finite() || !p.y.is_finite())
         || !scale.is_finite()
         || scale <= 0.0
     {
@@ -824,9 +822,7 @@ impl Canvas {
     fn new(width: u32, height: u32, background: Col) -> Self {
         // Checked size: an overflowing spec gets an empty
         // canvas every painter clips against, never a wrap.
-        let count = (width as usize)
-            .checked_mul(height as usize)
-            .unwrap_or(0);
+        let count = (width as usize).checked_mul(height as usize).unwrap_or(0);
         let pixels = [background[0], background[1], background[2], 255].repeat(count);
         Self {
             width,
@@ -853,11 +849,7 @@ impl Canvas {
     /// they cannot paint, however large or non-finite the
     /// shape's bounds are.
     fn clip_axis(&self, min: f64, max: f64, horizontal: bool) -> (i32, i32) {
-        let limit = if horizontal {
-            self.width
-        } else {
-            self.height
-        } as i32;
+        let limit = if horizontal { self.width } else { self.height } as i32;
         let lo = if min.is_finite() {
             (min.floor() as i64).clamp(0, i64::from(limit)) as i32
         } else if min > 0.0 {
@@ -882,11 +874,7 @@ impl Canvas {
             return;
         }
         let at = (y as usize * self.width as usize + x as usize) * 4;
-        let under = [
-            self.pixels[at],
-            self.pixels[at + 1],
-            self.pixels[at + 2],
-        ];
+        let under = [self.pixels[at], self.pixels[at + 1], self.pixels[at + 2]];
         let lin = |byte: u8| {
             let v = f32::from(byte) / 255.0;
             if v <= 0.04045 {
@@ -1172,11 +1160,7 @@ fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, paint: 
             let in_liquid = wet && local_y >= front;
             let in_face = wet && !in_liquid && local_y >= back;
             let mut color: [f32; 3] = if paint.group {
-                let mut c = mix_lin(
-                    [0.0072, 0.0050, 0.0055],
-                    [0.0052, 0.0036, 0.0040],
-                    down,
-                );
+                let mut c = mix_lin([0.0072, 0.0050, 0.0055], [0.0052, 0.0036, 0.0040], down);
                 if paint.hot {
                     c = scale_lin(c, 1.7);
                 }
@@ -1212,7 +1196,10 @@ fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, paint: 
                     .exp();
                 c = add_lin(
                     c,
-                    scale_lin([1.0, 0.72, 0.55], 0.012 * gleam + 0.026 * (-inset * 0.27).exp()),
+                    scale_lin(
+                        [1.0, 0.72, 0.55],
+                        0.012 * gleam + 0.026 * (-inset * 0.27).exp(),
+                    ),
                 );
                 scale_lin(c, 0.78 + 0.22 * smoothstep(13.0, 52.0, local_y as f32))
             } else {
@@ -1233,7 +1220,10 @@ fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, paint: 
                 let glow_r = ((local_x / (rect.w * 0.55).max(1.0)).powi(2)
                     + (local_y / (rect.h * 0.35 + 14.0)).powi(2))
                 .sqrt() as f32;
-                c = add_lin(c, scale_lin([1.0, 1.0, 1.0], fine * 0.0065 * (-glow_r * 1.6).exp()));
+                c = add_lin(
+                    c,
+                    scale_lin([1.0, 1.0, 1.0], fine * 0.0065 * (-glow_r * 1.6).exp()),
+                );
                 if paint.rest {
                     c = scale_lin(c, 0.5);
                 }
@@ -1244,10 +1234,7 @@ fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, paint: 
                     let over = (back - local_y).max(0.0) as f32;
                     let glow = air_glow(over, small as f32);
                     let level_fade = smoothstep(0.0, 0.04, level as f32);
-                    c = add_lin(
-                        c,
-                        scale_lin([glow.r, glow.g, glow.b], level_fade),
-                    );
+                    c = add_lin(c, scale_lin([glow.r, glow.g, glow.b], level_fade));
                 }
                 c
             };
@@ -1272,10 +1259,7 @@ fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, paint: 
                     let gx = local_x as f32 * 0.030 + seed_bits;
                     let gy = sunk * 0.030 + seed_bits;
                     let cos_turn = (std::f32::consts::TAU * turn).cos();
-                    let n1 = gradient_noise(
-                        gx + drift,
-                        gy * 1.7 + cos_turn * 0.6,
-                    );
+                    let n1 = gradient_noise(gx + drift, gy * 1.7 + cos_turn * 0.6);
                     let (tx, ty) = turned(gx, gy);
                     let n2 = gradient_noise(tx * 2.1 - cos_turn * 0.8, ty * 2.1 + drift);
                     let ridge = (1.0 - (n1 + n2 - 1.0).abs() * 2.6).clamp(0.0, 1.0);
@@ -1293,10 +1277,7 @@ fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, paint: 
                     let (thx, thy) = turned(h2x, h2y);
                     let cloud = 0.68 * gradient_noise(h2x, h2y)
                         + 0.32 * gradient_noise(thx * 2.3, thy * 2.3);
-                    blood = scale_lin(
-                        blood,
-                        1.0 - fine * 0.36 * smoothstep(0.30, 0.80, cloud),
-                    );
+                    blood = scale_lin(blood, 1.0 - fine * 0.36 * smoothstep(0.30, 0.80, cloud));
                     // Bubbles, gated by stir: a settled vessel
                     // has none. Five rising rings, frozen clock.
                     if paint.stir > 0.03 {
@@ -1309,11 +1290,8 @@ fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, paint: 
                             let br = 1.1 + 2.4 * f64::from(hash1(h * 37.0));
                             let dist =
                                 ((local_x - bx).powi(2) + (local_y - by).powi(2)).sqrt() as f32;
-                            let ring = (1.0
-                                - smoothstep(br as f32, br as f32 + 0.7, dist))
-                                * (0.25
-                                    + 0.75
-                                        * smoothstep(br as f32 * 0.4, br as f32, dist));
+                            let ring = (1.0 - smoothstep(br as f32, br as f32 + 0.7, dist))
+                                * (0.25 + 0.75 * smoothstep(br as f32 * 0.4, br as f32, dist));
                             blood = add_lin(
                                 blood,
                                 scale_lin(
@@ -1770,12 +1748,7 @@ fn shot_label(canvas: &mut Canvas, disk: &Disk, cell: &FrameCell, rect: Rect, no
                 hex_col(BONE_HEX),
                 0.80,
                 Face::SansMedium,
-                &crate::fonts::fit(
-                    Face::SansMedium,
-                    &format!("{detail}  ·  {age}"),
-                    12.0,
-                    room,
-                ),
+                &crate::fonts::fit(Face::SansMedium, &format!("{detail}  ·  {age}"), 12.0, room),
             );
             draw_text(
                 canvas,
@@ -1967,8 +1940,10 @@ fn paint_stream_segment(canvas: &mut Canvas, from: Point, to: Point, segment: us
             let beat = (-26.0 * (along - phase).powi(2)).exp();
             let wave = (6.28 * travel - 1.57 * clock).sin();
             let bend = (std::f32::consts::PI * along).sin();
-            let drift = bend * (8.0 * wave + 4.0 * (along * std::f32::consts::PI + 2.35619 * clock).sin());
-            let half = (7.5 + 1.6 * wave + 10.0 * (1.0 - bend).max(0.0).powi(6) + 3.0 * beat).max(1.0);
+            let drift =
+                bend * (8.0 * wave + 4.0 * (along * std::f32::consts::PI + 2.35619 * clock).sin());
+            let half =
+                (7.5 + 1.6 * wave + 10.0 * (1.0 - bend).max(0.0).powi(6) + 3.0 * beat).max(1.0);
             let signed = signed as f32 - drift;
             let edge = signed.abs() - half;
             let _ = dist;
@@ -1984,7 +1959,8 @@ fn paint_stream_segment(canvas: &mut Canvas, from: Point, to: Point, segment: us
                 [0.73, 0.003, 0.022],
                 smoothstep(-0.9, 0.89, side),
             );
-            let grain = (31.0 * travel - 6.283185 * clock + (8.0 * side + 5.0 * travel).sin()).sin();
+            let grain =
+                (31.0 * travel - 6.283185 * clock + (8.0 * side + 5.0 * travel).sin()).sin();
             wine = scale_lin(wine, 0.78 + 0.15 * grain + 0.36 * beat);
             // Two speeds of cells under the surface.
             for j in 0..2 {
@@ -2180,10 +2156,8 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
                         + FROZEN_CLOCK * 1.57
                         + seed_bits)
                         .sin();
-                    let vein = (ly * 0.27
-                        + swirl * 2.7
-                        + (lx * 0.08 - FROZEN_CLOCK * 1.57).sin())
-                    .sin();
+                    let vein =
+                        (ly * 0.27 + swirl * 2.7 + (lx * 0.08 - FROZEN_CLOCK * 1.57).sin()).sin();
                     let mut c = scale_lin([0.052, 0.031, 0.047], tone + 0.12 * swirl);
                     if on_branch {
                         c = add_lin(
@@ -2376,7 +2350,12 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
     let sums = filter.category_sums(&disk.items, &disk.root.path, &disk.root.path, now);
 
     // Header: drop logo, serif wordmark, breadcrumb, view pills.
-    paint_drop(&mut canvas, Rect::new(16.0, 10.0, 30.0, 34.0), None, FROZEN_CLOCK);
+    paint_drop(
+        &mut canvas,
+        Rect::new(16.0, 10.0, 30.0, 34.0),
+        None,
+        FROZEN_CLOCK,
+    );
     draw_text(
         &mut canvas,
         54.0,
@@ -2669,8 +2648,10 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
         let bar_vessel = Vessel::with_level(bar_w, 29.0, 0.84);
         let bar_turn = FROZEN_CLOCK / 8.0;
         let bar_wave = [
-            0.8 * (f64::from(seed_bits) + 2.0 * std::f64::consts::PI * f64::from(bar_turn) * 2.0).sin(),
-            0.9 * (f64::from(seed_bits) + 2.0 * std::f64::consts::PI * f64::from(bar_turn) * 3.0).cos(),
+            0.8 * (f64::from(seed_bits) + 2.0 * std::f64::consts::PI * f64::from(bar_turn) * 2.0)
+                .sin(),
+            0.9 * (f64::from(seed_bits) + 2.0 * std::f64::consts::PI * f64::from(bar_turn) * 3.0)
+                .cos(),
             0.54,
         ];
         let swing = (bar_w.min(inner_w - bar_w) * 0.14).clamp(0.0, 1.0);
@@ -2999,7 +2980,12 @@ fn wrap_text(face: Face, text: &str, size: f64, max_w: f64) -> Vec<String> {
 fn render_shot_review(disk: &Disk, now: u64) -> (u32, u32, Vec<u8>) {
     let mut canvas = Canvas::new(1200, 750, hex_col(BG_HEX));
     let bone = hex_col(BONE_HEX);
-    paint_drop(&mut canvas, Rect::new(16.0, 10.0, 30.0, 34.0), None, FROZEN_CLOCK);
+    paint_drop(
+        &mut canvas,
+        Rect::new(16.0, 10.0, 30.0, 34.0),
+        None,
+        FROZEN_CLOCK,
+    );
     draw_text(
         &mut canvas,
         54.0,
@@ -3150,7 +3136,12 @@ fn render_shot_updates() -> (u32, u32, Vec<u8>) {
             text,
         );
     };
-    paint_drop(&mut canvas, Rect::new(32.0, 32.0, 112.0, 112.0), None, FROZEN_CLOCK);
+    paint_drop(
+        &mut canvas,
+        Rect::new(32.0, 32.0, 112.0, 112.0),
+        None,
+        FROZEN_CLOCK,
+    );
     t(
         &mut canvas,
         82.0,
@@ -3239,7 +3230,12 @@ fn render_shot_menu(disk: &Disk) -> (u32, u32, Vec<u8>) {
     let mut canvas = Canvas::new(692, 688, hex_col(0x201a1d));
     let bone = hex_col(BONE_HEX);
     let (cleanup, trash) = super::menu_summary::menu_totals(disk);
-    paint_drop(&mut canvas, Rect::new(30.0, 26.0, 64.0, 64.0), None, FROZEN_CLOCK);
+    paint_drop(
+        &mut canvas,
+        Rect::new(30.0, 26.0, 64.0, 64.0),
+        None,
+        FROZEN_CLOCK,
+    );
     draw_text(
         &mut canvas,
         104.0,
@@ -3799,7 +3795,12 @@ mod tests {
         // Drop gauge at low share: no light disc in dark glass
         // above the surface (grey-blob regression).
         let mut canvas = Canvas::new(88, 101, hex_col(BG_HEX));
-        paint_drop(&mut canvas, Rect::new(0.0, 0.0, 88.0, 101.0), Some(0.22), FROZEN_CLOCK);
+        paint_drop(
+            &mut canvas,
+            Rect::new(0.0, 0.0, 88.0, 101.0),
+            Some(0.22),
+            FROZEN_CLOCK,
+        );
         let at = ((101.0 * 0.60) as usize * 88 + 31) * 4;
         let px = &canvas.pixels[at..at + 4];
         assert!(px[0] < 90 && px[1] < 60, "blob pixel {px:?}");

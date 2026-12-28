@@ -1019,8 +1019,7 @@ pub fn move_manual_selection(
 /// instruction and the overlap refusal are whole answers of their
 /// own and pass through unchanged.
 fn validation_problem(reason: &str, path: &Path) -> String {
-    if (cfg!(windows) && reason == WINDOWS_REVIEW)
-        || reason == "Select the folder or its contents."
+    if (cfg!(windows) && reason == WINDOWS_REVIEW) || reason == "Select the folder or its contents."
     {
         reason.to_string()
     } else {
@@ -2117,14 +2116,10 @@ mod tests {
         // Second item outside the current scope: nothing moves.
         let scope = root.join("app");
         let backend = FakeBackend::new(Vec::new());
-        let outcomes = move_selection_rechecked(
-            &[&first, &second],
-            &root,
-            &home,
-            &[],
-            &backend,
-            &|item| item.path.starts_with(&scope),
-        );
+        let outcomes =
+            move_selection_rechecked(&[&first, &second], &root, &home, &[], &backend, &|item| {
+                item.path.starts_with(&scope)
+            });
         assert!(outcomes.iter().all(|outcome| outcome.result.is_err()));
         assert!(backend.calls.borrow().is_empty(), "nothing may move");
 

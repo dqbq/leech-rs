@@ -258,9 +258,9 @@ fn bloat_of(node: &Node, cache: &mut BloatCache) -> u64 {
     let total = if node.category.is_some() {
         node.bytes
     } else {
-        node.children
-            .iter()
-            .fold(0u64, |sum, child| sum.saturating_add(bloat_of(child, cache)))
+        node.children.iter().fold(0u64, |sum, child| {
+            sum.saturating_add(bloat_of(child, cache))
+        })
     };
     cache.by_node.insert(key, total);
     total
@@ -362,12 +362,7 @@ impl Part<'_> {
 /// area floor, past `MAX_PARTS`, or unlisted entirely) still
 /// take their share. Ties break by name then path for
 /// determinism.
-fn parts<'a>(
-    node: &'a Node,
-    area: f64,
-    matches: bool,
-    cache: &mut BloatCache,
-) -> Vec<Part<'a>> {
+fn parts<'a>(node: &'a Node, area: f64, matches: bool, cache: &mut BloatCache) -> Vec<Part<'a>> {
     let total = if matches {
         bloat_of(node, cache)
     } else {
@@ -483,9 +478,7 @@ fn fill(
             Part::Dir { .. } if options.detail => {
                 depth < DETAIL_MAX_DEPTH && rect.w > DETAIL_MIN_PT && rect.h > DETAIL_MIN_PT
             }
-            Part::Dir { .. } => {
-                part.opens() && rect.w > EXPAND_MIN_PT && rect.h > EXPAND_MIN_PT
-            }
+            Part::Dir { .. } => part.opens() && rect.w > EXPAND_MIN_PT && rect.h > EXPAND_MIN_PT,
             _ => false,
         };
         let mut cell = FrameCell {
@@ -580,7 +573,16 @@ fn fill(
         direct.push(index);
         cells.push(cell);
         if cells[index].is_group {
-            let children = fill(deep, room, depth + 1, Some(index), options, subset, cache, cells);
+            let children = fill(
+                deep,
+                room,
+                depth + 1,
+                Some(index),
+                options,
+                subset,
+                cache,
+                cells,
+            );
             cells[index].children = children;
         }
     }
@@ -873,7 +875,13 @@ mod tests {
                 dir(
                     "proj",
                     1_000_000,
-                    vec![node("node_modules", 600_000, Some(Kind::Node), vec![], vec![])],
+                    vec![node(
+                        "node_modules",
+                        600_000,
+                        Some(Kind::Node),
+                        vec![],
+                        vec![],
+                    )],
                     vec![file("src.bin", 400_000)],
                 ),
                 dir("docs", 500_000, vec![], vec![file("d.bin", 500_000)]),
@@ -881,11 +889,7 @@ mod tests {
             vec![file("loose.bin", 500_000)],
         );
         let area = Rect::new(0.0, 0.0, 800.0, 600.0);
-        let cells = layout_frames(
-            &root,
-            area,
-            FrameOptions::default().with_matches_only(true),
-        );
+        let cells = layout_frames(&root, area, FrameOptions::default().with_matches_only(true));
         // Only proj (weight = its 600k bloat, not its 1M total)
         // and inside it only the item; docs and the loose file
         // take no area at all.
@@ -994,11 +998,7 @@ mod tests {
             vec![],
         );
         let area = Rect::new(0.0, 0.0, 800.0, 600.0);
-        let cells = layout_frames(
-            &root,
-            area,
-            FrameOptions::default().with_worktrees(true),
-        );
+        let cells = layout_frames(&root, area, FrameOptions::default().with_worktrees(true));
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].rect, area);
         assert!(cells[0].is_item && !cells[0].is_group && !cells[0].head);

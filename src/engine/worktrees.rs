@@ -834,8 +834,7 @@ fn review_tree_inner(path: &Path, runner: &dyn GitRunner, gh: Option<&dyn GhRunn
     // (Only the merged rung can clear removal, so only it pays for
     // the second sample; every other outcome already keeps.)
     if gh.is_some() && r.pr.starts_with("Merged") {
-        (branch_known, detached, locked, in_progress) =
-            sample_local(path, runner, gitdir, &mut r);
+        (branch_known, detached, locked, in_progress) = sample_local(path, runner, gitdir, &mut r);
     }
 
     if locked {
@@ -909,9 +908,7 @@ mod tests {
             self.raw_sequences.borrow_mut().insert(
                 args.to_owned(),
                 outs.iter()
-                    .map(|out| {
-                        out.map(|(stdout, stderr)| (stdout.to_owned(), stderr.to_owned()))
-                    })
+                    .map(|out| out.map(|(stdout, stderr)| (stdout.to_owned(), stderr.to_owned())))
                     .collect(),
             );
         }
@@ -974,7 +971,10 @@ mod tests {
             "remote get-url origin",
             Some("https://github.com/octo/hello.git"),
         );
-        fake.set("rev-parse HEAD", Some("abc123abc123abc123abc123abc123abc123abcd"));
+        fake.set(
+            "rev-parse HEAD",
+            Some("abc123abc123abc123abc123abc123abc123abcd"),
+        );
         fake
     }
 
@@ -994,7 +994,10 @@ mod tests {
             "rev-parse --absolute-git-dir",
             Some(&gitdir.to_string_lossy()),
         );
-        fake.set("rev-parse --verify HEAD", Some("abc123abc123abc123abc123abc123abc123abcd"));
+        fake.set(
+            "rev-parse --verify HEAD",
+            Some("abc123abc123abc123abc123abc123abc123abcd"),
+        );
         fake.set("branch --show-current", Some("feature"));
         fake.set_raw(STATUS_ARGS, Some(("", "")));
         fake.set(
@@ -1230,7 +1233,11 @@ mod tests {
         assert_eq!(r.verdict, "Keep · locked worktree");
         fs::remove_file(gitdir.join("locked")).unwrap();
 
-        fs::write(gitdir.join("MERGE_HEAD"), "abc123abc123abc123abc123abc123abc123abcd\n").unwrap();
+        fs::write(
+            gitdir.join("MERGE_HEAD"),
+            "abc123abc123abc123abc123abc123abc123abcd\n",
+        )
+        .unwrap();
         let fake = clean_fake(&gitdir);
         let r = review_tree(&root.join("wt"), &fake);
         assert_eq!(r.verdict, "Keep · Git operation in progress");
@@ -1257,13 +1264,19 @@ mod tests {
 
         let mut fake = clean_fake(&gitdir);
         fake.set("rev-parse --symbolic-full-name @{upstream}", None);
-        fake.set("branch -r --contains abc123abc123abc123abc123abc123abc123abcd", Some("origin/feature"));
+        fake.set(
+            "branch -r --contains abc123abc123abc123abc123abc123abc123abcd",
+            Some("origin/feature"),
+        );
         let r = review_tree(&root.join("wt"), &fake);
         assert_eq!(r.remote, "On a remote branch · cached");
 
         let mut fake = clean_fake(&gitdir);
         fake.set("rev-parse --symbolic-full-name @{upstream}", None);
-        fake.set("branch -r --contains abc123abc123abc123abc123abc123abc123abcd", Some(""));
+        fake.set(
+            "branch -r --contains abc123abc123abc123abc123abc123abc123abcd",
+            Some(""),
+        );
         let r = review_tree(&root.join("wt"), &fake);
         assert_eq!(r.remote, "No cached remote contains HEAD");
 
@@ -1357,42 +1370,99 @@ mod tests {
     #[test]
     fn pr_status_precedence_and_exact_head() {
         // No rows at all vs rows with no exact-head match.
-        assert_eq!(pr_status("", "abc123abc123abc123abc123abc123abc123abcd"), "No PR for this commit");
-        assert_eq!(pr_status("def456def456def456def456def456def456def4\tmerged\t7", "abc123abc123abc123abc123abc123abc123abcd"), "No exact PR head");
-        // Malformed rows are skipped, not matched.
-        assert_eq!(pr_status("abc123abc123abc123abc123abc123abc123abcd merged 7", "abc123abc123abc123abc123abc123abc123abcd"), "No exact PR head");
-        assert_eq!(pr_status("abc123abc123abc123abc123abc123abc123abcd\tmerged", "abc123abc123abc123abc123abc123abc123abcd"), "No exact PR head");
         assert_eq!(
-            pr_status("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7\textra", "abc123abc123abc123abc123abc123abc123abcd"),
+            pr_status("", "abc123abc123abc123abc123abc123abc123abcd"),
+            "No PR for this commit"
+        );
+        assert_eq!(
+            pr_status(
+                "def456def456def456def456def456def456def4\tmerged\t7",
+                "abc123abc123abc123abc123abc123abc123abcd"
+            ),
+            "No exact PR head"
+        );
+        // Malformed rows are skipped, not matched.
+        assert_eq!(
+            pr_status(
+                "abc123abc123abc123abc123abc123abc123abcd merged 7",
+                "abc123abc123abc123abc123abc123abc123abcd"
+            ),
+            "No exact PR head"
+        );
+        assert_eq!(
+            pr_status(
+                "abc123abc123abc123abc123abc123abc123abcd\tmerged",
+                "abc123abc123abc123abc123abc123abc123abcd"
+            ),
+            "No exact PR head"
+        );
+        assert_eq!(
+            pr_status(
+                "abc123abc123abc123abc123abc123abc123abcd\tmerged\t7\textra",
+                "abc123abc123abc123abc123abc123abc123abcd"
+            ),
             "No exact PR head"
         );
         // An unrecognized state is not evidence either way.
-        assert_eq!(pr_status("abc123abc123abc123abc123abc123abc123abcd\tdraft\t7", "abc123abc123abc123abc123abc123abc123abcd"), "No exact PR head");
+        assert_eq!(
+            pr_status(
+                "abc123abc123abc123abc123abc123abc123abcd\tdraft\t7",
+                "abc123abc123abc123abc123abc123abc123abcd"
+            ),
+            "No exact PR head"
+        );
         // Closed alone, merged alone.
-        assert_eq!(pr_status("abc123abc123abc123abc123abc123abc123abcd\tclosed\t7", "abc123abc123abc123abc123abc123abc123abcd"), "Closed PR #7");
-        assert_eq!(pr_status("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7", "abc123abc123abc123abc123abc123abc123abcd"), "Merged PR #7");
+        assert_eq!(
+            pr_status(
+                "abc123abc123abc123abc123abc123abc123abcd\tclosed\t7",
+                "abc123abc123abc123abc123abc123abc123abcd"
+            ),
+            "Closed PR #7"
+        );
+        assert_eq!(
+            pr_status(
+                "abc123abc123abc123abc123abc123abc123abcd\tmerged\t7",
+                "abc123abc123abc123abc123abc123abc123abcd"
+            ),
+            "Merged PR #7"
+        );
         // Merged outranks closed in either order.
         assert_eq!(
-            pr_status("abc123abc123abc123abc123abc123abc123abcd\tclosed\t8\nabc123abc123abc123abc123abc123abc123abcd\tmerged\t7", "abc123abc123abc123abc123abc123abc123abcd"),
+            pr_status(
+                "abc123abc123abc123abc123abc123abc123abcd\tclosed\t8\nabc123abc123abc123abc123abc123abc123abcd\tmerged\t7",
+                "abc123abc123abc123abc123abc123abc123abcd"
+            ),
             "Merged PR #7"
         );
         assert_eq!(
-            pr_status("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7\nabc123abc123abc123abc123abc123abc123abcd\tclosed\t8", "abc123abc123abc123abc123abc123abc123abcd"),
+            pr_status(
+                "abc123abc123abc123abc123abc123abc123abcd\tmerged\t7\nabc123abc123abc123abc123abc123abc123abcd\tclosed\t8",
+                "abc123abc123abc123abc123abc123abc123abcd"
+            ),
             "Merged PR #7"
         );
         // Open wins immediately, even after a merged row, and a later
         // merged row never replaces it.
         assert_eq!(
-            pr_status("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7\nabc123abc123abc123abc123abc123abc123abcd\topen\t9", "abc123abc123abc123abc123abc123abc123abcd"),
+            pr_status(
+                "abc123abc123abc123abc123abc123abc123abcd\tmerged\t7\nabc123abc123abc123abc123abc123abc123abcd\topen\t9",
+                "abc123abc123abc123abc123abc123abc123abcd"
+            ),
             "Open PR #9"
         );
         assert_eq!(
-            pr_status("abc123abc123abc123abc123abc123abc123abcd\topen\t9\nabc123abc123abc123abc123abc123abc123abcd\tmerged\t7", "abc123abc123abc123abc123abc123abc123abcd"),
+            pr_status(
+                "abc123abc123abc123abc123abc123abc123abcd\topen\t9\nabc123abc123abc123abc123abc123abc123abcd\tmerged\t7",
+                "abc123abc123abc123abc123abc123abc123abcd"
+            ),
             "Open PR #9"
         );
         // A non-exact open PR does not block an exact merged one.
         assert_eq!(
-            pr_status("def456def456def456def456def456def456def4\topen\t9\nabc123abc123abc123abc123abc123abc123abcd\tmerged\t7", "abc123abc123abc123abc123abc123abc123abcd"),
+            pr_status(
+                "def456def456def456def456def456def456def4\topen\t9\nabc123abc123abc123abc123abc123abc123abcd\tmerged\t7",
+                "abc123abc123abc123abc123abc123abc123abcd"
+            ),
             "Merged PR #7"
         );
     }
@@ -1404,7 +1474,10 @@ mod tests {
         let fake = clean_online_fake(&gitdir);
         let mut gh = FakeGh::default();
         gh.set(BRANCHES_ARGS, Some(""));
-        gh.set(PULLS_ARGS, Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"));
+        gh.set(
+            PULLS_ARGS,
+            Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"),
+        );
         let r = review_tree_online(&root.join("wt"), &fake, &gh);
         assert_eq!(r.pr, "Merged PR #7");
         // No branch tip: the cached remote text stands.
@@ -1425,7 +1498,10 @@ mod tests {
         fake.set("rev-list --count @{upstream}..HEAD", Some("3"));
         let mut gh = FakeGh::default();
         gh.set(BRANCHES_ARGS, Some(""));
-        gh.set(PULLS_ARGS, Some("abc123abc123abc123abc123abc123abc123abcd\topen\t9"));
+        gh.set(
+            PULLS_ARGS,
+            Some("abc123abc123abc123abc123abc123abc123abcd\topen\t9"),
+        );
         let r = review_tree_online(&root.join("wt"), &fake, &gh);
         assert_eq!(r.pr, "Open PR #9");
         assert_eq!(r.remote, "3 ahead of upstream · cached");
@@ -1468,7 +1544,10 @@ mod tests {
         // The branch-tip query failing does not block the PR check:
         // a deleted remote branch does not disprove a merge.
         let mut gh = FakeGh::default();
-        gh.set(PULLS_ARGS, Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"));
+        gh.set(
+            PULLS_ARGS,
+            Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"),
+        );
         let r = review_tree_online(&root.join("wt"), &fake, &gh);
         assert_eq!(r.pr, "Merged PR #7");
         assert_eq!(r.verdict, "Review for removal · merged");
@@ -1520,10 +1599,16 @@ mod tests {
         let root = fixture("online-head-moved");
         let gitdir = make_gitdir(&root);
         let mut fake = clean_online_fake(&gitdir);
-        fake.set("rev-parse HEAD", Some("def456def456def456def456def456def456def4"));
+        fake.set(
+            "rev-parse HEAD",
+            Some("def456def456def456def456def456def456def4"),
+        );
         let mut gh = FakeGh::default();
         gh.set(BRANCHES_ARGS, Some(""));
-        gh.set(PULLS_ARGS, Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"));
+        gh.set(
+            PULLS_ARGS,
+            Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"),
+        );
         let r = review_tree_online(&root.join("wt"), &fake, &gh);
         assert_eq!(r.pr, "Merged PR #7");
         // The merge evidence is for a commit HEAD no longer points at.
@@ -1539,7 +1624,10 @@ mod tests {
         fake.set_raw(STATUS_ARGS, Some((" M src.rs\n", "")));
         let mut gh = FakeGh::default();
         gh.set(BRANCHES_ARGS, Some(""));
-        gh.set(PULLS_ARGS, Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"));
+        gh.set(
+            PULLS_ARGS,
+            Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"),
+        );
         let r = review_tree_online(&root.join("wt"), &fake, &gh);
         assert_eq!(r.pr, "Merged PR #7");
         assert_eq!(r.verdict, "Keep · inspect local files");
@@ -1604,8 +1692,7 @@ mod tests {
             ["-c", "maintenance.auto=false"],
         ] {
             assert!(
-                args.windows(2)
-                    .any(|w| w[0] == pair[0] && w[1] == pair[1]),
+                args.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]),
                 "missing {pair:?} in {args:?}"
             );
         }
@@ -1678,13 +1765,13 @@ mod tests {
         let mut fake = clean_online_fake(&gitdir);
         // Clean on the first sample, dirty on the post-online
         // re-sample: the merged verdict must not use the stale Clean.
-        fake.set_raw_sequence(
-            STATUS_ARGS,
-            &[Some(("", "")), Some((" M src.rs\n", ""))],
-        );
+        fake.set_raw_sequence(STATUS_ARGS, &[Some(("", "")), Some((" M src.rs\n", ""))]);
         let mut gh = FakeGh::default();
         gh.set(BRANCHES_ARGS, Some(""));
-        gh.set(PULLS_ARGS, Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"));
+        gh.set(
+            PULLS_ARGS,
+            Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"),
+        );
         let r = review_tree_online(&root.join("wt"), &fake, &gh);
         assert_eq!(r.pr, "Merged PR #7");
         assert_eq!(r.local, "Local changes or untracked files");
@@ -1699,7 +1786,10 @@ mod tests {
         let fake = clean_online_fake(&gitdir);
         let mut gh = FakeGh::default();
         gh.set(BRANCHES_ARGS, Some(""));
-        gh.set(PULLS_ARGS, Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"));
+        gh.set(
+            PULLS_ARGS,
+            Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"),
+        );
         // The lock appears while `gh` runs; only the re-sample sees it.
         gh.touch_on_call = Some(gitdir.join("locked"));
         let r = review_tree_online(&root.join("wt"), &fake, &gh);

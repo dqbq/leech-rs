@@ -204,6 +204,7 @@ pub fn prepare_support_dir(home: &Path) -> io::Result<PathBuf> {
     if is_symlink(&dir) {
         return Err(symlinked_support_dir());
     }
+    #[cfg(unix)]
     let existed = support_dir_is_real(&dir);
     fs::create_dir_all(&dir)?;
     if is_symlink(&dir) || !support_dir_is_real(&dir) {
@@ -234,9 +235,8 @@ fn temp_suffix() -> u64 {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut state = nanos
-        ^ (u64::from(std::process::id()) << 32)
-        ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut state =
+        nanos ^ (u64::from(std::process::id()) << 32) ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     // xorshift64*: cheap avalanche so sequential counters do not
     // produce sequential names.
     state ^= state >> 12;
@@ -255,7 +255,10 @@ fn temp_suffix() -> u64 {
 /// files, which have the same shape and the same threat.
 pub(crate) fn write_atomic_excl(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = target.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "target has no parent directory")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target has no parent directory",
+        )
     })?;
     let name = target
         .file_name()
@@ -289,9 +292,8 @@ pub(crate) fn write_atomic_excl(target: &Path, bytes: &[u8]) -> io::Result<()> {
             Err(error) => return Err(error),
         }
     }
-    Err(last_error.unwrap_or_else(|| {
-        io::Error::new(io::ErrorKind::AlreadyExists, "no free temp file name")
-    }))
+    Err(last_error
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "no free temp file name")))
 }
 
 /// What [`save_summary`] did.
@@ -1003,7 +1005,10 @@ mod tests {
         fs::write(&victim, summary.to_plist()).expect("victim");
         std::os::unix::fs::symlink(&victim, dir.join(SUMMARY_FILE)).expect("plant plist link");
         assert_eq!(load_summary(&home), None);
-        let newer = Summary { date: 43, ..summary };
+        let newer = Summary {
+            date: 43,
+            ..summary
+        };
         save_summary(&home, &newer).expect("save over link");
         assert_eq!(load_summary(&home), Some(newer));
         assert_eq!(

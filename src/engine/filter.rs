@@ -209,7 +209,10 @@ impl Filter {
         let mut covered = vec![false; matched.len()];
         for index in by_depth {
             let item = matched[index];
-            if kept_paths.iter().any(|parent| item.path.starts_with(parent)) {
+            if kept_paths
+                .iter()
+                .any(|parent| item.path.starts_with(parent))
+            {
                 covered[index] = true;
             } else {
                 kept_paths.push(&item.path);
@@ -668,7 +671,12 @@ mod tests {
         // A Rust target nested inside a Node cache.
         let items = vec![
             item("/home/u/app/node_modules", Kind::Node, 5_000_000, 0),
-            item("/home/u/app/node_modules/tool/target", Kind::Rust, 2_000_000, 0),
+            item(
+                "/home/u/app/node_modules/tool/target",
+                Kind::Rust,
+                2_000_000,
+                0,
+            ),
         ];
         // Empty mask: everything selected, nested item covered.
         let sums = Filter::default().category_sums(&items, &scope(), &scope(), NOW);

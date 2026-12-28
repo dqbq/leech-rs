@@ -427,12 +427,13 @@ impl TomlParser {
         if matches!(token.as_str(), "true" | "false" | "inf" | "nan") {
             return Some(TomlValue::Other);
         }
-        let valid = token.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-' | '.' | ':')
-        }) && token
+        let valid = token
             .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_digit() || matches!(c, '+' | '-'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-' | '.' | ':'))
+            && token
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || matches!(c, '+' | '-'))
             && !token.contains("..");
         if !valid {
             return None;
@@ -476,7 +477,9 @@ impl TomlParser {
     fn unicode_escape(&mut self, digits: usize) -> Option<char> {
         let mut value: u32 = 0;
         for _ in 0..digits {
-            value = value.checked_mul(16)?.checked_add(self.bump()?.to_digit(16)?)?;
+            value = value
+                .checked_mul(16)?
+                .checked_add(self.bump()?.to_digit(16)?)?;
         }
         char::from_u32(value)
     }

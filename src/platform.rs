@@ -204,7 +204,10 @@ pub fn open_url(url: &str) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        spawn_detached(Path::new("/usr/bin/open"), &[OsStr::new("--"), OsStr::new(url)])
+        spawn_detached(
+            Path::new("/usr/bin/open"),
+            &[OsStr::new("--"), OsStr::new(url)],
+        )
     }
     #[cfg(windows)]
     {
@@ -1164,9 +1167,7 @@ pub fn unlink_app(home: &Path, exe: Option<&Path>) -> Result<UnlinkOutcome, Stri
     let resolved = resolved_link_target(&dest, &target);
     // A link pointing at itself through ~/Applications is ours
     // when we are running through it.
-    if resolved == normalize_lexical(&dest)
-        || is_our_link_target(&resolved, expected.as_deref())
-    {
+    if resolved == normalize_lexical(&dest) || is_our_link_target(&resolved, expected.as_deref()) {
         std::fs::remove_file(&dest)
             .map_err(|error| format!("leech: cannot remove {}: {error}", dest.display()))?;
         Ok(UnlinkOutcome::Unlinked)

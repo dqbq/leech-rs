@@ -1067,7 +1067,10 @@ mod tests {
             name: name.to_string(),
             path: PathBuf::from(path),
             bytes,
-            files: children.iter().map(|child| child.files).fold(loose.len() as u64, u64::saturating_add),
+            files: children
+                .iter()
+                .map(|child| child.files)
+                .fold(loose.len() as u64, u64::saturating_add),
             denied: false,
             incomplete: false,
             modified: NOW,

@@ -56,7 +56,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(not(target_os = "macos"))]
+use std::time::UNIX_EPOCH;
 
 #[cfg(windows)]
 use super::cargo::{
@@ -195,9 +197,8 @@ impl Node {
         let mut stack: Vec<&Node> = vec![self];
         while let Some(node) = stack.pop() {
             total = total.saturating_add(1);
-            total = total.saturating_add(
-                node.loose.iter().filter(|f| f.bytes >= 1_000_000).count() as u64,
-            );
+            total = total
+                .saturating_add(node.loose.iter().filter(|f| f.bytes >= 1_000_000).count() as u64);
             stack.extend(node.children.iter());
         }
         total
@@ -905,9 +906,7 @@ impl ListedEntry {
         {
             (!self.is_dir && (!self.regular || self.links != 1 || self.clones > 1))
                 || (self.name.starts_with('.') && self.name != ".DS_Store")
-                || self
-                    .identity
-                    .is_none_or(|id| id.device == 0 || id.ino == 0)
+                || self.identity.is_none_or(|id| id.device == 0 || id.ino == 0)
         }
         #[cfg(not(unix))]
         {
@@ -1738,8 +1737,7 @@ fn scan_dir(
             if mark == MARK_GIT
                 && entry.regular
                 && !entry.dataless
-                && let Some(gitdir) =
-                    linked_gitdir_marker(path, entry.identity.map(|id| id.ino))
+                && let Some(gitdir) = linked_gitdir_marker(path, entry.identity.map(|id| id.ino))
             {
                 node.linked = true;
                 node.gitdir = Some(gitdir);
@@ -2028,15 +2026,13 @@ where
         let Some(entry) = subdirs.get(index) else {
             break;
         };
-        let scanned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scan_child(entry)
-        }))
-        .unwrap_or_else(|_| {
-            let mut node = empty_node(&entry.path, &entry.name);
-            node.denied = true;
-            node.incomplete = true;
-            (node, false)
-        });
+        let scanned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_child(entry)))
+            .unwrap_or_else(|_| {
+                let mut node = empty_node(&entry.path, &entry.name);
+                node.denied = true;
+                node.incomplete = true;
+                (node, false)
+            });
         if let Some(slot) = results
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2660,7 +2656,10 @@ mod tests {
         assert!(entry_mounted(10, 11, false), "other device mounts");
         assert!(!entry_mounted(10, 10, false), "same device is local");
         assert!(entry_mounted(10, 10, true), "bind mount root mounts");
-        assert!(!entry_mounted(0, 11, false), "unknown parent never mounts by device");
+        assert!(
+            !entry_mounted(0, 11, false),
+            "unknown parent never mounts by device"
+        );
     }
 
     #[cfg(target_os = "linux")]

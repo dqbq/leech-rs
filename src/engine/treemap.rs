@@ -70,10 +70,7 @@ pub fn squarify(sizes: &[f64], area: Rect) -> Vec<Rect> {
     {
         return out;
     }
-    let total: f64 = sizes
-        .iter()
-        .filter(|s| s.is_finite() && **s > 0.0)
-        .sum();
+    let total: f64 = sizes.iter().filter(|s| s.is_finite() && **s > 0.0).sum();
     if !total.is_finite() || total <= 0.0 {
         return out;
     }
@@ -218,9 +215,7 @@ mod tests {
         ] {
             let rects = squarify(&[1.0, 1.0], bad);
             assert!(rects.iter().all(|r| r.area() == 0.0));
-            assert!(rects
-                .iter()
-                .all(|r| r.x.is_finite() && r.y.is_finite()));
+            assert!(rects.iter().all(|r| r.x.is_finite() && r.y.is_finite()));
         }
         // A long list lays out iteratively, area conserved.
         let sizes = vec![1.0; 5_000];

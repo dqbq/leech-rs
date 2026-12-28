@@ -946,8 +946,8 @@ pub fn gradient_noise(x: f32, y: f32) -> f32 {
         angle.cos() * dx + angle.sin() * dy
     };
     let low = grad(ix, iy, fx, fy) * (1.0 - kx) + grad(ix + 1.0, iy, fx - 1.0, fy) * kx;
-    let high =
-        grad(ix, iy + 1.0, fx, fy - 1.0) * (1.0 - kx) + grad(ix + 1.0, iy + 1.0, fx - 1.0, fy - 1.0) * kx;
+    let high = grad(ix, iy + 1.0, fx, fy - 1.0) * (1.0 - kx)
+        + grad(ix + 1.0, iy + 1.0, fx - 1.0, fy - 1.0) * kx;
     0.5 + 0.75 * (low * (1.0 - ky) + high * ky)
 }
 
@@ -982,14 +982,13 @@ pub fn marble_web(seed: f32, x: f32, y: f32, small: f32) -> MarbleWeb {
     let (tx, ty) = turned(gx, gy);
     let mist = gradient_noise(tx * 2.1 + 0.6 * haze, ty * 2.1 + 0.6 * haze);
     let (vx, vy) = (gx + 0.74 * haze, gy + 0.74 * mist);
-    let trunk = (gradient_noise(vx * 1.52, vy * 1.52)
-        + 0.13 * gradient_noise(vx * 4.8, vy * 4.8)
+    let trunk = (gradient_noise(vx * 1.52, vy * 1.52) + 0.13 * gradient_noise(vx * 4.8, vy * 4.8)
         - 0.56)
         .abs();
     let (bx, by) = turned(vx, vy);
     let branch = (gradient_noise(bx * 2.78, by * 2.78) - 0.46).abs();
-    let web = (-trunk * 50.0).exp()
-        + 0.47 * (-branch * 72.0).exp() * (1.0 - 3.8 * trunk).clamp(0.0, 1.0);
+    let web =
+        (-trunk * 50.0).exp() + 0.47 * (-branch * 72.0).exp() * (1.0 - 3.8 * trunk).clamp(0.0, 1.0);
     MarbleWeb { web, trunk, mist }
 }
 
@@ -1291,7 +1290,10 @@ mod tests {
         // Brim pushes the surface off-tile and kills the lip.
         assert_eq!(brim.surface_y, -40.0);
         assert_eq!(brim.lip, 0.0);
-        assert_eq!(brim.surface_at(50.0, 200.0, 20.0, [0.0; 3], 0.0, 0.0, 0.0, 0.5), (-40.0, -40.0));
+        assert_eq!(
+            brim.surface_at(50.0, 200.0, 20.0, [0.0; 3], 0.0, 0.0, 0.0, 0.5),
+            (-40.0, -40.0)
+        );
         assert_eq!(Vessel::new(200.0, 100.0, 0, 0).level, 0.0);
         assert_eq!(level_of(150, 100), 1.0);
     }

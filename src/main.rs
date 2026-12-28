@@ -38,8 +38,8 @@ mod ui;
 mod volumes;
 
 use std::io::Write;
-use std::path::{Component, Path};
 use std::path::PathBuf;
+use std::path::{Component, Path};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -73,10 +73,7 @@ fn out_text(text: &str) -> bool {
 enum Cli {
     Help,
     MacFlag(String),
-    Run {
-        root: Option<String>,
-        mode: CliMode,
-    },
+    Run { root: Option<String>, mode: CliMode },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -159,8 +156,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                     mode: CliMode::Render(rest.to_vec()),
                 })
             } else {
-                Err("usage: leech ROOT --render FROM TO [SPEED [EVERY [flow|intro]]]"
-                    .to_string())
+                Err("usage: leech ROOT --render FROM TO [SPEED [EVERY [flow|intro]]]".to_string())
             }
         }
         [flag, rest @ ..] if flag == "--shot" => {
@@ -176,8 +172,10 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                     mode: CliMode::Shot(rest.to_vec()),
                 })
             } else {
-                Err("usage: leech ROOT --shot OUT.png [flat|3d|review|updates|menu-bar]"
-                    .to_string())
+                Err(
+                    "usage: leech ROOT --shot OUT.png [flat|3d|review|updates|menu-bar]"
+                        .to_string(),
+                )
             }
         }
         [flag, ..] if flag.starts_with('-') => Err(format!("leech: unknown flag {flag}")),
@@ -459,7 +457,10 @@ fn unlink_app() -> ExitCode {
     let exe = std::env::current_exe().ok();
     match platform::unlink_app(&home, exe.as_deref()) {
         Ok(platform::UnlinkOutcome::Unlinked) => {
-            let _ = out_text(&format!("Removed {}\n", platform::app_link_path(&home).display()));
+            let _ = out_text(&format!(
+                "Removed {}\n",
+                platform::app_link_path(&home).display()
+            ));
             ExitCode::SUCCESS
         }
         Ok(platform::UnlinkOutcome::Absent) => ExitCode::SUCCESS,
@@ -579,10 +580,14 @@ fn render_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
         }
         "flat" => {}
         "liquid" | "3d" | "three-d" | "threed" => {
-            err_line(&format!("leech: {mode_arg} is a CPU approximation of the shader material"));
+            err_line(&format!(
+                "leech: {mode_arg} is a CPU approximation of the shader material"
+            ));
         }
         other => {
-            err_line(&format!("leech: unknown mode {other}, running the default scripted visit"));
+            err_line(&format!(
+                "leech: unknown mode {other}, running the default scripted visit"
+            ));
             return render_visit(root, from, to, speed, every, VisitScript::Default);
         }
     }
@@ -783,7 +788,10 @@ fn shot_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
     let png = encode_png(width, height, &pixels);
     match std::fs::write(out, &png) {
         Ok(()) => {
-            err_line(&format!("wrote {out} ({width}x{height}, {} bytes)", png.len()));
+            err_line(&format!(
+                "wrote {out} ({width}x{height}, {} bytes)",
+                png.len()
+            ));
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -958,9 +966,8 @@ mod tests {
 
     #[test]
     fn render_numbers_reject_non_finite_and_uncapped() {
-        let ok = |args: &[&str]| {
-            render_numbers(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
-        };
+        let ok =
+            |args: &[&str]| render_numbers(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
         assert_eq!(ok(&["0", "0.05"]), Ok((0.0, 0.05, 1.0, 1)));
         assert_eq!(ok(&["0", "2", "4", "3"]), Ok((0.0, 2.0, 4.0, 3)));
         for bad in [
@@ -985,7 +992,13 @@ mod tests {
     fn system_drive_only_trusts_a_bare_drive_letter() {
         assert_eq!(system_drive_root(Some("D:")), PathBuf::from(r"D:\"));
         assert_eq!(system_drive_root(Some(r"d:\")), PathBuf::from(r"d:\"));
-        for bad in [None, Some(""), Some(r"\\server\share"), Some(r"C:\Windows"), Some("junk")] {
+        for bad in [
+            None,
+            Some(""),
+            Some(r"\\server\share"),
+            Some(r"C:\Windows"),
+            Some("junk"),
+        ] {
             assert_eq!(system_drive_root(bad), PathBuf::from(r"C:\"), "{bad:?}");
         }
     }
