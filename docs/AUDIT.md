@@ -65,3 +65,19 @@ reports summarised in the v0.4.0 release notes.
   gh host, https-only curl.
 - Supply chain: all actions SHA-pinned, toolchain pinned, dependabot,
   blocking cargo-audit job, release version hard-checked, no clobber.
+
+## Final state (2026-12-28)
+
+CI green on Linux/macOS/Windows + cargo audit (run 52244585268). Tests:
+293 Linux / 289 macOS / 247 Windows (was 230/227/196). Fix rounds:
+52235338343, 52235830011, 52236776946, 52236984010, 52238273289,
+52239875446, 52241390268, 52243520941 (red, each read before fixing),
+52244585268 green.
+
+Visual proof (run 52244585268): shot-flat marble now carries caustic
+ridges/depth clouds; real GPUI window still paints a smooth gradient with
+vein polylines — GPUI 0.3 has no shaders, this remains the largest visual
+gap (E1 partial). Tube caption and drop clipping fixed in the real window.
+
+Released as v0.4.0 (behaviour changes large: trash revalidation, dirs-only
+Open, Direct update manual-only, strict CLI, bounded scan pool).
