@@ -24,8 +24,9 @@
 //!   ([`menu_scope`]); folder scans leave it unchanged.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::classify::Kind;
 use super::scan::Disk;
@@ -164,21 +165,133 @@ pub fn lock_path(home: &Path) -> Option<PathBuf> {
     support_dir(home).map(|dir| dir.join(LOCK_FILE))
 }
 
+/// Whether `dir` is a real directory and not a symlink to one. A
+/// symlinked support directory would let whoever planted the link
+/// choose where the summary (and the menu lock beside it) is written
+/// and read from, so every entry point refuses it instead of
+/// following it. A missing directory is not a symlink; callers
+/// decide what absence means (opt-in gate vs. create).
+fn support_dir_is_real(dir: &Path) -> bool {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) => metadata.file_type().is_dir(),
+        Err(_) => false,
+    }
+}
+
+/// Whether `dir` exists as a symlink (to anything). Distinct from
+/// "missing" and from "real directory": the refusal case.
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn symlinked_support_dir() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "support directory is a symlink; refusing to follow it",
+    )
+}
+
 /// Create the support directory (upstream `prepareCache`): the
 /// opt-in moment. `0700` on Unix, as upstream. An existing
-/// directory keeps its permissions.
+/// directory keeps its permissions. A symlinked support directory
+/// is refused, before and after creation (the re-check narrows the
+/// swap window between `create_dir_all` and use).
 pub fn prepare_support_dir(home: &Path) -> io::Result<PathBuf> {
     let dir = support_dir(home)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unusable home directory"))?;
-    #[cfg(unix)]
-    let existed = dir.is_dir();
+    if is_symlink(&dir) {
+        return Err(symlinked_support_dir());
+    }
+    let existed = support_dir_is_real(&dir);
     fs::create_dir_all(&dir)?;
+    if is_symlink(&dir) || !support_dir_is_real(&dir) {
+        return Err(symlinked_support_dir());
+    }
     #[cfg(unix)]
     if !existed {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     }
     Ok(dir)
+}
+
+/// Counter making atomic-write temp names unique within the process
+/// even when two writes land in the same nanosecond.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// An unpredictable temp-file suffix. Not cryptographic — it does
+/// not need to be: the temp file is created `O_EXCL`
+/// ([`write_atomic_excl`]), so guessing the name only lets an
+/// attacker pre-create it and force a retry with a fresh name,
+/// never make us write through their file or symlink. Unpredictable
+/// plus exclusive is what removes the old predictable
+/// `.<name>.tmp-<pid>` symlink-planting window.
+fn temp_suffix() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut state = nanos
+        ^ (u64::from(std::process::id()) << 32)
+        ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    // xorshift64*: cheap avalanche so sequential counters do not
+    // produce sequential names.
+    state ^= state >> 12;
+    state ^= state << 25;
+    state ^= state >> 27;
+    state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+/// Write `bytes` to `target` atomically: an `O_EXCL` temp file with
+/// an unpredictable name in the same directory (`0600` on Unix),
+/// synced, then renamed over `target`. A pre-planted file or
+/// symlink at a guessed temp name is never followed — creation
+/// fails and a fresh name is tried. The rename replaces `target`
+/// itself (including a symlink at `target`), never its referent.
+/// Shared by the summary plist and the update cache/preference
+/// files, which have the same shape and the same threat.
+pub(crate) fn write_atomic_excl(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = target.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "target has no parent directory")
+    })?;
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "leech-rs".to_owned());
+    let mut last_error = None;
+    for _ in 0..16 {
+        let temp = dir.join(format!(".{name}.tmp-{:016x}", temp_suffix()));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
+            Ok(mut file) => {
+                let written = file.write_all(bytes).and_then(|()| file.sync_all());
+                drop(file);
+                match written.and_then(|()| fs::rename(&temp, target)) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        let _ = fs::remove_file(&temp);
+                        return Err(error);
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::AlreadyExists, "no free temp file name")
+    }))
 }
 
 /// What [`save_summary`] did.
@@ -193,50 +306,65 @@ pub enum SaveOutcome {
 }
 
 /// Store `summary` under `home`, gated on the support directory
-/// already existing. The write is atomic: a temporary file in the
-/// same directory, renamed over the plist, so a reader never sees
-/// half a summary (upstream `writeToFile:atomically:YES`).
+/// already existing as a real directory. The write is atomic (an
+/// `O_EXCL` temp file with an unpredictable name, renamed over the
+/// plist; see [`write_atomic_excl`]), so a reader never sees half a
+/// summary (upstream `writeToFile:atomically:YES`) and a planted
+/// temp symlink is never followed. A symlinked support directory
+/// is an error, not a skip: the user opted in, but the directory
+/// they opted into has been replaced.
 pub fn save_summary(home: &Path, summary: &Summary) -> io::Result<SaveOutcome> {
     let dir = support_dir(home)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unusable home directory"))?;
-    if !dir.is_dir() {
+    if is_symlink(&dir) {
+        return Err(symlinked_support_dir());
+    }
+    if !support_dir_is_real(&dir) {
         return Ok(SaveOutcome::Skipped);
     }
-    let target = dir.join(SUMMARY_FILE);
-    let temp = dir.join(format!(".{SUMMARY_FILE}.tmp-{}", std::process::id()));
-    let write_temp = (|| -> io::Result<()> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp)?;
-        file.write_all(summary.to_plist().as_bytes())?;
-        file.sync_all()
-    })();
-    if let Err(error) = write_temp.and_then(|()| fs::rename(&temp, &target)) {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
-    }
+    write_atomic_excl(&dir.join(SUMMARY_FILE), summary.to_plist().as_bytes())?;
     Ok(SaveOutcome::Saved)
 }
 
-/// The stored summary under `home`, or `None` when there is none
-/// or it does not parse as one (see [`Summary::from_plist`]).
+/// Largest summary plist read back. Real summaries are a few
+/// hundred bytes; anything bigger is not one of ours.
+const MAX_SUMMARY_BYTES: u64 = 64 * 1024;
+
+/// The stored summary under `home`, or `None` when there is none,
+/// the support directory or the plist itself is a symlink, the
+/// file is oversize, or it does not parse as one (see
+/// [`Summary::from_plist`]).
 pub fn load_summary(home: &Path) -> Option<Summary> {
-    let text = fs::read_to_string(summary_path(home)?).ok()?;
-    Summary::from_plist(&text)
+    let dir = support_dir(home)?;
+    if !support_dir_is_real(&dir) {
+        return None;
+    }
+    let path = dir.join(SUMMARY_FILE);
+    if is_symlink(&path) {
+        return None;
+    }
+    let file = fs::File::open(&path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SUMMARY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_SUMMARY_BYTES {
+        return None;
+    }
+    Summary::from_plist(&String::from_utf8(bytes).ok()?)
 }
 
 /// Forget the stored summary (upstream `leech_clear_summary`,
 /// called after items move to Trash so the old estimate cannot
 /// outlive the cleanup). A missing file or unusable home is
-/// already the desired state.
+/// already the desired state. A symlinked support directory is
+/// left entirely alone — deleting through it would remove a file
+/// somewhere the user never opted into.
 pub fn clear_summary(home: &Path) {
-    if let Some(path) = summary_path(home) {
-        let _ = fs::remove_file(path);
+    if let Some(dir) = support_dir(home)
+        && support_dir_is_real(&dir)
+    {
+        let _ = fs::remove_file(dir.join(SUMMARY_FILE));
     }
 }
 
@@ -500,6 +628,7 @@ mod tests {
             files: 0,
             denied: false,
             incomplete,
+            protected: false,
             modified: 0,
             newest: 0,
             category: None,
@@ -526,6 +655,7 @@ mod tests {
             kind,
             bytes,
             newest: 0,
+            touched: 0,
             inspect_only,
             configured: false,
             incomplete: false,
@@ -836,5 +966,74 @@ mod tests {
         assert!(free_dropped(20_000_000_000, 0));
         assert!(!free_dropped(0, 0));
         assert!(!free_dropped(u64::MAX, u64::MAX));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_support_dir_is_refused() {
+        let home = temp_home("symlinked-support");
+        let summary = Summary {
+            date: 42,
+            free: 100,
+            cleanup: 10,
+            trash: 4,
+            partial: false,
+        };
+        // Plant a symlink where the support directory belongs,
+        // pointing at a directory the user never opted into.
+        let elsewhere = home.join("elsewhere");
+        fs::create_dir_all(&elsewhere).expect("elsewhere");
+        let dir = support_dir(&home).expect("dir");
+        fs::create_dir_all(dir.parent().expect("parent")).expect("parents");
+        std::os::unix::fs::symlink(&elsewhere, &dir).expect("plant symlink");
+
+        assert!(prepare_support_dir(&home).is_err());
+        assert!(save_summary(&home, &summary).is_err());
+        assert_eq!(load_summary(&home), None);
+        clear_summary(&home);
+        // Nothing was written or deleted through the link.
+        assert!(!elsewhere.join(SUMMARY_FILE).exists());
+
+        // A symlinked plist inside a real support directory is not
+        // read either, and saving replaces the link itself rather
+        // than writing through it.
+        fs::remove_file(&dir).expect("remove link");
+        prepare_support_dir(&home).expect("prepare real dir");
+        let victim = home.join("victim");
+        fs::write(&victim, summary.to_plist()).expect("victim");
+        std::os::unix::fs::symlink(&victim, dir.join(SUMMARY_FILE)).expect("plant plist link");
+        assert_eq!(load_summary(&home), None);
+        let newer = Summary { date: 43, ..summary };
+        save_summary(&home, &newer).expect("save over link");
+        assert_eq!(load_summary(&home), Some(newer));
+        assert_eq!(
+            fs::read_to_string(&victim).expect("victim intact"),
+            summary.to_plist()
+        );
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn save_leaves_no_temp_files() {
+        let home = temp_home("no-temp-leftovers");
+        prepare_support_dir(&home).expect("prepare");
+        let summary = Summary {
+            date: 42,
+            free: 100,
+            cleanup: 10,
+            trash: 4,
+            partial: false,
+        };
+        save_summary(&home, &summary).expect("save");
+        save_summary(&home, &summary).expect("resave");
+        let dir = support_dir(&home).expect("dir");
+        let names: Vec<String> = fs::read_dir(&dir)
+            .expect("read support dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [SUMMARY_FILE]);
+        let _ = fs::remove_dir_all(&home);
     }
 }

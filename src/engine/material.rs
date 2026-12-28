@@ -30,8 +30,11 @@ impl MaterialMode {
     /// Parse a `--render` MODE argument. `flow` and `intro` are
     /// upstream's scripted visits, which render through the liquid
     /// shader, so they select [`MaterialMode::Liquid`]; the
-    /// scripted actions themselves are not ported. Unknown words
-    /// return `None` so the caller can fall back to flat.
+    /// scripted actions themselves are not ported. Matching is
+    /// exact and case-sensitive, as upstream's mode match is:
+    /// `FLOW`, `Liquid` and every other unknown word return
+    /// `None` (upstream falls through to the default script;
+    /// callers here fall back to flat or route the visit).
     pub fn parse_mode_arg(arg: &str) -> Option<Self> {
         match arg {
             "" | "flat" => Some(Self::Flat),
@@ -219,6 +222,33 @@ pub fn lip_offset(width: f64) -> f64 {
     (width * 0.018 + 2.2).clamp(1.0, 7.0)
 }
 
+/// Bends a wave softly before it reaches the lid (up) or the
+/// floor (down): `most * tanh(s / most)` where `most` is the
+/// room in the direction of `s`, at least 0.01 (shader `held`).
+pub fn held(s: f64, up: f64, down: f64) -> f64 {
+    let most = (if s < 0.0 { up } else { down }).max(0.01);
+    most * (s / most).tanh()
+}
+
+/// How far the surface at `x` lies below its level (shader
+/// `swell`): the three standing wave modes plus the stir terms.
+/// `turn` is in turns of the 8-second clock, so every stir wave
+/// does a whole number of turns and the clock can wrap; `seed`
+/// is the tile's seed bits (`top % 32` upstream).
+pub fn swell(x: f64, width: f64, wave: [f64; 3], stir: f64, seed: f64, turn: f64) -> f64 {
+    if width <= 0.0 {
+        return 0.0;
+    }
+    let k = PI * x / width;
+    let mut s = wave[0] * k.cos() + wave[1] * (2.0 * k).cos() + wave[2] * (3.0 * k).cos();
+    let a = 2.0 * PI * turn;
+    s += stir
+        * (2.1 * (x * 0.043 + 3.0 * a + seed).sin()
+            + 1.3 * (x * 0.097 - 5.0 * a + seed * 2.3).sin()
+            + 0.6 * (x * 0.21 + 8.0 * a + seed * 4.1).sin());
+    s
+}
+
 /// Bloat share of a cell: how full its vessel is.
 pub fn level_of(bloat_bytes: u64, bytes: u64) -> f64 {
     if bytes == 0 {
@@ -237,8 +267,9 @@ pub struct Vessel {
     pub air: f64,
     /// Far-edge surface offset (see [`lip_offset`]).
     pub lip: f64,
-    /// Surface distance from the tile top at rest. A brim-full
-    /// short vessel reports 0; the shader pushes it off-tile.
+    /// Surface distance from the tile top at rest (`top` in the
+    /// shader). A brim-full short vessel reports -40: the
+    /// surface is pushed off-tile so no face band shows.
     pub surface_y: f64,
     /// Liquid depth below the surface.
     pub depth: f64,
@@ -259,19 +290,78 @@ impl Vessel {
         };
         let air = air_gap(height);
         let brim = level > 0.985 && air == 0.0;
+        // Shader `top`: brim pushes the surface off-tile;
+        // otherwise the level line, never above the air gap.
+        // (No clamp to the floor: level 0 puts it at `height`.)
         let surface_y = if brim {
+            -40.0
+        } else {
+            (height * (1.0 - level)).max(air)
+        };
+        // Shader `lip`: the width term, clamped to the room the
+        // held wave has (`up`/`below`), and zero at the brim.
+        let up = surface_y * 0.85;
+        let below = ((height - surface_y) * 0.6).min(60.0);
+        let lip = if brim {
             0.0
         } else {
-            (height * (1.0 - level)).max(air).min(height.max(0.0))
+            lip_offset(width).min(up.min(below))
         };
         Self {
             level,
             air,
-            lip: lip_offset(width),
+            lip,
             surface_y,
-            depth: (height - surface_y).max(0.0),
+            depth: (height - surface_y.max(0.0)).max(0.0),
             brim,
         }
+    }
+
+    /// Front and back surface edges at `x` points from the left
+    /// edge, exact shader geometry: the pointer `wake` at
+    /// `contact` (a width fraction) plus [`swell`], both bent
+    /// by [`held`] into the room above/below the level line;
+    /// the back edge samples the swell 23 points over at 0.8
+    /// strength with seed + 1.7, sits one `lip` above, and is
+    /// never closer than `0.4 * lip` to the front. At the brim
+    /// both edges are the off-tile surface. `turn` is turns of
+    /// the 8-second clock; pass a frozen turn for stills.
+    #[allow(clippy::too_many_arguments)]
+    pub fn surface_at(
+        &self,
+        x: f64,
+        width: f64,
+        height: f64,
+        wave: [f64; 3],
+        stir: f64,
+        seed: f64,
+        turn: f64,
+        contact: f64,
+    ) -> (f64, f64) {
+        if self.brim {
+            return (self.surface_y, self.surface_y);
+        }
+        let top = self.surface_y;
+        let up = top * 0.85;
+        let below = ((height - top) * 0.6).min(60.0);
+        let dx = (x - contact * width) / (width * 0.11).clamp(10.0, 48.0);
+        let wake = (19.0f64).min(height * 0.09) * stir * (1.0 - dx * dx) * (-0.5 * dx * dx).exp();
+        let front = top + held(wake + swell(x, width, wave, stir, seed, turn), up, below);
+        let back = top - self.lip
+            + held(
+                wake * 0.78
+                    + swell(
+                        x + 23.0,
+                        width,
+                        [wave[0] * 0.8, wave[1] * 0.8, wave[2] * 0.8],
+                        stir * 0.8,
+                        seed + 1.7,
+                        turn,
+                    ),
+                up,
+                below,
+            );
+        (front, back.min(front - 0.4 * self.lip))
     }
 
     /// Depth the wave physics sees: at least a point, so rates
@@ -299,20 +389,12 @@ pub fn wave_y(x: f64, width: f64, amps: [f64; 3]) -> f64 {
         .sum()
 }
 
-/// Stirred surface displacement with the shader's fixed
-/// amplitudes, scaled by `stir` in `0.0..=1.0`. Bounded by
-/// `4.0 * stir` points.
+/// Stirred surface displacement: the stir terms of [`swell`]
+/// at seed/turn zero, scaled by `stir` in `0.0..=1.0`.
+/// Bounded by `4.0 * stir` points. Prefer
+/// [`Vessel::surface_at`] for the full held geometry.
 pub fn stir_wave_y(x: f64, width: f64, stir: f64) -> f64 {
-    let stir = stir.clamp(0.0, 1.0);
-    wave_y(
-        x,
-        width,
-        [
-            WAVE_AMPLITUDES[0] * stir,
-            WAVE_AMPLITUDES[1] * stir,
-            WAVE_AMPLITUDES[2] * stir,
-        ],
-    )
+    swell(x, width, [0.0; 3], stir.clamp(0.0, 1.0), 0.0, 0.0)
 }
 
 /// Liquid colours by depth, linear light (`fresh` / `rich` /
@@ -348,10 +430,37 @@ pub fn skin_color(across: f32) -> Rgba {
 /// `exp(-sunk / 9)` at rest; the shader widens the second with
 /// surface detail).
 pub fn skin_glow(sunk: f32) -> Rgba {
+    skin_glow_fine(sunk, 0.0)
+}
+
+/// [`skin_glow`] with the shader's surface-detail term: the
+/// broad glow widens from 9 to 17 points as `fine`
+/// (`smoothstep(9, 34, small)`) goes 0 to 1.
+pub fn skin_glow_fine(sunk: f32, fine: f32) -> Rgba {
     let sunk = sunk.max(0.0);
+    let fine = fine.clamp(0.0, 1.0);
     Rgba::rgb(0.62, 0.080, 0.055)
         .scaled((-sunk / 2.2).exp())
-        .plus(Rgba::rgb(0.20, 0.012, 0.010).scaled((-sunk / 9.0).exp()))
+        .plus(Rgba::rgb(0.20, 0.012, 0.010).scaled((-sunk / (9.0 + 8.0 * fine)).exp()))
+}
+
+/// Surface detail factor by smaller side (shader `fine`).
+pub fn fine_factor(small: f32) -> f32 {
+    smoothstep(9.0, 34.0, small)
+}
+
+/// Vessel corner radius, exact shader rule: a group frame caps
+/// at 11 (outer) or 7 points and a fifth of the small side; a
+/// wet vessel at 7 and 0.24 of it; dry glass at 14 and a fifth.
+pub fn vessel_radius_for(width: f64, height: f64, level: f64, group: bool, outer: bool) -> f64 {
+    let small = width.min(height).max(0.0);
+    if group {
+        (if outer { 11.0 } else { 7.0 }).min(small * 0.2)
+    } else if level > 0.0015 {
+        (small * 0.24).min(7.0)
+    } else {
+        (small * 0.20).min(14.0)
+    }
 }
 
 /// Glow the surface throws into the air above it, `over` points
@@ -520,16 +629,48 @@ pub fn layer_target(map: Rect, layer: usize, layers: usize) -> Rect {
     Rect::new(x, y, tw, th)
 }
 
+/// Maps `rect` the way `from` maps onto `to` (upstream
+/// `carry`): the anchor-chain interpolation of the cutaway.
+pub fn carry(rect: Rect, from: Rect, to: Rect) -> Rect {
+    let sx = to.w / from.w.max(f64::EPSILON);
+    let sy = to.h / from.h.max(f64::EPSILON);
+    Rect::new(
+        to.x + (rect.x - from.x) * sx,
+        to.y + (rect.y - from.y) * sy,
+        rect.w * sx,
+        rect.h * sy,
+    )
+}
+
 /// The projection for one layer at spread `spread` in `0.0..=1.0`
-/// (eased with smoothstep) and `turn` in `-0.5..=0.5`. At spread
-/// 0 this is the flat map; projected edges interpolate, not
-/// angles, so a tall map does not overshoot halfway through.
+/// (eased with smoothstep) and `turn` in `-0.5..=0.5`, with no
+/// anchor chain. See [`layer_projection_anchored`].
 pub fn layer_projection(
     map: Rect,
     layer: usize,
     layers: usize,
     spread: f64,
     turn: f64,
+) -> Projection {
+    layer_projection_anchored(map, layer, layers, spread, turn, &[])
+}
+
+/// [`layer_projection`] with the anchor chain: `anchors[j]` is
+/// layer `j`'s branch rect in flat-map coordinates, for
+/// `j < layer`. The flat end of the interpolation is the map
+/// carried through each anchor in turn (upstream `App.plane`:
+/// `flat = carry(layers[j].anchor, map_rect, flat)`), so a
+/// deeper layer folds out of the branch tile it came from
+/// instead of out of the whole map. At spread 0 this is that
+/// carried rect; projected edges interpolate, not angles, so
+/// a tall map does not overshoot halfway through.
+pub fn layer_projection_anchored(
+    map: Rect,
+    layer: usize,
+    layers: usize,
+    spread: f64,
+    turn: f64,
+    anchors: &[Rect],
 ) -> Projection {
     let spread = if spread.is_nan() {
         0.0
@@ -538,11 +679,15 @@ pub fn layer_projection(
     };
     let k = spread * spread * (3.0 - 2.0 * spread);
     let target = layer_target(map, layer, layers);
+    let mut flat = map;
+    for anchor in anchors.iter().take(layer) {
+        flat = carry(*anchor, map, flat);
+    }
     let at = Rect::new(
-        map.x + (target.x - map.x) * k,
-        map.y + (target.y - map.y) * k,
-        map.w + (target.w - map.w) * k,
-        map.h + (target.h - map.h) * k,
+        flat.x + (target.x - flat.x) * k,
+        flat.y + (target.y - flat.y) * k,
+        flat.w + (target.w - flat.w) * k,
+        flat.h + (target.h - flat.h) * k,
     );
     let slot = (map.h - 44.0) / layers.max(1) as f64;
     let turn = clamp_turn(turn);
@@ -648,6 +793,44 @@ pub fn extrude_polygon(base: [Point; 4], depth: f64, turn: f64) -> BoxFaces {
     }
 }
 
+/// Slab thickness for a cutaway cell (upstream `cutaway`):
+/// depth-0 cells take the layer's whole `lift`; deeper cells
+/// take `min(lift, projected_h * 0.30)`. This is the one
+/// thickness rule — painters must not invent their own depth
+/// from cell size or group-ness.
+pub fn slab_thickness(depth: u32, lift: f64, projected_h: f64) -> f64 {
+    let lift = lift.max(0.0);
+    if depth == 0 {
+        lift
+    } else {
+        lift.min((projected_h * 0.30).max(0.0))
+    }
+}
+
+/// The slab under a projected roof: the roof is exactly the
+/// projected rect corners, and the two visible sides are its
+/// vertical sweep down by `thickness` (shader flow roof:
+/// "vertical sweep of the roof gives the two visible side
+/// faces") — the bottom edge's face, plus the left edge's
+/// face when `skew` is positive, the right edge's when
+/// negative. No sideways roof shift: the shear already lives
+/// in the projected corners.
+pub fn slab_faces(roof: [Point; 4], thickness: f64, skew: f64) -> BoxFaces {
+    let thickness = thickness.max(0.0);
+    let base = roof.map(|p| Point::new(p.x, p.y + thickness));
+    let side_a = [base[3], base[2], roof[2], roof[3]];
+    let side_b = if skew >= 0.0 {
+        [base[0], base[3], roof[3], roof[0]]
+    } else {
+        [base[1], base[2], roof[2], roof[1]]
+    };
+    BoxFaces {
+        roof,
+        side_a,
+        side_b,
+    }
+}
+
 /// Point-in-polygon by ray casting; points on an edge count as
 /// inside, so neighbouring tiles share borders without gaps.
 pub fn point_in_polygon(polygon: &[Point], x: f64, y: f64) -> bool {
@@ -739,78 +922,104 @@ pub fn random01(state: &mut u64) -> f64 {
     (next_random(state) >> 11) as f64 / (1u64 << 53) as f64
 }
 
-fn lattice_hash(seed: u64, x: i64, y: i64) -> f32 {
-    let mut state = seed
-        ^ (x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ (y as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
-    (next_random(&mut state) >> 40) as f32 / (1u64 << 24) as f32
+/// Shader `hash1`: `fract(sin(n * 127.1) * 43758.5453)`.
+pub fn hash1(n: f32) -> f32 {
+    let v = (n * 127.1).sin() * 43758.5453;
+    v - v.floor()
 }
 
-/// Smooth value noise at lattice scale 1, `0.0..1.0`.
-fn value_noise(seed: u64, x: f32, y: f32) -> f32 {
-    let (x0, y0) = (x.floor(), y.floor());
-    let (fx, fy) = (x - x0, y - y0);
-    let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
-    let (sx, sy) = (smooth(fx), smooth(fy));
-    let (ix, iy) = (x0 as i64, y0 as i64);
-    let top = lattice_hash(seed, ix, iy) * (1.0 - sx) + lattice_hash(seed, ix + 1, iy) * sx;
-    let bottom =
-        lattice_hash(seed, ix, iy + 1) * (1.0 - sx) + lattice_hash(seed, ix + 1, iy + 1) * sx;
-    top * (1.0 - sy) + bottom * sy
+fn hash2(x: f32, y: f32) -> f32 {
+    let v = (x * 127.1 + y * 311.7).sin() * 43758.5453;
+    v - v.floor()
 }
 
-/// Fractal value noise, three octaves, roughly `0.0..1.0`.
-fn fbm(seed: u64, x: f32, y: f32) -> f32 {
-    0.55 * value_noise(seed, x, y)
-        + 0.30 * value_noise(seed ^ 0x51_7c_c1_b7, x * 2.13 + 7.3, y * 2.13 + 3.1)
-        + 0.15 * value_noise(seed ^ 0x27_22_0a_95, x * 4.41 + 13.7, y * 4.41 + 9.2)
+/// Gradient noise around 0.5 (shader `noise2`): value noise
+/// would show its square grid in a large vessel. Quintic
+/// interpolation of hashed unit gradients.
+pub fn gradient_noise(x: f32, y: f32) -> f32 {
+    let (ix, iy) = (x.floor(), y.floor());
+    let (fx, fy) = (x - ix, y - iy);
+    let quintic = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let (kx, ky) = (quintic(fx), quintic(fy));
+    let grad = |gx: f32, gy: f32, dx: f32, dy: f32| {
+        let angle = 2.0 * std::f32::consts::PI * hash2(gx, gy);
+        angle.cos() * dx + angle.sin() * dy
+    };
+    let low = grad(ix, iy, fx, fy) * (1.0 - kx) + grad(ix + 1.0, iy, fx - 1.0, fy) * kx;
+    let high =
+        grad(ix, iy + 1.0, fx, fy - 1.0) * (1.0 - kx) + grad(ix + 1.0, iy + 1.0, fx - 1.0, fy - 1.0) * kx;
+    0.5 + 0.75 * (low * (1.0 - ky) + high * ky)
+}
+
+/// The turned coordinates of the shader web: `(0.8x + 0.6y,
+/// 0.8y - 0.6x)`.
+pub fn turned(x: f32, y: f32) -> (f32, f32) {
+    (0.8 * x + 0.6 * y, 0.8 * y - 0.6 * x)
+}
+
+/// The dry-glass web field at a point (shader vessel dry
+/// branch), with the exact coefficients.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MarbleWeb {
+    /// `exp(-trunk*50) + 0.47*exp(-branch*72)*saturate(1-3.8*trunk)`.
+    pub web: f32,
+    /// Distance of the warped trunk field from its level.
+    pub trunk: f32,
+    /// The mist field the pools shade by.
+    pub mist: f32,
+}
+
+/// Sample the web: `seed` is the tile seed bits (`top % 32`
+/// upstream, added to both coordinates), `x`/`y` points from
+/// the tile's top-left, `small` the tile's smaller side. The
+/// density is `min(0.010, 3.2/small)` per point — absolute on
+/// large tiles, coarsening only on small ones — and the warp
+/// is `g + 0.74*(haze, mist)`.
+pub fn marble_web(seed: f32, x: f32, y: f32, small: f32) -> MarbleWeb {
+    let density = 0.010f32.min(3.2 / small.max(1.0));
+    let (gx, gy) = (x * density + seed, y * density + seed);
+    let haze = gradient_noise(gx, gy);
+    let (tx, ty) = turned(gx, gy);
+    let mist = gradient_noise(tx * 2.1 + 0.6 * haze, ty * 2.1 + 0.6 * haze);
+    let (vx, vy) = (gx + 0.74 * haze, gy + 0.74 * mist);
+    let trunk = (gradient_noise(vx * 1.52, vy * 1.52)
+        + 0.13 * gradient_noise(vx * 4.8, vy * 4.8)
+        - 0.56)
+        .abs();
+    let (bx, by) = turned(vx, vy);
+    let branch = (gradient_noise(bx * 2.78, by * 2.78) - 0.46).abs();
+    let web = (-trunk * 50.0).exp()
+        + 0.47 * (-branch * 72.0).exp() * (1.0 - 3.8 * trunk).clamp(0.0, 1.0);
+    MarbleWeb { web, trunk, mist }
+}
+
+/// Detail fade of the dry web (shader `detail`): branches fade
+/// under labels and disappear on small tiles.
+pub fn detail_fade(small: f32, y: f32) -> f32 {
+    smoothstep(25.0, 120.0, small) * smoothstep(15.0, 62.0, y)
 }
 
 /// Marble vein field for one tile: `0.0` in the pools between
-/// veins, approaching `1.0` on a vein crest. This follows the
-/// upstream dry-glass web (`liquid.blood` vessel shader) rather
-/// than contour bands of one field: a domain-warped trunk field
-/// and a turned branch field, each bright only where the noise
-/// crosses a level, with a soft haze around the trunk. The
-/// result is sparse, broad caustic ridges instead of a dense
-/// topographic map. Deterministic per tile seed. `x`/`y` are
-/// points from the tile's top-left; `scale` is points per noise
-/// cell (larger = broader veins; ~100 matches upstream's
-/// absolute `pos * 0.010` density).
+/// veins, approaching `1.0` on a vein crest — the exact
+/// [`marble_web`] field, clamped. `seed` folds to its low 5
+/// bits like the shader's seed; `x`/`y` are points from the
+/// tile's top-left; `scale` is points per noise cell at the
+/// absolute density (100 matches `pos * 0.010`; smaller scales
+/// coarsen as on a small tile). Deterministic per tile seed.
 pub fn marble_vein(seed: u64, x: f32, y: f32, scale: f32) -> f32 {
-    let scale = scale.max(4.0);
-    // Per-tile offset like the shader's `seed` (bits & 31), so
-    // neighbouring tiles do not share a web phase.
-    let offset = (seed % 32) as f32;
-    let (gx, gy) = (x / scale + offset, y / scale + offset * 0.61);
-    // Warp by haze/mist fields so ridges bend and branch.
-    let haze = value_noise(seed ^ 0x9e37_79b9, gx, gy);
-    let turned = |px: f32, py: f32| (0.8 * px + 0.6 * py, 0.8 * py - 0.6 * px);
-    let (tx, ty) = turned(gx, gy);
-    let mist = value_noise(seed ^ 0x85eb_ca6b, tx * 2.1 + 0.6 * haze, ty * 2.1);
-    let (vx, vy) = (gx + 0.74 * (haze - 0.5), gy + 0.74 * (mist - 0.5));
-    // Trunk: level crossing of the warped field plus a fine
-    // octave; branch: crossing of the turned field, suppressed
-    // where the trunk already runs.
-    let trunk = (fbm(seed, vx * 1.52, vy * 1.52)
-        + 0.13 * value_noise(seed ^ 0x27d4_eb2f, vx * 4.8, vy * 4.8)
-        - 0.565)
-        .abs();
-    let (bx, by) = turned(vx, vy);
-    let branch = (value_noise(seed ^ 0x51_7c_c1_b7, bx * 2.78, by * 2.78) - 0.46).abs();
-    let web =
-        (-trunk * 34.0).exp() + 0.47 * (-branch * 52.0).exp() * (1.0 - 3.8 * trunk).clamp(0.0, 1.0);
-    // Soft caustic haze around the trunk keeps crests from
-    // reading as hard contour lines.
-    let glow = 0.20 * (-trunk * 8.0).exp();
-    (web * 0.88 + glow).clamp(0.0, 1.0)
+    let small = 3.2 * scale.max(1.0);
+    marble_web((seed % 32) as f32, x, y, small)
+        .web
+        .clamp(0.0, 1.0)
 }
 
-/// Pool shading of the same field: `0.0..1.0`, darker where the
-/// marble pools deepen away from the veins.
+/// Pool shading of the same field: the mist the dry web shades
+/// by (`0.72 + mist * 0.6` in the shader), roughly `0.0..1.0`.
 pub fn marble_pool(seed: u64, x: f32, y: f32, scale: f32) -> f32 {
-    let scale = scale.max(4.0);
-    fbm(seed ^ 0x27d4_eb2f, x / scale + 5.0, y / scale + 11.0).clamp(0.0, 1.0)
+    let small = 3.2 * scale.max(1.0);
+    marble_web((seed % 32) as f32, x, y, small)
+        .mist
+        .clamp(0.0, 1.0)
 }
 
 /// One wandering vein polyline across a tile, in tile-local
@@ -950,7 +1159,9 @@ mod tests {
             }
         }
         // Both bright crests and dark pools exist: not flat.
-        assert!(crest > 0.7, "crest {crest}");
+        // The exact web is sparse: crests are narrow ridges,
+        // so a coarse grid samples their shoulders.
+        assert!(crest > 0.3, "crest {crest}");
         assert!(pool < 0.1, "pool {pool}");
         // A different tile seeds a different web.
         let other = seed_of("/fixture/Movies/Field.mov");
@@ -1014,6 +1225,10 @@ mod tests {
             Some(MaterialMode::ThreeD)
         );
         assert_eq!(MaterialMode::parse_mode_arg("bogus"), None);
+        // Exact case only, as upstream: capitals are unknown.
+        assert_eq!(MaterialMode::parse_mode_arg("FLOW"), None);
+        assert_eq!(MaterialMode::parse_mode_arg("Liquid"), None);
+        assert_eq!(MaterialMode::parse_mode_arg("3D"), None);
     }
 
     #[test]
@@ -1073,9 +1288,58 @@ mod tests {
         assert_eq!(full.surface_y, 10.0);
         let brim = Vessel::new(200.0, 20.0, 100, 100);
         assert!(brim.brim);
-        assert_eq!(brim.surface_y, 0.0);
+        // Brim pushes the surface off-tile and kills the lip.
+        assert_eq!(brim.surface_y, -40.0);
+        assert_eq!(brim.lip, 0.0);
+        assert_eq!(brim.surface_at(50.0, 200.0, 20.0, [0.0; 3], 0.0, 0.0, 0.0, 0.5), (-40.0, -40.0));
         assert_eq!(Vessel::new(200.0, 100.0, 0, 0).level, 0.0);
         assert_eq!(level_of(150, 100), 1.0);
+    }
+
+    #[test]
+    fn held_and_lip_follow_the_shader() {
+        // held: most * tanh(s / most), room by direction.
+        assert!((held(10.0, 5.0, 100.0) - 100.0 * (0.1f64).tanh()).abs() < 1e-12);
+        assert!((held(-10.0, 5.0, 100.0) + 5.0 * (2.0f64).tanh()).abs() < 1e-12);
+        assert_eq!(held(0.0, 5.0, 100.0), 0.0);
+        // Room floor of 0.01 keeps it finite and bounded.
+        assert!(held(50.0, 0.0, 0.0).abs() <= 0.01);
+        // Lip: width term clamped to min(up, below).
+        // w=100 -> 4.0; h=100 level 0.5: top 50, up 42.5,
+        // below 30, so the width term stands.
+        assert_eq!(Vessel::with_level(100.0, 100.0, 0.5).lip, 4.0);
+        // Nearly empty: top 99, below = 0.6, lip clamps to it
+        // even though the width term wants 7.
+        let low = Vessel::with_level(1000.0, 100.0, 0.01);
+        assert!((low.lip - 0.6).abs() < 1e-9, "{}", low.lip);
+        // Nearly full tall vessel: top = air = 10, up = 8.5.
+        let full = Vessel::with_level(1000.0, 100.0, 0.99);
+        assert_eq!(full.surface_y, 10.0);
+        assert_eq!(full.lip, 7.0);
+        // Settled surface: front on the level line, back one
+        // lip above it.
+        let vessel = Vessel::with_level(200.0, 100.0, 0.5);
+        let (front, back) = vessel.surface_at(80.0, 200.0, 100.0, [0.0; 3], 0.0, 3.0, 0.0, 0.5);
+        assert_eq!(front, 50.0);
+        assert!((back - (50.0 - vessel.lip)).abs() < 1e-9);
+        // Stirred surface stays within the held room.
+        for step in 0..=40 {
+            let x = step as f64 * 5.0;
+            let (front, back) =
+                vessel.surface_at(x, 200.0, 100.0, [2.0, 1.0, 0.5], 1.0, 3.0, 0.25, 0.5);
+            assert!(front > 50.0 - 42.5 && front < 50.0 + 30.0, "{front}");
+            assert!(back <= front - 0.4 * vessel.lip + 1e-9, "{back} {front}");
+        }
+        // Radius rule by group/outer/wet/dry.
+        assert_eq!(vessel_radius_for(500.0, 500.0, 0.0, true, true), 11.0);
+        assert_eq!(vessel_radius_for(500.0, 500.0, 0.0, true, false), 7.0);
+        assert_eq!(vessel_radius_for(500.0, 500.0, 0.5, false, false), 7.0);
+        assert_eq!(vessel_radius_for(500.0, 500.0, 0.0, false, false), 14.0);
+        assert_eq!(vessel_radius_for(20.0, 20.0, 0.5, false, false), 4.8);
+        // Slab thickness: lift at depth 0, capped deeper.
+        assert_eq!(slab_thickness(0, 13.0, 10.0), 13.0);
+        assert_eq!(slab_thickness(1, 13.0, 10.0), 3.0);
+        assert_eq!(slab_thickness(2, 13.0, 100.0), 13.0);
     }
 
     #[test]

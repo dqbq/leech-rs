@@ -341,6 +341,18 @@ pub fn windows_project_root(path: &Path) -> bool {
     })
 }
 
+/// Upstream `protected_folder` (`bulk.blood`): names manual cleanup
+/// never moves, matched ASCII case-insensitively. The scan applies
+/// it to a folder under a project parent (`disk.blood` judge).
+pub fn protected_folder_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(lower.as_str(), "library" | "system" | "applications")
+        || lower.ends_with(".app")
+        || lower.ends_with(".photoslibrary")
+        || lower.ends_with(".bundle")
+        || lower.ends_with(".framework")
+}
+
 /// How a Linux package manager owns a folder tree, ported from upstream
 /// `CLEANUP_*` in `bloat.blood`. A managed tree is measured as a whole
 /// and never offered to the generic folder rules; protected state is not
@@ -714,6 +726,24 @@ mod tests {
         assert_eq!(mark_of("Cargo.toml", false), MARK_CARGO_NON_FILE);
         assert_eq!(mark_of(".git", false), MARK_GIT);
         assert_eq!(mark_of("random.txt", true), 0);
+    }
+
+    #[test]
+    fn protected_folder_names_match_upstream() {
+        for name in [
+            "Library",
+            "SYSTEM",
+            "Applications",
+            "Thing.app",
+            "Photos.photoslibrary",
+            "x.bundle",
+            "y.framework",
+        ] {
+            assert!(protected_folder_name(name), "{name}");
+        }
+        for name in ["proj", "library2", "app", "my.app2"] {
+            assert!(!protected_folder_name(name), "{name}");
+        }
     }
 
     #[test]

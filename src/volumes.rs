@@ -96,8 +96,42 @@ pub fn list_volumes() -> Vec<Volume> {
     }
 }
 
+/// Which `/Volumes` entries are volumes worth listing, given a
+/// canonicalizer: directories only, hidden entries (`.timemachine`
+/// and friends) skipped, and duplicates by canonical target
+/// dropped — in particular the boot volume's own symlink
+/// (`/Volumes/Macintosh HD` -> `/`), which would otherwise list
+/// This Mac twice. First spelling in sorted order wins. Pure
+/// apart from the injected canonicalizer, so it is tested on
+/// every runner.
+#[cfg(any(target_os = "macos", test))]
+fn mac_volume_paths(
+    mut entries: Vec<PathBuf>,
+    canonical: impl Fn(&Path) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
+    entries.sort();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    seen.insert(PathBuf::from("/"));
+    let mut volumes = Vec::new();
+    for path in entries {
+        let hidden = path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with('.'));
+        if hidden || !path.is_dir() {
+            continue;
+        }
+        // Unresolvable entries dedupe on their own spelling.
+        let key = canonical(&path).unwrap_or_else(|| path.clone());
+        if seen.insert(key) {
+            volumes.push(path);
+        }
+    }
+    volumes
+}
+
 /// The volumes visible to this process right now: the root volume plus
-/// every directory under `/Volumes`, if that folder is readable.
+/// every non-hidden directory under `/Volumes` that is not another
+/// spelling of a volume already listed, if that folder is readable.
 #[cfg(target_os = "macos")]
 pub fn list_volumes() -> Vec<Volume> {
     let mut volumes = vec![Volume {
@@ -105,12 +139,11 @@ pub fn list_volumes() -> Vec<Volume> {
         path: PathBuf::from("/"),
     }];
     if let Ok(entries) = std::fs::read_dir("/Volumes") {
-        let mut extra: Vec<PathBuf> = entries
+        let paths: Vec<PathBuf> = entries
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
             .collect();
-        extra.sort();
+        let extra = mac_volume_paths(paths, |path| path.canonicalize().ok());
         volumes.extend(extra.into_iter().map(|path| Volume { id: 0, path }));
     }
     volumes
@@ -320,6 +353,31 @@ pub fn validate_mount(volume: &Volume) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
+/// Windows file attributes that disqualify a volume root:
+/// `FILE_ATTRIBUTE_REPARSE_POINT` (junction/symlink — scanning it
+/// would scan wherever it points), `FILE_ATTRIBUTE_DEVICE`, and
+/// `FILE_ATTRIBUTE_OFFLINE` (a placeholder whose contents are not
+/// really there).
+#[cfg(any(windows, test))]
+const WINDOWS_VOLUME_REJECT_ATTRS: u32 = 0x400 | 0x40 | 0x1000;
+
+/// Whether `path` with these file attributes may be a Windows
+/// volume root: exactly a drive root (`<drive>:\`, nothing
+/// below it) with none of [`WINDOWS_VOLUME_REJECT_ATTRS`] set.
+/// Pure, so the mask is tested on every runner.
+#[cfg(any(windows, test))]
+fn windows_volume_path_ok(path: &Path, attributes: u32) -> bool {
+    if attributes & WINDOWS_VOLUME_REJECT_ATTRS != 0 {
+        return false;
+    }
+    let text = path.to_string_lossy();
+    let bytes = text.as_bytes();
+    bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
 /// Validate a volume before replacing the scan with it (upstream
 /// `windows_readable` / `windows_location`): the drive root must
 /// still be a directory this process can list — a disconnected or
@@ -333,10 +391,13 @@ pub fn validate_mount(volume: &Volume) -> Result<PathBuf, String> {
     let _ = volume.id;
     // A reparse point (junction/symlink) is not a volume root
     // upstream would scan; `windows_readable` refuses it too.
-    let reparse = std::fs::symlink_metadata(&volume.path)
-        .map(|meta| meta.file_attributes() & 0x400 != 0)
-        .unwrap_or(true);
-    if !reparse && volume.path.is_dir() && std::fs::read_dir(&volume.path).is_ok() {
+    // The symlink check is belt and braces beside the attribute
+    // mask: either signal refusing is enough.
+    let acceptable = std::fs::symlink_metadata(&volume.path).is_ok_and(|meta| {
+        !meta.file_type().is_symlink()
+            && windows_volume_path_ok(&volume.path, meta.file_attributes())
+    });
+    if acceptable && volume.path.is_dir() && std::fs::read_dir(&volume.path).is_ok() {
         Ok(volume.path.clone())
     } else {
         Err("The selected folder is not available or cannot be read.".to_string())
@@ -350,7 +411,7 @@ pub fn validate_mount(volume: &Volume) -> Result<PathBuf, String> {
 #[cfg(not(any(target_os = "linux", windows)))]
 pub fn validate_mount(volume: &Volume) -> Result<PathBuf, String> {
     let _ = volume.id;
-    if volume.path.is_dir() {
+    if volume.path.is_dir() && std::fs::read_dir(&volume.path).is_ok() {
         Ok(volume.path.clone())
     } else {
         Err("The selected folder is not available or cannot be read.".to_string())
@@ -546,6 +607,51 @@ mod tests {
             space.total
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mac_volumes_skip_hidden_and_dedupe_symlink_to_root() {
+        let dir = temp_dir("mac-volumes");
+        for name in ["Data", "USB", ".hidden"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        std::fs::write(dir.join("a-file"), b"x").unwrap();
+        let entries = vec![
+            dir.join("Macintosh HD"),
+            dir.join(".hidden"),
+            dir.join("USB"),
+            dir.join("Data"),
+            dir.join("a-file"),
+            dir.join("DataAlias"),
+        ];
+        // "Macintosh HD" canonicalizes to the root already
+        // listed; "DataAlias" to Data.
+        let canonical = |path: &Path| match path.file_name().and_then(|n| n.to_str()) {
+            Some("Macintosh HD") => Some(PathBuf::from("/")),
+            Some("DataAlias") => Some(dir.join("Data")),
+            _ => Some(path.to_path_buf()),
+        };
+        // DataAlias must exist as a directory to be considered.
+        std::fs::create_dir_all(dir.join("DataAlias")).unwrap();
+        std::fs::create_dir_all(dir.join("Macintosh HD")).unwrap();
+        let volumes = mac_volume_paths(entries, canonical);
+        assert_eq!(volumes, vec![dir.join("Data"), dir.join("USB")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_volume_mask_rejects_reparse_device_offline_and_subdirs() {
+        assert!(windows_volume_path_ok(Path::new(r"C:\"), 0x10));
+        assert!(windows_volume_path_ok(Path::new("D:/"), 0));
+        // Reparse point, device, offline: each alone refuses.
+        assert!(!windows_volume_path_ok(Path::new(r"C:\"), 0x400));
+        assert!(!windows_volume_path_ok(Path::new(r"C:\"), 0x40));
+        assert!(!windows_volume_path_ok(Path::new(r"C:\"), 0x1000));
+        // Only an exact drive root is a volume.
+        assert!(!windows_volume_path_ok(Path::new(r"C:\Users"), 0));
+        assert!(!windows_volume_path_ok(Path::new(r"C:"), 0));
+        assert!(!windows_volume_path_ok(Path::new(r"\\server\share"), 0));
+        assert!(!windows_volume_path_ok(Path::new("/"), 0));
     }
 
     #[test]

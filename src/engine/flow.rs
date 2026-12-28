@@ -273,11 +273,20 @@ pub const SPREAD_SECONDS: f64 = 0.82;
 
 /// The 3D spread: `0.0` flat, `1.0` fully spread, moving
 /// linearly in time and eased when read (upstream `Flow.spread`
-/// / `Flow.ease`).
+/// / `Flow.ease`), with the flow clock and replay flag
+/// (upstream `Flow.clock` / `Flow.replay` / `Flow.paused`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SpreadMotion {
     pub spread: f64,
     pub open: bool,
+    /// Seconds on the flow clock; advances unless `paused`,
+    /// resets when a replay reopens. Painters read it (mod 8)
+    /// for stream/drop phases.
+    pub clock: f64,
+    pub paused: bool,
+    /// Fold shut, then reopen from a zero clock (upstream
+    /// replay): set while closed or closing.
+    pub replay: bool,
 }
 
 impl SpreadMotion {
@@ -286,16 +295,40 @@ impl SpreadMotion {
         smoothstep(self.spread)
     }
 
-    /// Move by `dt` seconds toward open or closed. Returns
-    /// whether the spread is still changing.
+    /// Move by `dt` seconds (upstream `App.step_flow`).
+    /// Returns whether the frame loop must keep going, which
+    /// is not quite "spread changed":
+    /// - closed, flat and not replaying: `false`, clock held;
+    /// - opening: the clock runs unless paused (pausing does
+    ///   not stop the spread itself), and the return is
+    ///   `!paused || spread < 1.0` — an open, unpaused flow
+    ///   keeps the loop alive for the stream animation;
+    /// - closing: always `true` for that frame, including the
+    ///   frame that reaches 0; reaching 0 either reopens for
+    ///   replay with the clock reset, or settles closed (the
+    ///   caller drops its layers/files then, upstream).
     pub fn advance(&mut self, dt: f64) -> bool {
-        let delta = clamp_dt(dt) / SPREAD_SECONDS;
+        if !self.open && self.spread <= 0.0 && !self.replay {
+            return false;
+        }
+        let dt = clamp_dt(dt);
+        if !self.paused {
+            self.clock += dt;
+        }
+        let delta = dt / SPREAD_SECONDS;
         if self.open {
             self.spread = (self.spread + delta).min(1.0);
-            self.spread < 1.0
+            !self.paused || self.spread < 1.0
         } else {
             self.spread = (self.spread - delta).max(0.0);
-            self.spread > 0.0
+            if self.spread == 0.0 {
+                if self.replay {
+                    self.replay = false;
+                    self.open = true;
+                    self.clock = 0.0;
+                }
+            }
+            true
         }
     }
 }
@@ -432,6 +465,7 @@ mod tests {
         let mut spread = SpreadMotion {
             spread: 0.0,
             open: true,
+            ..SpreadMotion::default()
         };
         // Half the time: half spread, ease is the midpoint.
         for _ in 0..41 {
@@ -439,18 +473,43 @@ mod tests {
         }
         assert!((spread.spread - 0.5).abs() < 0.02, "{}", spread.spread);
         assert!((spread.ease() - 0.5).abs() < 0.03);
+        // Open and unpaused keeps the loop alive (the stream
+        // animates); pausing lets it rest once spread is 1.
         let mut frames = 0;
-        while spread.advance(FRAME) {
+        while spread.spread < 1.0 {
+            assert!(spread.advance(FRAME));
             frames += 1;
             assert!(frames < 120, "spread never finished");
         }
+        assert!(spread.advance(FRAME), "open flow stays alive");
+        assert!(spread.clock > 0.0);
+        spread.paused = true;
+        assert!(!spread.advance(FRAME), "paused at full spread rests");
+        let held = spread.clock;
+        spread.advance(FRAME);
+        assert_eq!(spread.clock, held, "paused clock holds");
+        spread.paused = false;
         assert_eq!(spread.spread, 1.0);
         assert_eq!(spread.ease(), 1.0);
         // Folding back down takes the same time.
         spread.open = false;
         assert!(spread.advance(FRAME));
-        while spread.advance(FRAME) {}
+        while spread.spread > 0.0 {
+            // Closing reports true even on the frame it lands.
+            assert!(spread.advance(FRAME));
+        }
         assert_eq!(spread.spread, 0.0);
         assert_eq!(spread.ease(), 0.0);
+        // Settled closed: no work, clock held.
+        let held = spread.clock;
+        assert!(!spread.advance(FRAME));
+        assert_eq!(spread.clock, held);
+        // Replay: fold to zero reopens with a reset clock.
+        spread.spread = 0.01;
+        spread.replay = true;
+        assert!(spread.advance(0.05));
+        assert!(spread.open && !spread.replay);
+        assert_eq!(spread.clock, 0.0);
+        assert_eq!(spread.spread, 0.0);
     }
 }

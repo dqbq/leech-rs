@@ -8,10 +8,16 @@
 //! "Review for removal". [`review_tree_online`] adds the GitHub leg
 //! (`online = true`) through the `gh` CLI.
 //!
-//! Review is read-only: git runs with no shell, lazy fetch disabled, an
-//! empty allowed-protocol list, optional locks off, fsmonitor off, hooks
-//! pointed at `/dev/null`, and a 6 second timeout. The online leg never
-//! fetches either; it only asks `gh` (10 second timeout, no shell) about
+//! Review is read-only: git runs with no shell, every inherited `GIT_*`
+//! environment variable scrubbed (so a hostile or stray `GIT_DIR` /
+//! `GIT_CONFIG_COUNT` in the launching environment cannot redirect the
+//! review at another repository or inject config), lazy fetch disabled,
+//! an empty allowed-protocol list, optional locks off, fsmonitor off,
+//! hooks, pager, external diff, credential helper, alternate-refs,
+//! gc and maintenance all neutralised with `-c` overrides, output
+//! capped, and a 6 second timeout after which the whole process group
+//! is killed. The online leg never fetches either; it only asks `gh`
+//! (10 second timeout, no shell) about
 //! the exact HEAD commit. Nothing here pushes or deletes.
 
 use std::fs;
@@ -27,6 +33,172 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long one `gh` invocation may run before it is killed (upstream
 /// `std.sys.timeout(cmd, 10_000_000_000)` in `github_at`).
 const GH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Largest stdout/stderr accepted from one git/`gh` invocation (the
+/// same 2 MiB cap the update fetch uses). A worktree whose status
+/// output exceeds this is reported with unknown local state — the
+/// fail-safe direction — instead of being buffered without bound.
+pub(crate) const MAX_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Environment variables always removed from child processes, whether
+/// or not they are present in our own environment, on top of the
+/// prefix scrub in [`scrub_env_prefixes`]. Naming them explicitly
+/// makes the scrub auditable (and testable through
+/// `Command::get_envs`); the prefix scrub additionally removes
+/// numbered families such as `GIT_CONFIG_KEY_0` / `GIT_CONFIG_VALUE_0`
+/// and anything a future git adds under `GIT_`.
+pub(crate) const GIT_ENV_SCRUB: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_PREFIX",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_ATTR_SOURCE",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "GIT_PROXY_COMMAND",
+    "GIT_TEMPLATE_DIR",
+    "GIT_EXEC_PATH",
+];
+
+/// Remove every inherited environment variable whose name starts with
+/// one of `prefixes`, plus every name in `explicit`, from `cmd`'s
+/// child environment. The child otherwise inherits our environment
+/// (HOME, PATH, …) unchanged.
+pub(crate) fn scrub_env_prefixes(cmd: &mut Command, prefixes: &[&str], explicit: &[&str]) {
+    for (key, _) in std::env::vars_os() {
+        let key = key.to_string_lossy();
+        if prefixes.iter().any(|prefix| key.starts_with(prefix)) {
+            cmd.env_remove(key.as_ref());
+        }
+    }
+    for key in explicit {
+        cmd.env_remove(key);
+    }
+}
+
+/// Scrub all `GIT_*` variables from `cmd` (see [`GIT_ENV_SCRUB`]).
+pub(crate) fn scrub_git_env(cmd: &mut Command) {
+    scrub_env_prefixes(cmd, &["GIT_"], GIT_ENV_SCRUB);
+}
+
+/// Resolve a tool to an absolute path where one is known: the first
+/// existing candidate wins; otherwise the bare name is returned and
+/// the OS searches `PATH`. That fallback is deliberate and documented:
+/// on Linux `git`/`gh`/`curl` legitimately live in several prefixes,
+/// and refusing to run without `/usr/bin/<tool>` would break those
+/// installs — but a known absolute path is always preferred over
+/// whatever a hostile working directory or `PATH` entry planted.
+pub(crate) fn absolute_tool(name: &str, candidates: &[&str]) -> String {
+    for candidate in candidates {
+        if Path::new(candidate).is_file() {
+            return (*candidate).to_owned();
+        }
+    }
+    name.to_owned()
+}
+
+/// Put the child in its own process group (Unix `setsid`) so a
+/// timeout can kill the whole tree — git/`gh`/`curl`/`brew` helpers
+/// included — instead of only the direct child, whose grandchildren
+/// could otherwise keep the output pipes (and the review) hanging.
+///
+/// No-op on non-Unix: Windows children are killed directly and the
+/// bounded reader collection in [`collect_capped`] still caps how
+/// long a pipe-holding grandchild can stall us.
+pub(crate) fn prepare_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `pre_exec` runs in the forked child before exec.
+        // The closure captures nothing, allocates nothing, and calls
+        // only `setsid`, which is async-signal-safe. A `setsid`
+        // failure is ignored on purpose: the child then stays in our
+        // group, `kill_process_group`'s group kill simply finds no
+        // such group, and its direct `child.kill()` still applies —
+        // degrading to the old behaviour instead of failing the spawn.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Kill `child` and, on Unix, its whole process group (see
+/// [`prepare_process_group`]), then reap it.
+pub(crate) fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 1 && pid <= i32::MAX as u32 {
+            // SAFETY: `kill` with a negative pid signals the process
+            // group whose id is `pid` — the group `setsid` created
+            // for this child. If no such group exists it fails with
+            // ESRCH and the direct kill below still applies.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Drain a pipe on its own thread, capped at `cap + 1` bytes (the
+/// extra byte lets the caller distinguish "exactly at cap" from
+/// "over cap"), delivering the bytes over a channel so collection
+/// can be time-bounded instead of an unbounded `join`.
+pub(crate) fn spawn_capped_reader<R: Read + Send + 'static>(
+    pipe: R,
+    cap: u64,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.take(cap + 1).read_to_end(&mut buf);
+        let _ = sender.send(buf);
+    });
+    receiver
+}
+
+/// Collect one capped reader's bytes, waiting at most `timeout`.
+/// `None` when the pipe is still held open after the timeout (a
+/// grandchild outlived the child) — the detached reader thread ends
+/// whenever the pipe finally closes.
+pub(crate) fn collect_capped(
+    receiver: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    match receiver {
+        Some(receiver) => receiver.recv_timeout(timeout).ok(),
+        None => Some(Vec::new()),
+    }
+}
 
 /// Parse the contents of a `.git` *file* and return the linked worktree's
 /// gitdir, or `None` if it is not one.
@@ -131,45 +303,62 @@ pub trait GitRunner {
     }
 }
 
-/// The production [`GitRunner`]: the system git, invoked exactly as
-/// upstream `git_command` does.
+/// The production [`GitRunner`]: the system git, hardened so neither
+/// the launching environment nor repository/global config can turn a
+/// read-only review into something else.
 ///
-/// On Unix git runs through `env` so `GIT_NO_LAZY_FETCH=1` and
-/// `GIT_ALLOW_PROTOCOL=` (empty: no transport protocols at all) are set
-/// without a shell; git older than 2.45, including Apple Git, rejects the
-/// `--no-lazy-fetch` flag and may ignore the variable, hence the env
-/// route. macOS uses `/usr/bin/git` via `/usr/bin/env`, Linux uses plain
-/// `git` via `env`. Windows uses the fixed Git for Windows path with
-/// `--no-lazy-fetch`, as upstream. Every invocation then gets
-/// `--no-optional-locks -c core.fsmonitor=false
-/// -c core.hooksPath=/dev/null -C <path>` before the caller's args.
+/// - Every inherited `GIT_*` variable is scrubbed ([`scrub_git_env`]),
+///   then `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=` (empty: no
+///   transport protocols at all), `GIT_TERMINAL_PROMPT=0` and
+///   `GIT_PAGER=cat` are set explicitly — on Windows too, not only
+///   Unix. The env route (rather than only `--no-lazy-fetch`) is
+///   kept because git older than 2.45, including Apple Git, rejects
+///   that flag and may ignore the variable; Windows keeps the flag
+///   as well.
+/// - `-c` overrides neutralise config-driven command execution and
+///   background work: `core.fsmonitor=false`,
+///   `core.hooksPath=/dev/null`, `core.alternateRefsCommand=`,
+///   `core.pager=cat`, `diff.external=`, `credential.helper=`,
+///   `gc.auto=0`, `maintenance.auto=false`, plus
+///   `--no-optional-locks`.
+/// - The binary is an absolute path where one is known
+///   (`/usr/bin/git` on macOS/Linux, the fixed Git for Windows
+///   path); see [`absolute_tool`] for the documented `PATH`
+///   fallback.
 pub struct SystemGit;
 
 fn git_command(path: &Path, args: &[&str]) -> Command {
-    let mut cmd;
     #[cfg(windows)]
-    {
-        cmd = Command::new("C:\\Program Files\\Git\\cmd\\git.exe");
+    let mut cmd = {
+        let mut cmd = Command::new("C:\\Program Files\\Git\\cmd\\git.exe");
         cmd.arg("--no-lazy-fetch");
-    }
+        cmd
+    };
     #[cfg(not(windows))]
-    {
-        let (env_bin, git_bin) = if cfg!(target_os = "macos") {
-            ("/usr/bin/env", "/usr/bin/git")
-        } else if cfg!(target_os = "linux") {
-            ("env", "git")
-        } else {
-            ("/usr/bin/env", "git")
-        };
-        cmd = Command::new(env_bin);
-        cmd.args(["GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", git_bin]);
-    }
+    let mut cmd = Command::new(absolute_tool("git", &["/usr/bin/git"]));
+    scrub_git_env(&mut cmd);
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat");
     cmd.args([
         "--no-optional-locks",
         "-c",
         "core.fsmonitor=false",
         "-c",
         "core.hooksPath=/dev/null",
+        "-c",
+        "core.alternateRefsCommand=",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "diff.external=",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
         "-C",
     ]);
     cmd.arg(path);
@@ -177,41 +366,51 @@ fn git_command(path: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-/// Drain a pipe on its own thread so a chatty git cannot deadlock against
-/// a full pipe buffer while we poll for exit.
-fn spawn_reader<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = pipe.read_to_end(&mut buf);
-        buf
-    })
-}
-
 /// Run one command with no shell and a hard timeout, returning
 /// `(stdout, stderr)` untrimmed on a zero exit. `None` on any failure:
-/// spawn error, non-zero exit, or timeout (the child is killed and
-/// reaped). Shared by [`SystemGit`] and [`SystemGh`]; upstream's
-/// `run_output` / `output` pair.
+/// spawn error, non-zero exit, output over [`MAX_OUTPUT_BYTES`], a
+/// pipe still held open after the child exited, or timeout (the
+/// child's whole process group is killed and reaped). Shared by
+/// [`SystemGit`] and [`SystemGh`]; upstream's `run_output` / `output`
+/// pair, with bounded output and bounded collection added.
 fn run_command(mut cmd: Command, timeout: Duration) -> Option<(String, String)> {
+    prepare_process_group(&mut cmd);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    let stdout_thread = child.stdout.take().map(spawn_reader);
-    let stderr_thread = child.stderr.take().map(spawn_reader);
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_capped_reader(pipe, MAX_OUTPUT_BYTES));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|pipe| spawn_capped_reader(pipe, MAX_OUTPUT_BYTES));
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stdout = stdout_thread
-                    .map(|t| t.join().unwrap_or_default())
-                    .unwrap_or_default();
-                let stderr = stderr_thread
-                    .map(|t| t.join().unwrap_or_default())
-                    .unwrap_or_default();
-                if !status.success() {
+                // Bounded join: a grandchild holding a pipe open must
+                // not stretch collection past a short grace period.
+                // On expiry, kill the group and fail — never a hang,
+                // and never a partial answer presented as complete.
+                let grace = Duration::from_millis(500);
+                let stdout = collect_capped(stdout_rx, grace);
+                let stderr = collect_capped(stderr_rx, grace);
+                let (stdout, stderr) = match (stdout, stderr) {
+                    (Some(stdout), Some(stderr)) => (stdout, stderr),
+                    _ => {
+                        kill_process_group(&mut child);
+                        return None;
+                    }
+                };
+                if !status.success()
+                    || stdout.len() as u64 > MAX_OUTPUT_BYTES
+                    || stderr.len() as u64 > MAX_OUTPUT_BYTES
+                {
                     return None;
                 }
                 return Some((
@@ -221,19 +420,16 @@ fn run_command(mut cmd: Command, timeout: Duration) -> Option<(String, String)> 
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    // Timed out: kill and reap, but do not join the
-                    // reader threads — a grandchild holding the pipe
-                    // open must not stretch the timeout. The detached
-                    // threads end when the pipe closes.
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    // Timed out: kill the whole process group and
+                    // reap. Reader threads are detached; the group
+                    // kill closes their pipes.
+                    kill_process_group(&mut child);
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_group(&mut child);
                 return None;
             }
         }
@@ -259,22 +455,39 @@ pub trait GhRunner {
     fn gh(&self, args: &[&str]) -> Option<String>;
 }
 
-/// The production [`GhRunner`]: the system `gh`, or the fixed GitHub CLI
-/// install path on Windows, as upstream `github_at`. No shell, 10 second
-/// timeout, killed on timeout; the caller supplies the full argv
-/// (`api --hostname github.com repos/<slug>/commits/<head>/<endpoint>
-/// --jq <query>`), so the hostname is pinned by the caller, not by
-/// whatever host `gh` might default to.
+/// The production [`GhRunner`]: the system `gh` at an absolute path
+/// where one is known (`/usr/bin/gh`, Homebrew prefixes; documented
+/// `PATH` fallback via [`absolute_tool`]), or the fixed GitHub CLI
+/// install path on Windows, as upstream `github_at`. No shell, 10
+/// second timeout, process group killed on timeout; the caller
+/// supplies the full argv (`api --hostname github.com
+/// repos/<slug>/commits/<head>/<endpoint> --jq <query>`), so the
+/// hostname is pinned by the caller, not by whatever host `gh` might
+/// default to. Inherited `GIT_*` variables are scrubbed (`gh` may
+/// shell out to git) and `GH_HOST` is removed so it cannot compete
+/// with the pinned `--hostname`; prompts and the update notifier are
+/// disabled so an unauthenticated `gh` fails fast.
 pub struct SystemGh;
+
+fn gh_command(args: &[&str]) -> Command {
+    #[cfg(windows)]
+    let mut cmd = Command::new("C:\\Program Files\\GitHub CLI\\gh.exe");
+    #[cfg(not(windows))]
+    let mut cmd = Command::new(absolute_tool(
+        "gh",
+        &["/usr/bin/gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"],
+    ));
+    scrub_git_env(&mut cmd);
+    cmd.env_remove("GH_HOST")
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1");
+    cmd.args(args);
+    cmd
+}
 
 impl GhRunner for SystemGh {
     fn gh(&self, args: &[&str]) -> Option<String> {
-        #[cfg(windows)]
-        let mut cmd = Command::new("C:\\Program Files\\GitHub CLI\\gh.exe");
-        #[cfg(not(windows))]
-        let mut cmd = Command::new("gh");
-        cmd.args(args);
-        run_command(cmd, GH_TIMEOUT).map(|(stdout, _)| stdout.trim().to_owned())
+        run_command(gh_command(args), GH_TIMEOUT).map(|(stdout, _)| stdout.trim().to_owned())
     }
 }
 
@@ -324,9 +537,23 @@ fn has_remote(remotes: &str, name: &str) -> bool {
     remotes.lines().any(|line| line.trim() == name)
 }
 
+/// Whether `head` is a full object id as `git rev-parse` prints one:
+/// 40 (SHA-1) to 64 (SHA-256) lowercase hex digits, nothing else. A
+/// short, uppercase, or non-hex "HEAD" means the runner's answer
+/// cannot be trusted as a commit id, so the review keeps its
+/// all-default "Keep" verdict and the value is never interpolated
+/// into a `gh api` path.
+pub fn valid_head_hex(head: &str) -> bool {
+    (40..=64).contains(&head.len())
+        && head
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Ask GitHub about one commit: upstream `github_at`. The endpoint path
-/// is built only from the validated `slug`, the resolved `head`, and a
-/// fixed endpoint name; `--hostname github.com` pins the host.
+/// is built only from the validated `slug`, the validated `head`
+/// ([`valid_head_hex`]), and a fixed endpoint name;
+/// `--hostname github.com` pins the host.
 fn github_at(
     gh: &dyn GhRunner,
     slug: &str,
@@ -334,6 +561,9 @@ fn github_at(
     endpoint: &str,
     query: &str,
 ) -> Option<String> {
+    if !valid_head_hex(head) {
+        return None;
+    }
     let path = format!("repos/{slug}/commits/{head}/{endpoint}");
     gh.gh(&["api", "--hostname", "github.com", &path, "--jq", query])
 }
@@ -430,7 +660,12 @@ pub fn review_tree(path: &Path, runner: &dyn GitRunner) -> Review {
 /// open PR ("Keep · PR in progress"), commits ahead of upstream, branch
 /// unknown, and finally a merged PR whose HEAD still resolves to the
 /// exact commit that was checked (`git rev-parse HEAD` re-verified) —
-/// "Review for removal · merged". Every other outcome keeps a "Keep"
+/// "Review for removal · merged". Before that merged verdict is
+/// reached, branch, markers and status are re-sampled after the
+/// online leg: the `gh` round-trip takes seconds, and a worktree that
+/// was locked, started a merge, or gained local changes meanwhile
+/// must not be cleared on the stale pre-check sample. Every other
+/// outcome keeps a "Keep"
 /// verdict; in particular a merged PR with a moved HEAD, a closed PR,
 /// or any GitHub failure never clears a worktree for removal.
 pub fn review_tree_online(path: &Path, runner: &dyn GitRunner, gh: &dyn GhRunner) -> Review {
@@ -446,24 +681,17 @@ fn is_worktree_gitdir(dir: &str) -> bool {
     dir.replace('\\', "/").contains("/worktrees/")
 }
 
-/// Shared body of [`review_tree`] and [`review_tree_online`];
-/// `gh = None` is upstream `online = false`.
-fn review_tree_inner(path: &Path, runner: &dyn GitRunner, gh: Option<&dyn GhRunner>) -> Review {
-    let mut r = Review::default();
-    let Some(dir) = runner.git(path, &["rev-parse", "--absolute-git-dir"]) else {
-        return r;
-    };
-    let gitdir = Path::new(&dir);
-    if !is_worktree_gitdir(&dir) || !gitdir.join("commondir").exists() {
-        return r;
-    }
-    let Some(head) = runner.git(path, &["rev-parse", "--verify", "HEAD"]) else {
-        return r;
-    };
-    if head.is_empty() {
-        return r;
-    }
-
+/// Sample the local half of the review — current branch, gitdir
+/// markers, porcelain status — into `r`, returning
+/// `(branch_known, detached, locked, in_progress)`. `r.local` is
+/// reset to unknown first, so a re-sample whose status now fails can
+/// never inherit a stale "Clean" from an earlier sample.
+fn sample_local(
+    path: &Path,
+    runner: &dyn GitRunner,
+    gitdir: &Path,
+    r: &mut Review,
+) -> (bool, bool, bool, bool) {
     let mut branch_known = false;
     let mut detached = false;
     if let Some(branch) = runner.git(path, &["branch", "--show-current"]) {
@@ -493,6 +721,7 @@ fn review_tree_inner(path: &Path, runner: &dyn GitRunner, gh: Option<&dyn GhRunn
         }
     }
 
+    r.local = "Local state unknown".to_owned();
     if let Some((stdout, stderr)) = runner.git_raw(
         path,
         &[
@@ -523,6 +752,29 @@ fn review_tree_inner(path: &Path, runner: &dyn GitRunner, gh: Option<&dyn GhRunn
             }
         }
     }
+    (branch_known, detached, locked, in_progress)
+}
+
+/// Shared body of [`review_tree`] and [`review_tree_online`];
+/// `gh = None` is upstream `online = false`.
+fn review_tree_inner(path: &Path, runner: &dyn GitRunner, gh: Option<&dyn GhRunner>) -> Review {
+    let mut r = Review::default();
+    let Some(dir) = runner.git(path, &["rev-parse", "--absolute-git-dir"]) else {
+        return r;
+    };
+    let gitdir = Path::new(&dir);
+    if !is_worktree_gitdir(&dir) || !gitdir.join("commondir").exists() {
+        return r;
+    }
+    let Some(head) = runner.git(path, &["rev-parse", "--verify", "HEAD"]) else {
+        return r;
+    };
+    if !valid_head_hex(&head) {
+        return r;
+    }
+
+    let (mut branch_known, mut detached, mut locked, mut in_progress) =
+        sample_local(path, runner, gitdir, &mut r);
 
     let upstream = runner
         .git(path, &["rev-parse", "--symbolic-full-name", "@{upstream}"])
@@ -576,6 +828,16 @@ fn review_tree_inner(path: &Path, runner: &dyn GitRunner, gh: Option<&dyn GhRunn
         }
     }
 
+    // The online leg takes seconds; a merged verdict must rest on
+    // the worktree as it is now, not as it was before `gh` ran.
+    // Re-sample branch/markers/status before the verdict ladder.
+    // (Only the merged rung can clear removal, so only it pays for
+    // the second sample; every other outcome already keeps.)
+    if gh.is_some() && r.pr.starts_with("Merged") {
+        (branch_known, detached, locked, in_progress) =
+            sample_local(path, runner, gitdir, &mut r);
+    }
+
     if locked {
         r.verdict = "Keep · locked worktree".to_owned();
     } else if in_progress {
@@ -621,6 +883,12 @@ mod tests {
     struct FakeGit {
         responses: HashMap<String, Option<String>>,
         raw_responses: HashMap<String, Option<(String, String)>>,
+        /// Per-argv queues of raw answers, consumed in order before
+        /// falling back to `raw_responses` (for re-sample tests where
+        /// the second status differs from the first).
+        raw_sequences: std::cell::RefCell<
+            HashMap<String, std::collections::VecDeque<Option<(String, String)>>>,
+        >,
         calls: std::cell::RefCell<Vec<String>>,
     }
 
@@ -636,6 +904,17 @@ mod tests {
                 out.map(|(stdout, stderr)| (stdout.to_owned(), stderr.to_owned())),
             );
         }
+
+        fn set_raw_sequence(&mut self, args: &str, outs: &[Option<(&str, &str)>]) {
+            self.raw_sequences.borrow_mut().insert(
+                args.to_owned(),
+                outs.iter()
+                    .map(|out| {
+                        out.map(|(stdout, stderr)| (stdout.to_owned(), stderr.to_owned()))
+                    })
+                    .collect(),
+            );
+        }
     }
 
     impl GitRunner for FakeGit {
@@ -646,6 +925,11 @@ mod tests {
 
         fn git_raw(&self, _path: &Path, args: &[&str]) -> Option<(String, String)> {
             self.calls.borrow_mut().push(args.join(" "));
+            if let Some(queue) = self.raw_sequences.borrow_mut().get_mut(&args.join(" "))
+                && let Some(next) = queue.pop_front()
+            {
+                return next;
+            }
             self.raw_responses.get(&args.join(" ")).cloned().flatten()
         }
     }
@@ -656,6 +940,9 @@ mod tests {
     struct FakeGh {
         responses: HashMap<String, Option<String>>,
         calls: std::cell::RefCell<Vec<String>>,
+        /// File created on the first `gh` call, simulating the
+        /// worktree changing while the online leg runs.
+        touch_on_call: Option<PathBuf>,
     }
 
     impl FakeGh {
@@ -667,13 +954,16 @@ mod tests {
 
     impl GhRunner for FakeGh {
         fn gh(&self, args: &[&str]) -> Option<String> {
+            if let Some(path) = &self.touch_on_call {
+                let _ = fs::write(path, "");
+            }
             self.calls.borrow_mut().push(args.join(" "));
             self.responses.get(&args.join(" ")).cloned().flatten()
         }
     }
 
-    const BRANCHES_ARGS: &str = "api --hostname github.com repos/octo/hello/commits/abc123/branches-where-head --jq .[].name";
-    const PULLS_ARGS: &str = "api --hostname github.com repos/octo/hello/commits/abc123/pulls --jq .[] | [.head.sha, (if .merged_at then \"merged\" else .state end), .number] | @tsv";
+    const BRANCHES_ARGS: &str = "api --hostname github.com repos/octo/hello/commits/abc123abc123abc123abc123abc123abc123abcd/branches-where-head --jq .[].name";
+    const PULLS_ARGS: &str = "api --hostname github.com repos/octo/hello/commits/abc123abc123abc123abc123abc123abc123abcd/pulls --jq .[] | [.head.sha, (if .merged_at then \"merged\" else .state end), .number] | @tsv";
 
     /// [`clean_fake`] plus a github.com `origin` and an unchanged HEAD,
     /// ready for the online leg. Tests mutate one answer at a time.
@@ -684,7 +974,7 @@ mod tests {
             "remote get-url origin",
             Some("https://github.com/octo/hello.git"),
         );
-        fake.set("rev-parse HEAD", Some("abc123"));
+        fake.set("rev-parse HEAD", Some("abc123abc123abc123abc123abc123abc123abcd"));
         fake
     }
 
@@ -704,7 +994,7 @@ mod tests {
             "rev-parse --absolute-git-dir",
             Some(&gitdir.to_string_lossy()),
         );
-        fake.set("rev-parse --verify HEAD", Some("abc123"));
+        fake.set("rev-parse --verify HEAD", Some("abc123abc123abc123abc123abc123abc123abcd"));
         fake.set("branch --show-current", Some("feature"));
         fake.set_raw(STATUS_ARGS, Some(("", "")));
         fake.set(
@@ -940,7 +1230,7 @@ mod tests {
         assert_eq!(r.verdict, "Keep · locked worktree");
         fs::remove_file(gitdir.join("locked")).unwrap();
 
-        fs::write(gitdir.join("MERGE_HEAD"), "abc123\n").unwrap();
+        fs::write(gitdir.join("MERGE_HEAD"), "abc123abc123abc123abc123abc123abc123abcd\n").unwrap();
         let fake = clean_fake(&gitdir);
         let r = review_tree(&root.join("wt"), &fake);
         assert_eq!(r.verdict, "Keep · Git operation in progress");
@@ -967,13 +1257,13 @@ mod tests {
 
         let mut fake = clean_fake(&gitdir);
         fake.set("rev-parse --symbolic-full-name @{upstream}", None);
-        fake.set("branch -r --contains abc123", Some("origin/feature"));
+        fake.set("branch -r --contains abc123abc123abc123abc123abc123abc123abcd", Some("origin/feature"));
         let r = review_tree(&root.join("wt"), &fake);
         assert_eq!(r.remote, "On a remote branch · cached");
 
         let mut fake = clean_fake(&gitdir);
         fake.set("rev-parse --symbolic-full-name @{upstream}", None);
-        fake.set("branch -r --contains abc123", Some(""));
+        fake.set("branch -r --contains abc123abc123abc123abc123abc123abc123abcd", Some(""));
         let r = review_tree(&root.join("wt"), &fake);
         assert_eq!(r.remote, "No cached remote contains HEAD");
 
@@ -1067,42 +1357,42 @@ mod tests {
     #[test]
     fn pr_status_precedence_and_exact_head() {
         // No rows at all vs rows with no exact-head match.
-        assert_eq!(pr_status("", "abc123"), "No PR for this commit");
-        assert_eq!(pr_status("def456\tmerged\t7", "abc123"), "No exact PR head");
+        assert_eq!(pr_status("", "abc123abc123abc123abc123abc123abc123abcd"), "No PR for this commit");
+        assert_eq!(pr_status("def456def456def456def456def456def456def4\tmerged\t7", "abc123abc123abc123abc123abc123abc123abcd"), "No exact PR head");
         // Malformed rows are skipped, not matched.
-        assert_eq!(pr_status("abc123 merged 7", "abc123"), "No exact PR head");
-        assert_eq!(pr_status("abc123\tmerged", "abc123"), "No exact PR head");
+        assert_eq!(pr_status("abc123abc123abc123abc123abc123abc123abcd merged 7", "abc123abc123abc123abc123abc123abc123abcd"), "No exact PR head");
+        assert_eq!(pr_status("abc123abc123abc123abc123abc123abc123abcd\tmerged", "abc123abc123abc123abc123abc123abc123abcd"), "No exact PR head");
         assert_eq!(
-            pr_status("abc123\tmerged\t7\textra", "abc123"),
+            pr_status("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7\textra", "abc123abc123abc123abc123abc123abc123abcd"),
             "No exact PR head"
         );
         // An unrecognized state is not evidence either way.
-        assert_eq!(pr_status("abc123\tdraft\t7", "abc123"), "No exact PR head");
+        assert_eq!(pr_status("abc123abc123abc123abc123abc123abc123abcd\tdraft\t7", "abc123abc123abc123abc123abc123abc123abcd"), "No exact PR head");
         // Closed alone, merged alone.
-        assert_eq!(pr_status("abc123\tclosed\t7", "abc123"), "Closed PR #7");
-        assert_eq!(pr_status("abc123\tmerged\t7", "abc123"), "Merged PR #7");
+        assert_eq!(pr_status("abc123abc123abc123abc123abc123abc123abcd\tclosed\t7", "abc123abc123abc123abc123abc123abc123abcd"), "Closed PR #7");
+        assert_eq!(pr_status("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7", "abc123abc123abc123abc123abc123abc123abcd"), "Merged PR #7");
         // Merged outranks closed in either order.
         assert_eq!(
-            pr_status("abc123\tclosed\t8\nabc123\tmerged\t7", "abc123"),
+            pr_status("abc123abc123abc123abc123abc123abc123abcd\tclosed\t8\nabc123abc123abc123abc123abc123abc123abcd\tmerged\t7", "abc123abc123abc123abc123abc123abc123abcd"),
             "Merged PR #7"
         );
         assert_eq!(
-            pr_status("abc123\tmerged\t7\nabc123\tclosed\t8", "abc123"),
+            pr_status("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7\nabc123abc123abc123abc123abc123abc123abcd\tclosed\t8", "abc123abc123abc123abc123abc123abc123abcd"),
             "Merged PR #7"
         );
         // Open wins immediately, even after a merged row, and a later
         // merged row never replaces it.
         assert_eq!(
-            pr_status("abc123\tmerged\t7\nabc123\topen\t9", "abc123"),
+            pr_status("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7\nabc123abc123abc123abc123abc123abc123abcd\topen\t9", "abc123abc123abc123abc123abc123abc123abcd"),
             "Open PR #9"
         );
         assert_eq!(
-            pr_status("abc123\topen\t9\nabc123\tmerged\t7", "abc123"),
+            pr_status("abc123abc123abc123abc123abc123abc123abcd\topen\t9\nabc123abc123abc123abc123abc123abc123abcd\tmerged\t7", "abc123abc123abc123abc123abc123abc123abcd"),
             "Open PR #9"
         );
         // A non-exact open PR does not block an exact merged one.
         assert_eq!(
-            pr_status("def456\topen\t9\nabc123\tmerged\t7", "abc123"),
+            pr_status("def456def456def456def456def456def456def4\topen\t9\nabc123abc123abc123abc123abc123abc123abcd\tmerged\t7", "abc123abc123abc123abc123abc123abc123abcd"),
             "Merged PR #7"
         );
     }
@@ -1114,7 +1404,7 @@ mod tests {
         let fake = clean_online_fake(&gitdir);
         let mut gh = FakeGh::default();
         gh.set(BRANCHES_ARGS, Some(""));
-        gh.set(PULLS_ARGS, Some("abc123\tmerged\t7"));
+        gh.set(PULLS_ARGS, Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"));
         let r = review_tree_online(&root.join("wt"), &fake, &gh);
         assert_eq!(r.pr, "Merged PR #7");
         // No branch tip: the cached remote text stands.
@@ -1135,7 +1425,7 @@ mod tests {
         fake.set("rev-list --count @{upstream}..HEAD", Some("3"));
         let mut gh = FakeGh::default();
         gh.set(BRANCHES_ARGS, Some(""));
-        gh.set(PULLS_ARGS, Some("abc123\topen\t9"));
+        gh.set(PULLS_ARGS, Some("abc123abc123abc123abc123abc123abc123abcd\topen\t9"));
         let r = review_tree_online(&root.join("wt"), &fake, &gh);
         assert_eq!(r.pr, "Open PR #9");
         assert_eq!(r.remote, "3 ahead of upstream · cached");
@@ -1178,7 +1468,7 @@ mod tests {
         // The branch-tip query failing does not block the PR check:
         // a deleted remote branch does not disprove a merge.
         let mut gh = FakeGh::default();
-        gh.set(PULLS_ARGS, Some("abc123\tmerged\t7"));
+        gh.set(PULLS_ARGS, Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"));
         let r = review_tree_online(&root.join("wt"), &fake, &gh);
         assert_eq!(r.pr, "Merged PR #7");
         assert_eq!(r.verdict, "Review for removal · merged");
@@ -1230,10 +1520,10 @@ mod tests {
         let root = fixture("online-head-moved");
         let gitdir = make_gitdir(&root);
         let mut fake = clean_online_fake(&gitdir);
-        fake.set("rev-parse HEAD", Some("def456"));
+        fake.set("rev-parse HEAD", Some("def456def456def456def456def456def456def4"));
         let mut gh = FakeGh::default();
         gh.set(BRANCHES_ARGS, Some(""));
-        gh.set(PULLS_ARGS, Some("abc123\tmerged\t7"));
+        gh.set(PULLS_ARGS, Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"));
         let r = review_tree_online(&root.join("wt"), &fake, &gh);
         assert_eq!(r.pr, "Merged PR #7");
         // The merge evidence is for a commit HEAD no longer points at.
@@ -1249,12 +1539,172 @@ mod tests {
         fake.set_raw(STATUS_ARGS, Some((" M src.rs\n", "")));
         let mut gh = FakeGh::default();
         gh.set(BRANCHES_ARGS, Some(""));
-        gh.set(PULLS_ARGS, Some("abc123\tmerged\t7"));
+        gh.set(PULLS_ARGS, Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"));
         let r = review_tree_online(&root.join("wt"), &fake, &gh);
         assert_eq!(r.pr, "Merged PR #7");
         assert_eq!(r.verdict, "Keep · inspect local files");
-        // Local rungs decide first: HEAD is not re-verified.
+        // Local rungs decide first: HEAD is not re-verified, even
+        // though status was re-sampled after the online leg.
         assert!(!fake.calls.borrow().iter().any(|c| c == "rev-parse HEAD"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn valid_head_hex_bounds() {
+        assert!(valid_head_hex(&"a".repeat(40)));
+        assert!(valid_head_hex(&"0123456789abcdef".repeat(4))); // 64, SHA-256
+        assert!(valid_head_hex(&"f".repeat(41)));
+        for bad in [
+            "",
+            "abc123",
+            &"a".repeat(39),
+            &"a".repeat(65),
+            &"A".repeat(40), // uppercase: not as git prints it
+            &"g".repeat(40),
+            &format!("{} ", "a".repeat(39)),
+            &format!("{}/../x", "a".repeat(35)),
+        ] {
+            assert!(!valid_head_hex(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn review_rejects_non_hex_head_without_calling_gh() {
+        let root = fixture("bad-head");
+        let gitdir = make_gitdir(&root);
+        for head in ["abc123", &"A".repeat(40), &"z".repeat(40), &"a".repeat(65)] {
+            let mut fake = clean_online_fake(&gitdir);
+            fake.set("rev-parse --verify HEAD", Some(head));
+            let gh = FakeGh::default();
+            assert_eq!(
+                review_tree_online(&root.join("wt"), &fake, &gh),
+                Review::default(),
+                "head {head:?}"
+            );
+            assert!(gh.calls.borrow().is_empty());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_command_scrubs_env_and_neutralises_config() {
+        let cmd = git_command(Path::new("/wt"), &["status"]);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        for pair in [
+            ["-c", "core.fsmonitor=false"],
+            ["-c", "core.hooksPath=/dev/null"],
+            ["-c", "core.alternateRefsCommand="],
+            ["-c", "core.pager=cat"],
+            ["-c", "diff.external="],
+            ["-c", "credential.helper="],
+            ["-c", "gc.auto=0"],
+            ["-c", "maintenance.auto=false"],
+        ] {
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == pair[0] && w[1] == pair[1]),
+                "missing {pair:?} in {args:?}"
+            );
+        }
+        assert!(args.contains(&"--no-optional-locks".to_owned()));
+        // -C <path> precedes the caller's args.
+        let c_at = args.iter().position(|arg| arg == "-C").expect("-C present");
+        assert_eq!(args[c_at + 1], "/wt");
+        assert_eq!(args.last().map(String::as_str), Some("status"));
+
+        let envs: HashMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        // Set explicitly on every platform, Windows included.
+        assert_eq!(envs.get("GIT_NO_LAZY_FETCH"), Some(&Some("1".to_owned())));
+        assert_eq!(envs.get("GIT_ALLOW_PROTOCOL"), Some(&Some(String::new())));
+        assert_eq!(envs.get("GIT_TERMINAL_PROMPT"), Some(&Some("0".to_owned())));
+        // Scrubbed: present in get_envs as removals (None).
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_COMMON_DIR",
+            "GIT_NAMESPACE",
+            "GIT_CONFIG",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_SSH_COMMAND",
+            "GIT_EXTERNAL_DIFF",
+        ] {
+            assert_eq!(envs.get(key), Some(&None), "{key} must be scrubbed");
+        }
+        #[cfg(not(windows))]
+        {
+            let program = cmd.get_program().to_string_lossy().into_owned();
+            assert!(
+                program == "/usr/bin/git" || program == "git",
+                "absolute where known, PATH fallback otherwise: {program}"
+            );
+        }
+    }
+
+    #[test]
+    fn gh_command_pins_env() {
+        let cmd = gh_command(&["api", "--hostname", "github.com", "repos/o/r"]);
+        let envs: HashMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(envs.get("GH_HOST"), Some(&None));
+        assert_eq!(envs.get("GIT_DIR"), Some(&None));
+        assert_eq!(envs.get("GH_PROMPT_DISABLED"), Some(&Some("1".to_owned())));
+    }
+
+    #[test]
+    fn review_online_merged_but_dirtied_during_online_leg_keeps() {
+        let root = fixture("online-merged-dirtied");
+        let gitdir = make_gitdir(&root);
+        let mut fake = clean_online_fake(&gitdir);
+        // Clean on the first sample, dirty on the post-online
+        // re-sample: the merged verdict must not use the stale Clean.
+        fake.set_raw_sequence(
+            STATUS_ARGS,
+            &[Some(("", "")), Some((" M src.rs\n", ""))],
+        );
+        let mut gh = FakeGh::default();
+        gh.set(BRANCHES_ARGS, Some(""));
+        gh.set(PULLS_ARGS, Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"));
+        let r = review_tree_online(&root.join("wt"), &fake, &gh);
+        assert_eq!(r.pr, "Merged PR #7");
+        assert_eq!(r.local, "Local changes or untracked files");
+        assert_eq!(r.verdict, "Keep · inspect local files");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn review_online_merged_but_locked_during_online_leg_keeps() {
+        let root = fixture("online-merged-locked");
+        let gitdir = make_gitdir(&root);
+        let fake = clean_online_fake(&gitdir);
+        let mut gh = FakeGh::default();
+        gh.set(BRANCHES_ARGS, Some(""));
+        gh.set(PULLS_ARGS, Some("abc123abc123abc123abc123abc123abc123abcd\tmerged\t7"));
+        // The lock appears while `gh` runs; only the re-sample sees it.
+        gh.touch_on_call = Some(gitdir.join("locked"));
+        let r = review_tree_online(&root.join("wt"), &fake, &gh);
+        assert_eq!(r.pr, "Merged PR #7");
+        assert_eq!(r.verdict, "Keep · locked worktree");
         let _ = fs::remove_dir_all(&root);
     }
 }

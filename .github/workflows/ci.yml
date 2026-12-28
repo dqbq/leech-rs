@@ -33,7 +33,7 @@ jobs:
       # mold links the GPUI test/release binaries far faster than ld.bfd.
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install GPUI Linux dependencies
@@ -47,13 +47,14 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev \
             libvulkan1 \
             xvfb mesa-vulkan-drivers imagemagick
-      - uses: rui314/setup-mold@v1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: "1.101.0"
           components: rustfmt, clippy
       # Caches ~/.cargo registry/git and target/. Only main saves, so a
       # PR cannot poison the cache; PRs restore main's cache.
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: linux
           cache-on-failure: "true"
@@ -95,6 +96,22 @@ jobs:
             echo "missing root unexpectedly succeeded" >&2
             exit 1
           fi
+          # Strict CLI: unknown flags, --help with extras, and
+          # non-finite/uncapped --render numbers all exit 2.
+          for bad in "--bogus" "--help extra" "$sample --bogus"; do
+            set +e
+            ./target/release/leech-rs $bad >/dev/null 2>&1
+            code=$?
+            set -e
+            test "$code" -eq 2 || { echo "args '$bad' exited $code, want 2" >&2; exit 1; }
+          done
+          for bad in "0 inf" "0 NaN" "0 3601" "2 1"; do
+            set +e
+            ./target/release/leech-rs "$sample" --render $bad >/dev/null 2>&1
+            code=$?
+            set -e
+            test "$code" -eq 2 || { echo "--render $bad exited $code, want 2" >&2; exit 1; }
+          done
       # Visual proof: a fixture shaped like the upstream reference
       # screenshot (Studio/Projects/Pictures/Movies/Archive/Music/
       # Docs, same MB proportions), rendered headless at 1440x900
@@ -176,7 +193,7 @@ jobs:
           EOF
           ls -l visual-proof
       - name: Upload visual proof
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: visual-proof
           path: visual-proof/
@@ -186,8 +203,10 @@ jobs:
       # pixels (unique-colour count), which --shot cannot. It does
       # not prove feel, Wayland, or a hardware GPU; see PARITY.md.
       # Fake zenity/gdbus/gio/gh/xdg-open sit first on PATH and log
-      # every call: opening the window must not shell out to any of
-      # them. (No headless entry point reaches the picker/reveal/
+      # every call: desktop tools are resolved by fixed absolute
+      # path, never PATH, so a log entry would prove a regression
+      # to PATH lookup; opening the window must not shell out to
+      # any of them either. (No headless entry point reaches the picker/reveal/
       # trash/PR paths themselves; those argv shapes are covered by
       # engine unit tests with fakes, not by this smoke.)
       - name: Window smoke (Xvfb + llvmpipe, fake desktop tools)
@@ -291,7 +310,7 @@ jobs:
           echo "window painted, no desktop-tool calls on open"
       - name: Upload window proof
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: window-proof
           path: window-proof/
@@ -299,16 +318,17 @@ jobs:
 
   macos:
     name: macOS (clippy, test, build)
-    runs-on: macos-latest
+    runs-on: macos-14
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: "1.101.0"
           components: clippy
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: macos
           cache-on-failure: "true"
@@ -367,20 +387,21 @@ jobs:
 
   windows:
     name: Windows (clippy, test, build, smoke)
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # No fmt here (the Linux job gates formatting for every
       # platform; .gitattributes keeps line endings LF) and no mold
       # (MSVC linker). Clippy still runs: cfg(windows) code is only
       # type-checked on this job.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: "1.101.0"
           components: clippy
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: windows
           cache-on-failure: "true"
@@ -460,3 +481,21 @@ jobs:
           $code = Invoke-Leech @("$sample\app\package.json", '--time') "$env:RUNNER_TEMP\file.txt" "$env:RUNNER_TEMP\file.err"
           if ($code -eq 0) { throw "file root unexpectedly succeeded" }
           Assert-Contains "$env:RUNNER_TEMP\file.err" 'is not a folder'
+
+  # RustSec advisory scan of Cargo.lock. Blocking: a known
+  # vulnerable dependency fails CI until it is updated or the
+  # advisory is allowlisted in .cargo/audit.toml with a written
+  # justification (see that file). No build happens here.
+  audit:
+    name: cargo audit (RustSec)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: cargo-audit
+      - name: Audit dependencies
+        run: cargo audit --deny warnings

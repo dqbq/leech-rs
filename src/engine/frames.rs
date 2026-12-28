@@ -25,14 +25,30 @@
 //!   folder (`top` upstream);
 //! - detail mode (the 3D cutaway) expands cleanup items too, down
 //!   to depth 8 and rects over 14 points, with no chain collapse
-//!   and no head band.
+//!   and no head band;
+//! - matches-only mode weights every part by its bloat bytes
+//!   instead of its total bytes (upstream `parts(matches)`), so
+//!   area shows matching folder sizes and the REST cell reads
+//!   "other matches"; below a selected cleanup item in detail
+//!   mode all bytes count again (the subset rule), because the
+//!   disk keeps match totals on the item and its ancestors only;
+//! - worktrees mode focused on a cleanup item whose bloat is
+//!   its whole size is one cell filling the map (upstream
+//!   `cells`), not a frame of its children.
+//!
+//! The denominator of a folder's parts is the folder's own
+//! total (`node.bytes`, or its bloat in matches-only), never
+//! the sum of the parts that happen to be listed: REST is the
+//! remainder `total - kept`, so unlisted bytes still take
+//! their area. All byte sums saturate.
 //!
 //! Deviations: equal-size parts order by name then path so layout is
 //! deterministic across scans (upstream keeps scan order); cells own
 //! their names and paths instead of indexing a node arena.
 
 use std::cmp::Reverse;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use super::classify::Kind;
 use super::scan::{FileNode, Node};
@@ -53,17 +69,44 @@ pub const HEAD_MIN_W_PT: f64 = 66.0;
 pub const HEAD_MIN_H_PT: f64 = 48.0;
 /// Title of the remainder cell, as in the flat renderer.
 pub const REST_TITLE: &str = "small files";
+/// Title of the remainder cell in matches-only mode (upstream
+/// `label`: REST reads "other matches" there).
+pub const REST_MATCHES_TITLE: &str = "other matches";
 
 /// Layout switches. The default is the flat map; `detail` is the
-/// 3D cutaway's deeper, item-expanding layout.
+/// 3D cutaway's deeper, item-expanding layout; `matches_only`
+/// weights parts by bloat bytes; `worktrees` enables the
+/// single-cell worktree focus. Fields are additive: construct
+/// with `default()`/`detail()` and the `with_*` builders rather
+/// than a struct literal, so new switches do not break callers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameOptions {
     pub detail: bool,
+    pub matches_only: bool,
+    pub worktrees: bool,
 }
 
 impl FrameOptions {
     pub fn detail() -> Self {
-        Self { detail: true }
+        Self {
+            detail: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_detail(mut self, detail: bool) -> Self {
+        self.detail = detail;
+        self
+    }
+
+    pub fn with_matches_only(mut self, matches_only: bool) -> Self {
+        self.matches_only = matches_only;
+        self
+    }
+
+    pub fn with_worktrees(mut self, worktrees: bool) -> Self {
+        self.worktrees = worktrees;
+        self
     }
 }
 
@@ -90,9 +133,14 @@ pub struct FrameCell {
     pub title: String,
     /// Cleanup kind when this folder is a cleanup item.
     pub kind: Option<Kind>,
-    /// Bytes the cell stands for (the outermost folder's total).
+    /// Bytes the cell stands for: its layout weight, which is
+    /// the outermost folder's total, or its bloat total in
+    /// matches-only mode (upstream `Cell.bytes` is the part
+    /// weight either way, and labels print it).
     pub bytes: u64,
-    /// Bloat bytes inside, for the liquid level.
+    /// Bloat bytes inside the deepest folder of a collapsed
+    /// chain (upstream `aim` reads `bloat(c.node)`, and `node`
+    /// is the deep end), for the liquid level.
     pub bloat_bytes: u64,
     pub is_dir: bool,
     /// A cleanup item: drawn as a vessel, never expanded flat.
@@ -143,10 +191,79 @@ impl FrameCell {
 /// The root itself gets no cell; its parts are depth 0.
 pub fn layout_frames(root: &Node, area: Rect, options: FrameOptions) -> Vec<FrameCell> {
     let mut cells = Vec::new();
-    if area.w > 0.0 && area.h > 0.0 {
-        fill(root, area, 0, None, options, &mut cells);
+    if !(area.w > 0.0 && area.h > 0.0 && area.w.is_finite() && area.h.is_finite()) {
+        return cells;
     }
+    let mut cache = BloatCache::default();
+    // Worktree focus: a selected item that is all bloat is one
+    // cell filling the map (upstream `cells`). Detail layout is
+    // the cutaway's per-layer fill, which upstream calls
+    // directly and never collapses this way.
+    if options.worktrees
+        && !options.detail
+        && root.category.is_some()
+        && bloat_of(root, &mut cache) == root.bytes
+    {
+        cells.push(FrameCell {
+            rect: area,
+            depth: 0,
+            path: root.path.clone(),
+            deep_path: root.path.clone(),
+            name: root.name.clone(),
+            chain: vec![root.name.clone()],
+            title: root.name.clone(),
+            kind: root.category,
+            bytes: root.bytes,
+            bloat_bytes: root.bytes,
+            is_dir: true,
+            is_item: true,
+            is_rest: false,
+            is_group: false,
+            head: false,
+            head_height: 0.0,
+            inner: None,
+            parent: None,
+            children: Vec::new(),
+        });
+        return cells;
+    }
+    fill(
+        root,
+        area,
+        0,
+        None,
+        options,
+        options.matches_only,
+        &mut cache,
+        &mut cells,
+    );
     cells
+}
+
+/// Memoized bloat totals for one layout, keyed by node address
+/// (the tree outlives the layout and never moves during it).
+/// `Node::bloat_bytes` walks the whole subtree, so calling it
+/// per part made layout quadratic in tree size; here every
+/// node is summed once, saturating.
+#[derive(Default)]
+struct BloatCache {
+    by_node: HashMap<usize, u64>,
+}
+
+fn bloat_of(node: &Node, cache: &mut BloatCache) -> u64 {
+    let key = node as *const Node as usize;
+    if let Some(hit) = cache.by_node.get(&key) {
+        return *hit;
+    }
+    let total = if node.category.is_some() {
+        node.bytes
+    } else {
+        node.children
+            .iter()
+            .fold(0u64, |sum, child| sum.saturating_add(bloat_of(child, cache)))
+    };
+    cache.by_node.insert(key, total);
+    total
 }
 
 /// The front cell under a point: the last one containing it, since
@@ -155,56 +272,81 @@ pub fn hit_test(cells: &[FrameCell], x: f64, y: f64) -> Option<usize> {
     cells.iter().rposition(|cell| cell.rect.contains(x, y))
 }
 
-/// One visible part of a folder before layout.
+/// One visible part of a folder before layout. `weight` is what
+/// the treemap sizes by (total bytes, or bloat bytes in
+/// matches-only); `bloat_bytes` is cached at construction so no
+/// part ever re-walks a subtree.
 enum Part<'a> {
-    Dir(&'a Node),
-    File(&'a FileNode),
-    Rest { bytes: u64, bloat_bytes: u64 },
+    Dir {
+        node: &'a Node,
+        weight: u64,
+        bloat_bytes: u64,
+    },
+    File {
+        file: &'a FileNode,
+        weight: u64,
+    },
+    Rest {
+        weight: u64,
+        bloat_bytes: u64,
+        matches: bool,
+    },
 }
 
 impl Part<'_> {
-    fn bytes(&self) -> u64 {
+    fn weight(&self) -> u64 {
         match self {
-            Part::Dir(node) => node.bytes,
-            Part::File(file) => file.bytes,
-            Part::Rest { bytes, .. } => *bytes,
+            Part::Dir { weight, .. } | Part::File { weight, .. } | Part::Rest { weight, .. } => {
+                *weight
+            }
         }
     }
 
     fn bloat_bytes(&self) -> u64 {
         match self {
-            Part::Dir(node) => node.bloat_bytes(),
-            Part::File(_) => 0,
-            Part::Rest { bloat_bytes, .. } => *bloat_bytes,
+            Part::Dir { bloat_bytes, .. } | Part::Rest { bloat_bytes, .. } => *bloat_bytes,
+            Part::File { .. } => 0,
         }
     }
 
     fn name(&self) -> &str {
         match self {
-            Part::Dir(node) => &node.name,
-            Part::File(file) => &file.name,
-            Part::Rest { .. } => REST_TITLE,
+            Part::Dir { node, .. } => &node.name,
+            Part::File { file, .. } => &file.name,
+            Part::Rest { matches, .. } => {
+                if *matches {
+                    REST_MATCHES_TITLE
+                } else {
+                    REST_TITLE
+                }
+            }
+        }
+    }
+
+    /// Borrowed identity path; sorting compares these directly
+    /// instead of cloning a `PathBuf` per comparison.
+    fn path_ref(&self) -> Option<&Path> {
+        match self {
+            Part::Dir { node, .. } => Some(&node.path),
+            Part::File { file, .. } => Some(&file.path),
+            Part::Rest { .. } => None,
         }
     }
 
     fn path(&self) -> PathBuf {
-        match self {
-            Part::Dir(node) => node.path.clone(),
-            Part::File(file) => file.path.clone(),
-            Part::Rest { .. } => PathBuf::new(),
-        }
+        self.path_ref().map(Path::to_path_buf).unwrap_or_default()
     }
 
     fn kind(&self) -> Option<Kind> {
         match self {
-            Part::Dir(node) => node.category,
+            Part::Dir { node, .. } => node.category,
             _ => None,
         }
     }
 
     /// Upstream `opens`: a directory that is not a cleanup item.
     fn opens(&self) -> bool {
-        matches!(self, Part::Dir(node) if node.category.is_none())
+        matches!(self, Part::Dir { node, .. } if node.category.is_none())
     }
 
     fn is_item(&self) -> bool {
@@ -214,47 +356,78 @@ impl Part<'_> {
 
 /// The parts of `node` large enough to draw in `area` square
 /// points, largest first, plus the REST remainder (upstream
-/// `parts`). Ties break by name then path for determinism.
-fn parts<'a>(node: &'a Node, area: f64) -> Vec<Part<'a>> {
-    let mut all: Vec<Part<'a>> = Vec::new();
-    for child in &node.children {
-        if child.bytes > 0 {
-            all.push(Part::Dir(child));
-        }
-    }
-    for file in &node.loose {
-        if file.bytes > 0 {
-            all.push(Part::File(file));
-        }
-    }
-    let total: u64 = all.iter().map(Part::bytes).sum();
-    if total == 0 || area <= 0.0 {
+/// `parts`). The denominator is the node's own total — bloat
+/// in matches-only, bytes otherwise — and REST is the
+/// remainder `total - kept`, so bytes no part lists (below the
+/// area floor, past `MAX_PARTS`, or unlisted entirely) still
+/// take their share. Ties break by name then path for
+/// determinism.
+fn parts<'a>(
+    node: &'a Node,
+    area: f64,
+    matches: bool,
+    cache: &mut BloatCache,
+) -> Vec<Part<'a>> {
+    let total = if matches {
+        bloat_of(node, cache)
+    } else {
+        node.bytes
+    };
+    if total == 0 || !(area > 0.0 && area.is_finite()) {
         return Vec::new();
     }
-    let least = (total as f64 * MIN_CELL_AREA_PT / area.max(1.0)) as u64;
-    let least = least.saturating_add(1);
+    let least = ((total as f64 * MIN_CELL_AREA_PT / area.max(1.0)) as u64).saturating_add(1);
     let mut kept: Vec<Part<'a>> = Vec::new();
-    let mut rest_bytes: u64 = 0;
-    let mut rest_bloat: u64 = 0;
-    for part in all {
-        if part.bytes() >= least {
-            kept.push(part);
-        } else {
-            rest_bytes = rest_bytes.saturating_add(part.bytes());
-            rest_bloat = rest_bloat.saturating_add(part.bloat_bytes());
+    let mut kept_weight: u64 = 0;
+    let mut kept_bloat: u64 = 0;
+    for child in &node.children {
+        let bloat = bloat_of(child, cache);
+        let weight = if matches { bloat } else { child.bytes };
+        if weight >= least {
+            kept_weight = kept_weight.saturating_add(weight);
+            kept_bloat = kept_bloat.saturating_add(bloat);
+            kept.push(Part::Dir {
+                node: child,
+                weight,
+                bloat_bytes: bloat,
+            });
+        }
+    }
+    if !matches {
+        // Loose files carry no bloat, so in matches-only their
+        // weight is zero and they never clear the floor.
+        for file in &node.loose {
+            if file.bytes >= least {
+                kept_weight = kept_weight.saturating_add(file.bytes);
+                kept.push(Part::File {
+                    file,
+                    weight: file.bytes,
+                });
+            }
         }
     }
     sort_parts(&mut kept);
     if kept.len() > MAX_PARTS {
         for part in kept.drain(MAX_PARTS..) {
-            rest_bytes = rest_bytes.saturating_add(part.bytes());
-            rest_bloat = rest_bloat.saturating_add(part.bloat_bytes());
+            kept_weight = kept_weight.saturating_sub(part.weight());
+            kept_bloat = kept_bloat.saturating_sub(part.bloat_bytes());
         }
     }
-    if !kept.is_empty() && rest_bytes >= least {
+    let rest_weight = total.saturating_sub(kept_weight);
+    if !kept.is_empty() && rest_weight >= least {
+        // REST bloat is the same remainder on the bloat total:
+        // in matches-only that is the weight itself (level 1,
+        // though upstream never aims REST); otherwise the
+        // node's bloat minus what the kept parts carry.
+        let rest_bloat = if matches {
+            rest_weight
+        } else {
+            bloat_of(node, cache).saturating_sub(kept_bloat)
+        };
         kept.push(Part::Rest {
-            bytes: rest_bytes,
+            weight: rest_weight,
             bloat_bytes: rest_bloat,
+            matches,
         });
         sort_parts(&mut kept);
     }
@@ -263,10 +436,10 @@ fn parts<'a>(node: &'a Node, area: f64) -> Vec<Part<'a>> {
 
 fn sort_parts(parts: &mut [Part<'_>]) {
     parts.sort_by(|a, b| {
-        Reverse(a.bytes())
-            .cmp(&Reverse(b.bytes()))
+        Reverse(a.weight())
+            .cmp(&Reverse(b.weight()))
             .then_with(|| a.name().cmp(b.name()))
-            .then_with(|| a.path().cmp(&b.path()))
+            .then_with(|| a.path_ref().cmp(&b.path_ref()))
     });
 }
 
@@ -284,10 +457,12 @@ fn fill(
     depth: u32,
     parent: Option<usize>,
     options: FrameOptions,
+    matches: bool,
+    cache: &mut BloatCache,
     cells: &mut Vec<FrameCell>,
 ) -> Vec<usize> {
-    let visible = parts(node, area.area());
-    let sizes: Vec<f64> = visible.iter().map(|part| part.bytes() as f64).collect();
+    let visible = parts(node, area.area(), matches, cache);
+    let sizes: Vec<f64> = visible.iter().map(|part| part.weight() as f64).collect();
     let gap = match depth {
         0 => 5.0,
         1 => 3.0,
@@ -305,10 +480,12 @@ fn fill(
             (crisp(raw.y + raw.h - gap * 0.5) - y).max(1.0),
         );
         let expand = match &part {
-            Part::Dir(_) if options.detail => {
+            Part::Dir { .. } if options.detail => {
                 depth < DETAIL_MAX_DEPTH && rect.w > DETAIL_MIN_PT && rect.h > DETAIL_MIN_PT
             }
-            Part::Dir(_) => part.opens() && rect.w > EXPAND_MIN_PT && rect.h > EXPAND_MIN_PT,
+            Part::Dir { .. } => {
+                part.opens() && rect.w > EXPAND_MIN_PT && rect.h > EXPAND_MIN_PT
+            }
             _ => false,
         };
         let mut cell = FrameCell {
@@ -320,9 +497,9 @@ fn fill(
             chain: vec![part.name().to_string()],
             title: part.name().to_string(),
             kind: part.kind(),
-            bytes: part.bytes(),
+            bytes: part.weight(),
             bloat_bytes: part.bloat_bytes(),
-            is_dir: matches!(part, Part::Dir(_)),
+            is_dir: matches!(part, Part::Dir { .. }),
             is_item: part.is_item(),
             is_rest: matches!(part, Part::Rest { .. }),
             is_group: false,
@@ -337,7 +514,7 @@ fn fill(
             cells.push(cell);
             continue;
         }
-        let Part::Dir(top) = part else {
+        let Part::Dir { node: top, .. } = part else {
             unreachable!("only directories expand");
         };
         cell.head = rect.w > HEAD_MIN_W_PT && rect.h > HEAD_MIN_H_PT;
@@ -360,23 +537,31 @@ fn fill(
             (rect.w - 2.0 * side + 2.0).max(0.0),
             (rect.h - head - side + 2.0).max(0.0),
         );
+        // Below a selected cleanup item all bytes count: the
+        // subset rule (upstream `subset`). Match totals live on
+        // the item and its ancestors only, so detail layout
+        // inside the item weights by total bytes again.
+        let subset = matches && !(options.detail && top.category.is_some());
         // A folder with nothing but one folder in it says nothing,
         // so look further down; identity stays the outermost.
         let mut deep = top;
-        let mut inner = parts(deep, room.area());
+        let mut inner = parts(deep, room.area(), subset, cache);
         if !options.detail {
             while inner.len() == 1 && inner[0].opens() {
                 let next = match &inner[0] {
-                    Part::Dir(node) => *node,
+                    Part::Dir { node, .. } => *node,
                     _ => break,
                 };
                 deep = next;
                 cell.chain.push(deep.name.clone());
-                inner = parts(deep, room.area());
+                inner = parts(deep, room.area(), subset, cache);
             }
         }
         cell.title = cell.chain.join("/");
         cell.deep_path = deep.path.clone();
+        // The level reads the deep folder's bloat (upstream
+        // `aim` on `c.node`), not the outermost folder's.
+        cell.bloat_bytes = bloat_of(deep, cache);
         cell.is_group = if options.detail {
             !inner.is_empty()
         } else {
@@ -384,12 +569,18 @@ fn fill(
         };
         if cell.is_group {
             cell.inner = Some(room);
+        } else {
+            // A folder that did not become a frame has no head:
+            // clear the band computed above so painters and
+            // label passes never see a head on a leaf.
+            cell.head = false;
+            cell.head_height = 0.0;
         }
         let index = cells.len();
         direct.push(index);
         cells.push(cell);
         if cells[index].is_group {
-            let children = fill(deep, room, depth + 1, Some(index), options, cells);
+            let children = fill(deep, room, depth + 1, Some(index), options, subset, cache, cells);
             cells[index].children = children;
         }
     }
@@ -415,6 +606,7 @@ mod tests {
             files: 0,
             denied: false,
             incomplete: false,
+            protected: false,
             modified: 0,
             newest: 0,
             category,
@@ -668,5 +860,194 @@ mod tests {
         let root = dir("root", 0, vec![], vec![]);
         assert!(layout(&root, 800.0, 600.0).is_empty());
         assert!(layout(&fixture(), 0.0, 600.0).is_empty());
+    }
+    #[test]
+    fn matches_only_weights_by_bloat_and_rest_reads_other_matches() {
+        // root { proj/ { node_modules 600k, src loose 400k },
+        //        docs/ { loose 500k }, loose file 500k }
+        // Bloat total is 600k; everything else weighs nothing.
+        let root = dir(
+            "root",
+            2_000_000,
+            vec![
+                dir(
+                    "proj",
+                    1_000_000,
+                    vec![node("node_modules", 600_000, Some(Kind::Node), vec![], vec![])],
+                    vec![file("src.bin", 400_000)],
+                ),
+                dir("docs", 500_000, vec![], vec![file("d.bin", 500_000)]),
+            ],
+            vec![file("loose.bin", 500_000)],
+        );
+        let area = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let cells = layout_frames(
+            &root,
+            area,
+            FrameOptions::default().with_matches_only(true),
+        );
+        // Only proj (weight = its 600k bloat, not its 1M total)
+        // and inside it only the item; docs and the loose file
+        // take no area at all.
+        let proj = cells.iter().find(|c| c.name == "proj").expect("proj");
+        assert_eq!(proj.bytes, 600_000);
+        assert_eq!(proj.level(), 1.0);
+        assert!(cells.iter().all(|c| c.name != "docs"));
+        assert!(cells.iter().all(|c| c.name != "loose.bin"));
+        assert!(cells.iter().any(|c| c.name == "node_modules"));
+
+        // Many tiny matches fold into REST, labelled for matches.
+        let mut children = vec![node("big", 10_000_000, Some(Kind::Node), vec![], vec![])];
+        for i in 0..50 {
+            children.push(node(
+                &format!("tiny{i}"),
+                20_000,
+                Some(Kind::Node),
+                vec![],
+                vec![],
+            ));
+        }
+        let root = dir("root", 11_000_000, children, vec![]);
+        let cells = layout_frames(
+            &root,
+            Rect::new(0.0, 0.0, 100.0, 75.0),
+            FrameOptions::default().with_matches_only(true),
+        );
+        let rest = cells.iter().find(|c| c.is_rest).expect("rest");
+        assert_eq!(rest.title, REST_MATCHES_TITLE);
+        assert_eq!(rest.name, "other matches");
+        assert_eq!(rest.bytes, 50 * 20_000);
+    }
+
+    #[test]
+    fn detail_below_a_selected_item_counts_all_bytes() {
+        // Subset rule: matches-only + detail expands the item,
+        // and inside it parts weigh by total bytes again.
+        let root = dir(
+            "root",
+            1_000_000,
+            vec![node(
+                "node_modules",
+                1_000_000,
+                Some(Kind::Node),
+                vec![
+                    dir("pkg", 600_000, vec![], vec![file("x.js", 600_000)]),
+                    dir("other", 400_000, vec![], vec![file("y.js", 400_000)]),
+                ],
+                vec![],
+            )],
+            vec![],
+        );
+        let cells = layout_frames(
+            &root,
+            Rect::new(0.0, 0.0, 800.0, 600.0),
+            FrameOptions::detail().with_matches_only(true),
+        );
+        let item = cells.iter().find(|c| c.is_item).expect("item");
+        assert!(item.is_group);
+        // Children keep full-byte weights (600k/400k), not the
+        // zero bloat they carry below the item.
+        let weights: Vec<u64> = item.children.iter().map(|i| cells[*i].bytes).collect();
+        assert!(weights.contains(&600_000), "{weights:?}");
+        assert!(weights.contains(&400_000), "{weights:?}");
+    }
+
+    #[test]
+    fn denominator_is_node_total_and_rest_is_the_remainder() {
+        // Root claims 2M but lists only 1M of children: the
+        // unlisted 1M is REST, sized by the node denominator.
+        let root = dir(
+            "root",
+            2_000_000,
+            vec![dir("a", 1_000_000, vec![], vec![file("a.bin", 1_000_000)])],
+            vec![],
+        );
+        let cells = layout(&root, 800.0, 600.0);
+        let rest = cells.iter().find(|c| c.is_rest).expect("rest");
+        assert_eq!(rest.bytes, 1_000_000);
+        assert_eq!(rest.title, REST_TITLE);
+        // Saturating sums: absurd totals do not panic or wrap.
+        let root = dir(
+            "root",
+            u64::MAX,
+            vec![
+                node("x", u64::MAX - 1, Some(Kind::Node), vec![], vec![]),
+                node("y", u64::MAX - 1, Some(Kind::Node), vec![], vec![]),
+            ],
+            vec![],
+        );
+        let cells = layout_frames(
+            &root,
+            Rect::new(0.0, 0.0, 800.0, 600.0),
+            FrameOptions::default().with_matches_only(true),
+        );
+        assert!(!cells.is_empty());
+    }
+
+    #[test]
+    fn worktree_focus_is_a_single_cell() {
+        let root = node(
+            "wt",
+            1_000_000,
+            Some(Kind::Tree),
+            vec![dir("src", 1_000_000, vec![], vec![file("a.rs", 1_000_000)])],
+            vec![],
+        );
+        let area = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let cells = layout_frames(
+            &root,
+            area,
+            FrameOptions::default().with_worktrees(true),
+        );
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].rect, area);
+        assert!(cells[0].is_item && !cells[0].is_group && !cells[0].head);
+        // Without worktrees mode the same root lays out children.
+        let cells = layout_frames(&root, area, FrameOptions::default());
+        assert!(cells.iter().any(|c| c.name == "src"));
+    }
+
+    #[test]
+    fn non_group_clears_head_and_level_reads_deep_bloat() {
+        // a/ { b/ { item 300k, loose 700k } }: chain collapses
+        // to a/b; bloat is the deep folder's 300k.
+        let root = dir(
+            "root",
+            1_000_000,
+            vec![dir(
+                "a",
+                1_000_000,
+                vec![dir(
+                    "b",
+                    1_000_000,
+                    vec![node("nm", 300_000, Some(Kind::Node), vec![], vec![])],
+                    vec![file("big.bin", 700_000)],
+                )],
+                vec![],
+            )],
+            vec![],
+        );
+        let cells = layout(&root, 800.0, 600.0);
+        let frame = &cells[0];
+        assert_eq!(frame.title, "a/b");
+        assert_eq!(frame.bloat_bytes, 300_000);
+        // A folder too small inside to group keeps no head.
+        let root = dir(
+            "root",
+            1_000_000,
+            vec![dir(
+                "only",
+                1_000_000,
+                vec![],
+                vec![file("one.bin", 1_000_000)],
+            )],
+            vec![],
+        );
+        let cells = layout(&root, 800.0, 600.0);
+        for cell in &cells {
+            if !cell.is_group {
+                assert!(!cell.head && cell.head_height == 0.0, "{cell:?}");
+            }
+        }
     }
 }

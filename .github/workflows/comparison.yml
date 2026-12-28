@@ -33,11 +33,11 @@ jobs:
     env:
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Checkout upstream Blood leech v0.1.10
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: cyriltovena/leech
           ref: 83f89499af33a671d0af0fe3e1744570959763e8
@@ -53,9 +53,11 @@ jobs:
             libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libxkbcommon-x11-dev \
             libvulkan1 mesa-vulkan-drivers xvfb imagemagick
-      - uses: rui314/setup-mold@v1
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.101.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: linux
           cache-on-failure: "true"
@@ -63,7 +65,7 @@ jobs:
       # Sandboxed daemon Nix: single-user Nix leaks host clang/lld
       # into the Blood build and breaks its toolchain pinning
       # (proven in the fork's Linux single-binary work).
-      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
       - name: Build Blood leech v0.1.10 via its Nix flake (runs blood test)
         working-directory: upstream
         run: |
@@ -188,7 +190,7 @@ jobs:
           PY
       - name: Upload comparison results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: comparison-results
           path: comparison-results/

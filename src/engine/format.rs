@@ -60,7 +60,7 @@ pub fn age_text(days: u64) -> String {
     } else if days < 45 {
         format!("{days} days ago")
     } else if days < 700 {
-        format!("{} months ago", (days + 15) / 30)
+        format!("{} months ago", days.saturating_add(15) / 30)
     } else {
         format!("{} years ago", days / 365)
     }

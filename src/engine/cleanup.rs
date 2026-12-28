@@ -38,9 +38,11 @@ impl SortOrder {
 }
 
 /// Sort matched items in place. Largest: bytes descending. Oldest:
-/// last change ascending, larger first among equals (upstream breaks
-/// ties by position in the size order, which is the same thing).
-/// The sort is stable, so remaining ties keep input order.
+/// touched time ascending (`newest`, stamped by
+/// `super::filter::apply_touched` so an in-project item ages with its
+/// project), larger first among equals (upstream breaks ties by
+/// position in the size order, which is the same thing). The sort is
+/// stable, so remaining ties keep input order.
 pub fn sort_items(items: &mut [&Item], order: SortOrder) {
     match order {
         SortOrder::Largest => items.sort_by_key(|item| std::cmp::Reverse(item.bytes)),
@@ -84,12 +86,24 @@ impl Selection {
     }
 
     /// Bytes the selection would free, counting only items still
-    /// present in `items`.
+    /// present in `items`. A selected item nested inside another
+    /// selected item counts once, under its topmost selected
+    /// ancestor: moving the ancestor already frees the descendant's
+    /// bytes, so adding both would overstate the total (and the
+    /// move itself refuses such an overlapping selection).
     pub fn total_bytes(&self, items: &[Item]) -> u64 {
-        self.selected_items(items)
-            .iter()
-            .map(|item| item.bytes)
-            .sum()
+        let mut selected = self.selected_items(items);
+        selected.sort_by_key(|item| item.path.components().count());
+        let mut counted: Vec<&Path> = Vec::new();
+        let mut total: u64 = 0;
+        for item in selected {
+            if counted.iter().any(|parent| item.path.starts_with(parent)) {
+                continue;
+            }
+            counted.push(&item.path);
+            total += item.bytes;
+        }
+        total
     }
 
     /// The selected items among `items`, in `items` order.
@@ -149,6 +163,7 @@ mod tests {
             kind: Kind::Node,
             bytes,
             newest,
+            touched: newest,
             inspect_only: false,
             configured: false,
             incomplete: false,
@@ -275,5 +290,20 @@ mod tests {
         selection.retain_existing(&rescanned);
         assert_eq!(selection.len(), 1);
         assert!(selection.contains(Path::new("/home/u/a/node_modules")));
+    }
+
+    #[test]
+    fn total_bytes_dedups_nested_selection() {
+        let items = vec![
+            item("/home/u/app/node_modules", 5_000_000, 100),
+            item("/home/u/app/node_modules/pkg/node_modules", 2_000_000, 100),
+            item("/home/u/proj/target", 7_000_000, 100),
+        ];
+        let mut selection = Selection::default();
+        for it in &items {
+            selection.toggle(&it.path);
+        }
+        // The nested 2 MB is already inside the outer 5 MB.
+        assert_eq!(selection.total_bytes(&items), 12_000_000);
     }
 }

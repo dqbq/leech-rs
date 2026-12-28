@@ -1,36 +1,61 @@
-//! Headless `--render` frames: a pure CPU rasterizer for the treemap,
-//! ported in shape from upstream `shots.blood`.
+//! Headless `--render` frames and `--shot` proof images: pure
+//! CPU rasterizers ported in shape from upstream `shots.blood`
+//! and `look.blood`/`liquid.blood`.
 //!
-//! Upstream renders a scripted visit at 1440x900 logical points with a
-//! 2x pixel size, writing BGRA frames to stdout on a 60 fps clock:
-//! `leech ROOT --render FROM TO [SPEED [EVERY [flow|intro]]]`. The scan
-//! runs first and is played back with the arrival times of its batches.
+//! Upstream renders a scripted visit at 1440x900 logical points
+//! with a 2x pixel size, writing BGRA frames to stdout on a
+//! 60 fps clock: `leech ROOT --render FROM TO [SPEED [EVERY
+//! [flow|intro]]]`. The scan runs first and is played back with
+//! the arrival times of its batches. In this port the scripted
+//! visit itself lives in `super::visit`; this module is the
+//! treemap/material painter plus the full-window shot.
 //!
-//! Deviations in this port, stated plainly:
-//! - No text, no window chrome: the frame is the treemap alone,
-//!   filling the whole frame. The default material is flat: tiles
-//!   use the GPUI view's palette (see `ui::folder_color` /
-//!   `ui::file_color`), with bloat shaded per [`Kind`] and neutral
-//!   folders shaded by a name hash so neighbouring tiles stay
-//!   apart; the UI paints both flat.
-//! - `MODE` selects the material through [`parse_render_mode`]:
-//!   `liquid` (and upstream's scripted `flow` / `intro`, whose
-//!   actions are not ported) paints the nested frame layout with
-//!   glass gradients, wavy liquid surfaces and skin strips from
-//!   [`super::material`]; `3d` paints the detail layout as
-//!   projected, extruded slabs. Both are CPU approximations of
-//!   the shader material, not pixel-identical to it. The flat
-//!   default is byte-identical to before MODE existed.
-//! - Scan playback is approximated, not replayed batch by batch. The
-//!   scan runs once, timed; each frame's growth progress is
-//!   `frame_time * SPEED / scan_seconds` (see [`playback_progress`]),
-//!   and tiles grow into their final rects in size order. A fast scan
-//!   therefore reaches the finished map within a frame or two unless
-//!   `SPEED` is small, where upstream would show batches arriving.
+//! MODE words (exact case, as upstream; capitals are unknown):
+//! - no MODE, `flow`, `intro`, and any unknown word: the
+//!   scripted visit (routed by the CLI, not this module);
+//! - `flat`: the treemap alone, flat palette, no text/chrome;
+//! - `liquid`: the nested frame layout with the vessel
+//!   material from [`super::material`];
+//! - `3d`/`three-d`/`threed`: the detail layout as projected
+//!   slabs. Liquid/3D are CPU ports of the shader math, not
+//!   pixel-identical to the GPU material (no dithering or
+//!   tonemapping). The flat default is byte-pinned by test.
 //!
-//! Rendering is deterministic: the same [`Disk`] at the same size and
-//! progress always produces the same bytes. Entries sort by size with
-//! name/path tie-breaks and no hash-map iteration is involved.
+//! Scan playback in the material painter is approximated, not
+//! replayed batch by batch: each frame's growth progress is
+//! `frame_time * SPEED / scan_seconds` (see
+//! [`playback_progress`]) and tiles grow into their final
+//! rects in size order. A fast scan therefore reaches the
+//! finished map within a frame or two unless `SPEED` is small,
+//! where upstream would show batches arriving.
+//!
+//! Exit codes of the CLI render path (upstream `shots.blood`,
+//! for the record; this module only paints): 0 after the
+//! stderr summary, 2 for a missing FROM/TO, 3 when the
+//! headless window does not open, 4 for no render target or a
+//! short pixel read, 5 when writing a frame fails (broken
+//! pipe included), 6 when a required shader does not compile.
+//! The CPU port has no window or shader, so it produces only
+//! 0, 2 and 5. A non-finite TO is rejected before the frame
+//! loop ([`render_frame_count`]): upstream would cast it to
+//! an effectively endless frame count.
+//!
+//! The stderr summary, `N cells, slowest frame on the CPU
+//! X µs, scan ended at Y s`, means: N is the cell count of
+//! the final layout (the visit's last cell list; the material
+//! painter's finished-map count, also reported when no frame
+//! falls in FROM..TO); X is the slowest advance+draw —
+//! upstream and the visit time every stepped frame, written
+//! or not, while the stateless material painter times only
+//! written frames; Y is when the played-back scan finished,
+//! capped at the last stepped frame.
+//!
+//! Rendering is deterministic: the same [`Disk`] at the same
+//! size and progress always produces the same bytes. Entries
+//! sort by size with name/path tie-breaks and no hash-map
+//! iteration order reaches the pixels. Shot painters take a
+//! clock (seconds on the 8-second flow clock); the shot
+//! passes [`FROZEN_CLOCK`] so stills are reproducible.
 
 use std::cmp::Reverse;
 use std::path::PathBuf;
@@ -43,10 +68,11 @@ use super::inspect::item_title;
 use super::material::{
     BG_HEX, BONE_HEX, DEFAULT_TURN, FRESH_HEX, FaceKind, GLASS_TINT, MaterialMode, PILL_ON_HEX,
     Point, Rgba, SEARCH_BORDER_HEX, SOLID_HEX, TUBE_BORDER_HEX, TUBE_KEEP_HEX, TUBE_RED_HEX,
-    Vessel, air_gap, air_glow, clamp_range, dry_tint, extrude_polygon, face_shade, glass_stops,
-    layer_projection, layer_target, liquid_color, liquid_reach, marble_pool, marble_vein,
-    point_in_polygon, sample_gradient, seed_of, skin_color, skin_glow, smoothstep, stir_wave_y,
-    vein_path, wall_factor,
+    Vessel, air_gap, air_glow, clamp_range, detail_fade, dry_tint, face_shade, fine_factor,
+    glass_stops, gradient_noise, hash1, layer_projection, layer_projection_anchored, layer_target,
+    liquid_color, liquid_reach, marble_pool, marble_vein, marble_web, point_in_polygon,
+    sample_gradient, seed_of, skin_color, skin_glow_fine, slab_faces, slab_thickness, smoothstep,
+    turned, vein_path, vessel_radius_for, wall_factor,
 };
 use super::scan::{Disk, Node};
 use super::treemap::{Rect, squarify};
@@ -112,9 +138,20 @@ impl FrameSpec {
         Self { width, height }
     }
 
-    /// Bytes per BGRA frame: `width * height * 4`.
+    /// Bytes per BGRA frame: `width * height * 4`, or `None`
+    /// when that overflows `usize` (a spec no allocation can
+    /// satisfy).
+    pub fn checked_byte_len(&self) -> Option<usize> {
+        (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(4)
+    }
+
+    /// Bytes per BGRA frame, saturating at `usize::MAX` for a
+    /// spec [`FrameSpec::checked_byte_len`] rejects. Painters
+    /// check first and paint nothing for such a spec.
     pub fn byte_len(&self) -> usize {
-        (self.width as u64 * self.height as u64 * 4) as usize
+        self.checked_byte_len().unwrap_or(usize::MAX)
     }
 }
 
@@ -138,13 +175,16 @@ pub fn render_frame(disk: &Disk, width: u32, height: u32) -> Vec<u8> {
 /// bare background. Tiles grow around their centres in size order,
 /// staggered by rank, so intermediate frames are deterministic too.
 pub fn render_at(disk: &Disk, spec: FrameSpec, progress: f64) -> Frame {
+    if spec.width == 0 || spec.height == 0 || spec.checked_byte_len().is_none() {
+        return Frame {
+            pixels: Vec::new(),
+            cells: 0,
+        };
+    }
     let cells = layout_cells(disk, spec);
     let mut pixels = BACKGROUND
         .as_slice()
         .repeat(spec.width as usize * spec.height as usize);
-    if spec.width == 0 || spec.height == 0 {
-        return Frame { pixels, cells: 0 };
-    }
     let progress = if progress.is_nan() {
         0.0
     } else {
@@ -190,9 +230,11 @@ pub fn cell_count(disk: &Disk, spec: FrameSpec) -> usize {
     layout_cells(disk, spec).len()
 }
 
-/// Parse the `--render` MODE argument into a material. Unknown
-/// words fall back to flat, as the renderer did when MODE was
-/// accepted and ignored.
+/// Parse the `--render` MODE argument into a material.
+/// Matching is exact-case (see [`MaterialMode::parse_mode_arg`]):
+/// unknown words, capitals included, fall back to flat here;
+/// the CLI routes unknown words to the scripted visit before
+/// ever calling this, as upstream does.
 pub fn parse_render_mode(arg: &str) -> MaterialMode {
     MaterialMode::parse_mode_arg(arg).unwrap_or_default()
 }
@@ -205,14 +247,17 @@ pub fn render_at_mode(disk: &Disk, spec: FrameSpec, progress: f64, mode: Materia
     if mode == MaterialMode::Flat {
         return render_at(disk, spec, progress);
     }
+    if spec.width == 0 || spec.height == 0 || spec.checked_byte_len().is_none() {
+        return Frame {
+            pixels: Vec::new(),
+            cells: 0,
+        };
+    }
     // Liquid/3D sit on the upstream near-black; the flat frame
     // keeps its pinned background byte-for-byte.
     let mut pixels = bgra(BG_HEX)
         .as_slice()
         .repeat(spec.width as usize * spec.height as usize);
-    if spec.width == 0 || spec.height == 0 {
-        return Frame { pixels, cells: 0 };
-    }
     let progress = if progress.is_nan() {
         0.0
     } else {
@@ -298,7 +343,22 @@ pub fn playback_progress(frame: u64, speed: f64, scan_seconds: f64) -> f64 {
     if speed <= 0.0 || speed.is_nan() {
         return 0.0;
     }
-    ((frame as f64 / 60.0) * speed / scan_seconds).clamp(0.0, 1.0)
+    // Infinite speed finishes at once, an infinite scan never
+    // does; inf/inf is NaN and counts as no progress.
+    let progress = ((frame as f64 / 60.0) * speed / scan_seconds).clamp(0.0, 1.0);
+    if progress.is_nan() { 0.0 } else { progress }
+}
+
+/// Frames to step for a `--render FROM TO` window ending at
+/// `to` seconds on the 60 fps clock: `floor(to * 60)`, or
+/// `None` when `to` is non-finite or negative. Rejecting an
+/// infinite TO here keeps the CLI from casting it to an
+/// effectively endless frame count (upstream casts blindly).
+pub fn render_frame_count(to: f64) -> Option<u64> {
+    if !to.is_finite() || to < 0.0 {
+        return None;
+    }
+    Some((to * 60.0) as u64)
 }
 
 struct Entry {
@@ -356,26 +416,45 @@ fn layout_cells(disk: &Disk, spec: FrameSpec) -> Vec<Cell> {
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    let total: u64 = entries.iter().map(|entry| entry.bytes).sum();
+    // Denominator is the root's own total, as in upstream
+    // `parts`, not the sum of listed entries: bytes no entry
+    // lists still count toward the minimum and the remainder.
+    let total = root.bytes;
+    if total == 0 {
+        return Vec::new();
+    }
     // Logical area: the frame is LOGICAL_WIDTH points wide, however
     // many pixels that is, so the minimum cell keeps its point size.
     let logical_area = LOGICAL_WIDTH * (spec.height as f64 * LOGICAL_WIDTH / spec.width as f64);
-    let min_bytes = (total as f64 * MIN_CELL_AREA_PT / logical_area) as u64 + 1;
-    let mut kept: Vec<Entry> = Vec::new();
-    let mut rest_bytes: u64 = 0;
-    for entry in entries {
-        if kept.len() < MAX_CELLS && entry.bytes >= min_bytes {
-            kept.push(entry);
-        } else {
-            rest_bytes += entry.bytes;
+    let min_bytes = ((total as f64 * MIN_CELL_AREA_PT / logical_area) as u64).saturating_add(1);
+    let mut kept: Vec<Entry> = entries
+        .into_iter()
+        .filter(|entry| entry.bytes >= min_bytes)
+        .collect();
+    let mut kept_bytes: u64 = kept
+        .iter()
+        .fold(0u64, |sum, entry| sum.saturating_add(entry.bytes));
+    if kept.len() > MAX_CELLS {
+        for entry in kept.drain(MAX_CELLS..) {
+            kept_bytes = kept_bytes.saturating_sub(entry.bytes);
         }
     }
+    // REST is the remainder, and it re-sorts into size order
+    // with the kept cells (upstream pushes then sorts again):
+    // a large remainder belongs at the front, not the tail.
+    let rest_bytes = total.saturating_sub(kept_bytes);
     if rest_bytes >= min_bytes && !kept.is_empty() {
         kept.push(Entry {
             name: "small files".to_string(),
             path: PathBuf::new(),
             bytes: rest_bytes,
             color: REST_COLOR,
+        });
+        kept.sort_by(|a, b| {
+            Reverse(a.bytes)
+                .cmp(&Reverse(b.bytes))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.path.cmp(&b.path))
         });
     }
 
@@ -430,11 +509,19 @@ fn hash01(name: &str) -> f64 {
 /// gentle wave, as the shader's resting swell does.
 const RENDER_STIR: f64 = 0.5;
 
+/// Frozen flow clock for stills, in seconds on the 8-second
+/// clock. Drop/stream/funnel painters take a clock parameter;
+/// the shot passes this so its phases are reproducible.
+pub const FROZEN_CLOCK: f32 = 0.40;
+
 /// Paint one liquid/glass cell: glass gradient for dry tiles, and
 /// for a vessel a wavy surface with a bright skin strip on its
 /// far edge and depth-graded liquid below. Frames paint darker
 /// glass with a lighter head band; their children paint over.
 fn paint_liquid(pixels: &mut [u8], spec: FrameSpec, scale: f64, cell: &FrameCell, rect: Rect) {
+    if !rect.x.is_finite() || !rect.y.is_finite() || !rect.w.is_finite() || !rect.h.is_finite() {
+        return;
+    }
     let inset = if cell.is_group { 0.0 } else { 0.5 };
     let x0 = ((rect.x + inset) * scale)
         .round()
@@ -462,22 +549,28 @@ fn paint_liquid(pixels: &mut [u8], spec: FrameSpec, scale: f64, cell: &FrameCell
     // Absolute vein density (upstream `pos * 0.010`), not per-tile:
     // small tiles get one broad ridge, not a dense contour web.
     let marble_scale = 100.0;
-    let radius = if cell.is_group { 11.0 } else { 9.0 };
     // Groups are frames, not vessels: no liquid of their own.
     let level = if cell.is_group { 0.0 } else { cell.level() };
+    let radius = vessel_radius_for(rect.w, rect.h, level, cell.is_group, cell.depth == 0);
     let vessel = Vessel::with_level(rect.w, rect.h, level);
     let wet = level > 0.0015;
     let reach = liquid_reach(rect.h as f32);
     let small = rect.w.min(rect.h) as f32;
-    // Per-column surface: front edge with the wave, back edge a
-    // lip above it; per-column wall darkening at the glass.
-    let columns: Vec<(f64, f64, f32)> = (x0..x1)
+    // Per-column surface: exact front/back edges (held swell
+    // plus pointer wake at the centre contact), frozen clock.
+    let columns: Vec<(f64, f64)> = (x0..x1)
         .map(|x| {
             let local_x = (x as f64 + 0.5) / scale - rect.x;
-            let front = vessel.surface_y + stir_wave_y(local_x, rect.w, RENDER_STIR);
-            let back = (front - vessel.lip).max(0.0);
-            let inset_x = local_x.min(rect.w - local_x).max(0.0) as f32;
-            (front, back, wall_factor(inset_x, small))
+            vessel.surface_at(
+                local_x,
+                rect.w,
+                rect.h,
+                [0.0; 3],
+                RENDER_STIR,
+                (seed % 32) as f64,
+                f64::from(FROZEN_CLOCK) / 8.0,
+                0.5,
+            )
         })
         .collect();
     let stride = spec.width as usize * 4;
@@ -493,22 +586,20 @@ fn paint_liquid(pixels: &mut [u8], spec: FrameSpec, scale: f64, cell: &FrameCell
             glass = glass.plus(Rgba::rgb(0.020, 0.016, 0.016));
         }
         let sunk = (local_y - vessel.surface_y) as f32;
-        let liquid = liquid_color(sunk, reach).plus(skin_glow(sunk));
+        let liquid = liquid_color(sunk, reach).plus(skin_glow_fine(sunk, fine_factor(small)));
         let row = y as usize * stride;
         for (index, x) in (x0..x1).enumerate() {
-            let (front, back, wall) = columns[index];
+            let (front, back) = columns[index];
             let local_x = (x as f64 + 0.5) / scale - rect.x;
-            // Rounded corners: outside the corner arc the tile
-            // does not paint, leaving the frame gap showing.
-            let corner_x = local_x.min(rect.w - local_x);
-            let corner_y = local_y.min(rect.h - local_y);
-            if corner_x < radius && corner_y < radius {
-                let dx = radius - corner_x;
-                let dy = radius - corner_y;
-                if dx * dx + dy * dy > radius * radius {
-                    continue;
-                }
+            // Rounded corners by signed distance: outside the
+            // outline the tile does not paint, and the SDF
+            // inset (not the axis inset) drives the wall term.
+            let d = rrect_sdf(rect.x + local_x, rect.y + local_y, rect, radius);
+            if d > 0.0 {
+                continue;
             }
+            let inset_sdf = (-d).max(0.0) as f32;
+            let wall = wall_factor(inset_sdf, small);
             // Liquid marble: vein crests brighten toward bone,
             // pools deepen; dry glass gets the same web fainter.
             let vein = marble_vein(seed, local_x as f32, local_y as f32, marble_scale);
@@ -532,7 +623,7 @@ fn paint_liquid(pixels: &mut [u8], spec: FrameSpec, scale: f64, cell: &FrameCell
                 marble(liquid, 0.55).scaled(wall)
             };
             // Inner glow rim on wet tiles, top light band.
-            let inset = corner_x.min(corner_y) as f32;
+            let inset = inset_sdf;
             let color = if wet && inset < 3.0 {
                 color.plus(Rgba::rgb(0.35, 0.03, 0.03).scaled(1.0 - inset / 3.0))
             } else if wet && local_y < 7.0 {
@@ -553,10 +644,13 @@ fn paint_3d(pixels: &mut [u8], spec: FrameSpec, scale: f64, cell: &FrameCell, re
     let logical_height = spec.height as f64 * LOGICAL_WIDTH / spec.width as f64;
     let map = Rect::new(0.0, 0.0, LOGICAL_WIDTH, logical_height);
     let projection = layer_projection(map, 0, 1, 1.0, DEFAULT_TURN);
+    // Roof is the projected rect; thickness is the one slab
+    // rule (lift at depth 0, capped deeper), sides are the
+    // vertical sweep. No per-painter depth invention.
     let corners = projection.project_rect(map, rect);
-    let depth =
-        (rect.w.min(rect.h) * 0.10).clamp(1.5, 13.0) * if cell.is_group { 0.4 } else { 1.0 };
-    let faces = extrude_polygon(corners, depth, DEFAULT_TURN);
+    let projected_h = rect.h / logical_height.max(1.0) * projection.at.h;
+    let thickness = slab_thickness(cell.depth, projection.lift, projected_h);
+    let faces = slab_faces(corners, thickness, projection.skew);
     let base = if !cell.is_group && cell.level() > 0.0015 {
         liquid_color(rect.h as f32 * 0.3, liquid_reach(rect.h as f32))
     } else {
@@ -577,6 +671,14 @@ fn paint_3d(pixels: &mut [u8], spec: FrameSpec, scale: f64, cell: &FrameCell, re
 /// Fill a polygon given in logical points, clipped to the frame.
 /// Pixel centres decide coverage; deterministic by construction.
 fn fill_polygon(pixels: &mut [u8], spec: FrameSpec, scale: f64, polygon: &[Point], color: [u8; 4]) {
+    if polygon
+        .iter()
+        .any(|p| !p.x.is_finite() || !p.y.is_finite())
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return;
+    }
     let min_x = polygon.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
     let max_x = polygon
         .iter()
@@ -608,6 +710,9 @@ fn fill_polygon(pixels: &mut [u8], spec: FrameSpec, scale: f64, polygon: &[Point
 /// frame. Edges round to the nearest pixel; a positive rect always
 /// paints at least one pixel.
 fn fill_rect(pixels: &mut [u8], spec: FrameSpec, rect: Rect, inset: f64, color: [u8; 4]) {
+    if !rect.x.is_finite() || !rect.y.is_finite() || !rect.w.is_finite() || !rect.h.is_finite() {
+        return;
+    }
     let x0 = (rect.x + inset).round().clamp(0.0, spec.width as f64) as u32;
     let y0 = (rect.y + inset).round().clamp(0.0, spec.height as f64) as u32;
     let mut x1 = (rect.x + rect.w - inset)
@@ -678,17 +783,6 @@ fn rrect_sdf(px: f64, py: f64, rect: Rect, radius: f64) -> f64 {
     outside + qx.max(qy).min(0.0) - radius
 }
 
-/// Vessel corner radius (shader): wet vessels cap at 7pt, dry
-/// glass at 14pt, both a fraction of the small side.
-fn vessel_radius(width: f64, height: f64, level: f64) -> f64 {
-    let small = width.min(height);
-    if level > 0.0015 {
-        (small * 0.24).min(7.0)
-    } else {
-        (small * 0.20).min(14.0)
-    }
-}
-
 /// Linear-light RGB (shader coefficients) to sRGB bytes.
 fn lin_col(rgb: [f32; 3]) -> Col {
     rgb.map(|c| {
@@ -728,8 +822,12 @@ struct Canvas {
 
 impl Canvas {
     fn new(width: u32, height: u32, background: Col) -> Self {
-        let pixels = [background[0], background[1], background[2], 255]
-            .repeat(width as usize * height as usize);
+        // Checked size: an overflowing spec gets an empty
+        // canvas every painter clips against, never a wrap.
+        let count = (width as usize)
+            .checked_mul(height as usize)
+            .unwrap_or(0);
+        let pixels = [background[0], background[1], background[2], 255].repeat(count);
         Self {
             width,
             height,
@@ -750,6 +848,61 @@ impl Canvas {
         }
     }
 
+    /// Iteration bounds for a shape spanning `min..max` on one
+    /// axis, clipped to the canvas: painters never walk pixels
+    /// they cannot paint, however large or non-finite the
+    /// shape's bounds are.
+    fn clip_axis(&self, min: f64, max: f64, horizontal: bool) -> (i32, i32) {
+        let limit = if horizontal {
+            self.width
+        } else {
+            self.height
+        } as i32;
+        let lo = if min.is_finite() {
+            (min.floor() as i64).clamp(0, i64::from(limit)) as i32
+        } else if min > 0.0 {
+            limit
+        } else {
+            0
+        };
+        let hi = if max.is_finite() {
+            (max.ceil() as i64).clamp(0, i64::from(limit)) as i32
+        } else if max > 0.0 {
+            limit
+        } else {
+            0
+        };
+        (lo, hi.max(lo))
+    }
+
+    /// Add linear-light colour to a pixel (halo is additive
+    /// upstream: it only adds, so it may cross other cells).
+    fn add_lin(&mut self, x: i32, y: i32, color: [f32; 3]) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let at = (y as usize * self.width as usize + x as usize) * 4;
+        let under = [
+            self.pixels[at],
+            self.pixels[at + 1],
+            self.pixels[at + 2],
+        ];
+        let lin = |byte: u8| {
+            let v = f32::from(byte) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let summed = lin_col([
+            lin(under[0]) + color[0],
+            lin(under[1]) + color[1],
+            lin(under[2]) + color[2],
+        ]);
+        self.pixels[at..at + 3].copy_from_slice(&summed);
+    }
+
     fn rounded_rect(&mut self, rect: Rect, radius: f64, color: Col, alpha: f32) {
         self.gradient_rect(rect, radius, color, color, false, alpha);
     }
@@ -763,10 +916,8 @@ impl Canvas {
         horizontal: bool,
         alpha: f32,
     ) {
-        let x0 = rect.x.floor() as i32;
-        let y0 = rect.y.floor() as i32;
-        let x1 = (rect.x + rect.w).ceil() as i32;
-        let y1 = (rect.y + rect.h).ceil() as i32;
+        let (x0, x1) = self.clip_axis(rect.x, rect.x + rect.w, true);
+        let (y0, y1) = self.clip_axis(rect.y, rect.y + rect.h, false);
         for y in y0..y1 {
             for x in x0..x1 {
                 let local_x = f64::from(x) + 0.5 - rect.x;
@@ -804,10 +955,8 @@ impl Canvas {
         color: Col,
         alpha: f32,
     ) {
-        let x0 = rect.x.floor() as i32;
-        let y0 = rect.y.floor() as i32;
-        let x1 = (rect.x + rect.w).ceil() as i32;
-        let y1 = (rect.y + rect.h).ceil() as i32;
+        let (x0, x1) = self.clip_axis(rect.x, rect.x + rect.w, true);
+        let (y0, y1) = self.clip_axis(rect.y, rect.y + rect.h, false);
         for y in y0..y1 {
             for x in x0..x1 {
                 let d = rrect_sdf(f64::from(x) + 0.5, f64::from(y) + 0.5, rect, radius);
@@ -825,23 +974,29 @@ impl Canvas {
     }
 
     /// Soft light a vessel throws outside its outline
-    /// (`halo_fs` upstream): two exponential falloffs over a
-    /// 34pt reach, following the rounded-rect distance.
-    fn glow_rounded_rect(&mut self, rect: Rect, radius: f64, color: Col, strength: f32) {
+    /// (`halo_fs` upstream): additive, two exponential
+    /// falloffs over a 34pt reach, SDF radius 6, red hue
+    /// `(0.40, 0.010, 0.018)` or white `(0.30, 0.26, 0.24)`
+    /// for the picked halo. Painted after the tiles: it only
+    /// adds, so it may cross other cells.
+    fn glow_rounded_rect(&mut self, rect: Rect, _radius: f64, white: bool, strength: f32) {
         let reach = 34.0;
-        let x0 = (rect.x - reach).floor() as i32;
-        let y0 = (rect.y - reach).floor() as i32;
-        let x1 = (rect.x + rect.w + reach).ceil() as i32;
-        let y1 = (rect.y + rect.h + reach).ceil() as i32;
+        let (x0, x1) = self.clip_axis(rect.x - reach, rect.x + rect.w + reach, true);
+        let (y0, y1) = self.clip_axis(rect.y - reach, rect.y + rect.h + reach, false);
+        let hue = if white {
+            [0.30, 0.26, 0.24]
+        } else {
+            [0.40, 0.010, 0.018]
+        };
         for y in y0..y1 {
             for x in x0..x1 {
-                let d = rrect_sdf(f64::from(x) + 0.5, f64::from(y) + 0.5, rect, radius);
+                let d = rrect_sdf(f64::from(x) + 0.5, f64::from(y) + 0.5, rect, 6.0);
                 if d <= 0.0 || d >= reach {
                     continue;
                 }
                 let fall = (0.55 * (-d / 4.5).exp() + 0.45 * (-d / 15.0).exp())
                     * (1.0 - smoothstep(14.0, reach as f32, d as f32) as f64);
-                self.blend(x, y, color, strength * fall as f32);
+                self.add_lin(x, y, scale_lin(hue, strength * fall as f32));
             }
         }
     }
@@ -854,8 +1009,10 @@ impl Canvas {
         let max_x = points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
         let min_y = points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
         let max_y = points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
-        for y in min_y.floor() as i32..max_y.ceil() as i32 {
-            for x in min_x.floor() as i32..max_x.ceil() as i32 {
+        let (x0, x1) = self.clip_axis(min_x, max_x, true);
+        let (y0, y1) = self.clip_axis(min_y, max_y, false);
+        for y in y0..y1 {
+            for x in x0..x1 {
                 if point_in_polygon(points, f64::from(x) + 0.5, f64::from(y) + 0.5) {
                     self.blend(x, y, color, alpha);
                 }
@@ -877,8 +1034,10 @@ impl Canvas {
         let max_y = a.y.max(b.y) + half + 1.0;
         let (dx, dy) = (b.x - a.x, b.y - a.y);
         let length_sq = (dx * dx + dy * dy).max(f64::EPSILON);
-        for y in min_y.floor() as i32..max_y.ceil() as i32 {
-            for x in min_x.floor() as i32..max_x.ceil() as i32 {
+        let (x0, x1) = self.clip_axis(min_x, max_x, true);
+        let (y0, y1) = self.clip_axis(min_y, max_y, false);
+        for y in y0..y1 {
+            for x in x0..x1 {
                 let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
                 let t = (((px - a.x) * dx + (py - a.y) * dy) / length_sq).clamp(0.0, 1.0);
                 let dist = ((px - (a.x + dx * t)).powi(2) + (py - (a.y + dy * t)).powi(2)).sqrt();
@@ -945,66 +1104,155 @@ fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
-/// One marble tile body: dry tinted glass with a sparse caustic
+/// How one tile body is painted (shader vessel flags).
+#[derive(Clone, Copy)]
+struct TilePaint {
+    level: f64,
+    alpha: f32,
+    /// Surface stir; bubbles only rise above 0.03 (shader).
+    stir: f64,
+    hot: bool,
+    picked: bool,
+    group: bool,
+    outer: bool,
+    rest: bool,
+    /// Dry glass (level and goal both zero, not group/REST):
+    /// tinted glass with the gradient-noise web.
+    dry: bool,
+}
+
+/// One marble tile body, the vessel shader on the CPU: group
+/// frame glass, dry tinted glass with the exact gradient-noise
 /// web, or a wet vessel — dark air, bright surface face band,
-/// saturated red below with caustic ridges and bubbles near the
-/// surface fading into deep pools. `level` is the bloat share.
-fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, level: f64, alpha: f32) {
-    let radius = vessel_radius(rect.w, rect.h, level);
-    // Shader dry tint: tint*(0.9-0.52*down); wet blood
-    // fresh->rich->deep with reach-based falloff.
-    let dry_top = scale_col(hex_col(dry_hex), 0.98);
-    let dry_bottom = scale_col(hex_col(dry_hex), 0.42);
+/// saturated red below with caustic ridges, depth clouds and
+/// stir-gated bubbles — finished with the SDF edge ring and
+/// the picked band. `seed` folds to 5 bits like the shader.
+fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, paint: TilePaint) {
+    let level = paint.level;
+    let radius = vessel_radius_for(rect.w, rect.h, level, paint.group, paint.outer);
     let vessel = Vessel::with_level(rect.w, rect.h, level);
-    let wet = level > 0.0015;
-    // Absolute vein density (upstream `pos * 0.010`): broad
-    // ridges on every tile size, never a per-tile contour map.
-    let scale = 100.0;
+    let wet = !paint.group && level > 0.0015;
     let small = rect.w.min(rect.h);
+    let fine = fine_factor(small as f32);
     let reach = (rect.h * 0.9).clamp(40.0, 420.0);
-    // Deterministic bubbles in the liquid body (shader: five
-    // rising rings; the shot freezes them at seeded depths).
-    let bubbles: Vec<(f64, f64, f64)> = if wet && rect.w > 70.0 && rect.h > 60.0 {
-        (0..9)
-            .map(|i| {
-                let fx = 0.08 + 0.84 * hash01(&format!("tile-bubble-x{seed}-{i}"));
-                let fy = 0.12 + 0.80 * hash01(&format!("tile-bubble-y{seed}-{i}"));
-                let r = 1.1 + 2.4 * hash01(&format!("tile-bubble-r{seed}-{i}"));
-                (
-                    fx * rect.w,
-                    vessel.surface_y + fy * (rect.h - vessel.surface_y),
-                    r,
-                )
-            })
-            .collect()
-    } else {
-        Vec::new()
+    let seed_bits = (seed % 32) as f32;
+    // Frozen clock turn for the caustic drift.
+    let turn = FROZEN_CLOCK / 8.0;
+    let drift = (std::f32::consts::TAU * turn).sin() * 0.9;
+    let tint_lin = {
+        let c = Rgba::from_hex(dry_hex);
+        [c.r, c.g, c.b]
     };
-    let x0 = rect.x.floor() as i32;
-    let y0 = rect.y.floor() as i32;
-    let x1 = (rect.x + rect.w).ceil() as i32;
-    let y1 = (rect.y + rect.h).ceil() as i32;
+    let (x0, x1) = canvas.clip_axis(rect.x, rect.x + rect.w, true);
+    let (y0, y1) = canvas.clip_axis(rect.y, rect.y + rect.h, false);
     for y in y0..y1 {
         for x in x0..x1 {
-            let local_x = f64::from(x) + 0.5 - rect.x;
-            let local_y = f64::from(y) + 0.5 - rect.y;
-            if rrect_sdf(f64::from(x) + 0.5, f64::from(y) + 0.5, rect, radius) > 0.0 {
+            let px = f64::from(x) + 0.5;
+            let py = f64::from(y) + 0.5;
+            let local_x = px - rect.x;
+            let local_y = py - rect.y;
+            let d = rrect_sdf(px, py, rect, radius);
+            if d > 0.0 {
                 continue;
             }
-            let surface = vessel.surface_y + stir_wave_y(local_x, rect.w, RENDER_STIR);
-            let lip = vessel.lip.min((surface - 0.4).max(0.0));
-            let in_liquid = wet && local_y >= surface;
-            let in_face = wet && !in_liquid && local_y >= surface - lip;
-            let t = (local_y / rect.h.max(1.0)) as f32;
-            let vein = marble_vein(seed, local_x as f32, local_y as f32, scale);
-            let pool = marble_pool(seed, local_x as f32, local_y as f32, scale);
-            // Detail fades on small tiles and under the label
-            // band (shader `detail`).
-            let detail =
-                smoothstep(25.0, 120.0, small as f32) * smoothstep(15.0, 62.0, local_y as f32);
-            let mut color = if in_liquid {
-                let sunk = (local_y - surface) as f32;
-                // fresh -> rich -> deep, in linear light.
+            // SDF inset: distance to the rounded outline, the
+            // shader's `inset = max(-d, 0)` for wall/edge terms.
+            let inset = (-d).max(0.0) as f32;
+            let down = (local_y / rect.h.max(1.0)) as f32;
+            let (front, back) = vessel.surface_at(
+                local_x,
+                rect.w,
+                rect.h,
+                [0.0; 3],
+                paint.stir,
+                f64::from(seed_bits),
+                f64::from(turn),
+                0.5,
+            );
+            let in_liquid = wet && local_y >= front;
+            let in_face = wet && !in_liquid && local_y >= back;
+            let mut color: [f32; 3] = if paint.group {
+                let mut c = mix_lin(
+                    [0.0072, 0.0050, 0.0055],
+                    [0.0052, 0.0036, 0.0040],
+                    down,
+                );
+                if paint.hot {
+                    c = scale_lin(c, 1.7);
+                }
+                c
+            } else if paint.dry {
+                // Dry glass: tint falloff, wall shade, exact web.
+                let shade = 0.84 + 0.16 * smoothstep(0.0, 25.0, inset);
+                let mut c = scale_lin(tint_lin, (0.9 - 0.52 * down) * shade);
+                let detail = detail_fade(small as f32, local_y as f32);
+                if detail > 0.0 {
+                    let web = marble_web(seed_bits, local_x as f32, local_y as f32, small as f32);
+                    let ivory = [1.0, 0.72, 0.55];
+                    let tint_len =
+                        (tint_lin[0].powi(2) + tint_lin[1].powi(2) + tint_lin[2].powi(2))
+                            .sqrt()
+                            .max(f32::EPSILON);
+                    let norm = [
+                        tint_lin[0] / tint_len,
+                        tint_lin[1] / tint_len,
+                        tint_lin[2] / tint_len,
+                    ];
+                    c = scale_lin(c, 1.0 - detail + detail * (0.72 + web.mist * 0.6));
+                    c = add_lin(
+                        c,
+                        scale_lin(
+                            mix_lin(ivory, norm, 0.45),
+                            detail * (0.018 * (-web.trunk * 10.0).exp() + 0.076 * web.web),
+                        ),
+                    );
+                }
+                let gleam = (-0.014
+                    * ((local_x - rect.w * 0.21).powi(2) + local_y.powi(2)).sqrt() as f32)
+                    .exp();
+                c = add_lin(
+                    c,
+                    scale_lin([1.0, 0.72, 0.55], 0.012 * gleam + 0.026 * (-inset * 0.27).exp()),
+                );
+                scale_lin(c, 0.78 + 0.22 * smoothstep(13.0, 52.0, local_y as f32))
+            } else {
+                // Wet vessel glass (air above the surface).
+                let tone = 0.80 + 0.40 * hash1(seed_bits + 3.0);
+                let mut c = scale_lin(
+                    mix_lin(
+                        [0.0205, 0.0150, 0.0160],
+                        [0.0085, 0.0060, 0.0066],
+                        smoothstep(0.0, 1.0, down),
+                    ),
+                    tone,
+                );
+                c = scale_lin(
+                    c,
+                    0.62 + 0.38 * smoothstep(0.0, 0.22 * small as f32 + 2.0, inset),
+                );
+                let glow_r = ((local_x / (rect.w * 0.55).max(1.0)).powi(2)
+                    + (local_y / (rect.h * 0.35 + 14.0)).powi(2))
+                .sqrt() as f32;
+                c = add_lin(c, scale_lin([1.0, 1.0, 1.0], fine * 0.0065 * (-glow_r * 1.6).exp()));
+                if paint.rest {
+                    c = scale_lin(c, 0.5);
+                }
+                if paint.hot {
+                    c = scale_lin(c, 1.6);
+                }
+                if wet && !vessel.brim {
+                    let over = (back - local_y).max(0.0) as f32;
+                    let glow = air_glow(over, small as f32);
+                    let level_fade = smoothstep(0.0, 0.04, level as f32);
+                    c = add_lin(
+                        c,
+                        scale_lin([glow.r, glow.g, glow.b], level_fade),
+                    );
+                }
+                c
+            };
+            if in_liquid {
+                let sunk = (local_y - front.max(0.0)).max(0.0) as f32;
                 let mut blood = mix_lin(
                     [0.86, 0.018, 0.030],
                     [0.42, 0.0040, 0.014],
@@ -1015,70 +1263,146 @@ fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, level: 
                     [0.050, 0.0009, 0.0042],
                     smoothstep((reach * 0.22) as f32, reach as f32, sunk),
                 );
-                // Darker clouds in the depth, caustic ridges
-                // only where surface light still reaches.
-                blood = scale_lin(blood, 0.86 + 0.26 * pool);
-                let caustic = vein.powi(2) * (-sunk / (reach as f32 * 0.20)).exp();
-                blood = add_lin(
-                    blood,
-                    scale_lin(
-                        [0.60, 0.040, 0.035],
-                        caustic * 0.55 * smoothstep(9.0, 34.0, small as f32),
-                    ),
-                );
-                // Bright skin just under the surface.
-                blood = add_lin(blood, scale_lin([0.62, 0.080, 0.055], (-sunk / 2.2).exp()));
-                // Thick in the middle, thin at the glass walls.
-                let inset = local_x
-                    .min(rect.w - local_x)
-                    .min(local_y)
-                    .min(rect.h - local_y) as f32;
+                // Thick in the middle, thin at the glass (SDF wall).
                 let wall = (-inset / (3.0 + small as f32 * 0.045)).exp();
-                blood = scale_lin(blood, 1.0 - 0.42 * wall);
-                let mut c = lin_col(blood);
-                // Bubble rings.
-                for &(bx, by, br) in &bubbles {
-                    let dist = ((local_x - bx).powi(2) + (local_y - by).powi(2)).sqrt();
-                    if dist < br + 1.0 {
-                        let ring = (1.0 - smoothstep(br as f32, (br + 0.7) as f32, dist as f32))
-                            * (0.25 + 0.75 * smoothstep((br * 0.4) as f32, br as f32, dist as f32));
-                        c = lerp_col(c, hex_col(0xffc9c4), ring * 0.38);
+                blood = mix_lin(blood, scale_lin(blood, 0.42), wall * 0.75);
+                if fine > 0.0 {
+                    // Caustic ridge: two gradient-noise fields
+                    // whose sum crosses 1.
+                    let gx = local_x as f32 * 0.030 + seed_bits;
+                    let gy = sunk * 0.030 + seed_bits;
+                    let cos_turn = (std::f32::consts::TAU * turn).cos();
+                    let n1 = gradient_noise(
+                        gx + drift,
+                        gy * 1.7 + cos_turn * 0.6,
+                    );
+                    let (tx, ty) = turned(gx, gy);
+                    let n2 = gradient_noise(tx * 2.1 - cos_turn * 0.8, ty * 2.1 + drift);
+                    let ridge = (1.0 - (n1 + n2 - 1.0).abs() * 2.6).clamp(0.0, 1.0);
+                    blood = add_lin(
+                        blood,
+                        scale_lin(
+                            [0.60, 0.040, 0.035],
+                            fine * ridge.powi(3) * (-sunk / (reach as f32 * 0.20)).exp() * 0.62,
+                        ),
+                    );
+                    // Slow darker clouds in the depth.
+                    let (hx, hy) = turned(local_x as f32, local_y as f32 * 1.4);
+                    let h2x = hx * 0.011 + seed_bits * 3.0 + drift * 0.25;
+                    let h2y = hy * 0.011 + seed_bits * 3.0;
+                    let (thx, thy) = turned(h2x, h2y);
+                    let cloud = 0.68 * gradient_noise(h2x, h2y)
+                        + 0.32 * gradient_noise(thx * 2.3, thy * 2.3);
+                    blood = scale_lin(
+                        blood,
+                        1.0 - fine * 0.36 * smoothstep(0.30, 0.80, cloud),
+                    );
+                    // Bubbles, gated by stir: a settled vessel
+                    // has none. Five rising rings, frozen clock.
+                    if paint.stir > 0.03 {
+                        for i in 0..5 {
+                            let h = hash1(seed_bits * 7.0 + i as f32 * 13.7);
+                            let rise = (turn * (1 + i % 3) as f32 + h).fract();
+                            let bx = (0.08 + 0.84 * hash1(h * 91.0)) as f64 * rect.w
+                                + (f64::from(rise) * 19.0 + f64::from(h) * 6.0).sin() * 3.0;
+                            let by = rect.h - f64::from(rise) * (rect.h - front);
+                            let br = 1.1 + 2.4 * f64::from(hash1(h * 37.0));
+                            let dist =
+                                ((local_x - bx).powi(2) + (local_y - by).powi(2)).sqrt() as f32;
+                            let ring = (1.0
+                                - smoothstep(br as f32, br as f32 + 0.7, dist))
+                                * (0.25
+                                    + 0.75
+                                        * smoothstep(br as f32 * 0.4, br as f32, dist));
+                            blood = add_lin(
+                                blood,
+                                scale_lin(
+                                    [0.75, 0.16, 0.13],
+                                    ring * smoothstep(0.03, 0.3, paint.stir as f32)
+                                        * (1.0 - smoothstep(0.9, 1.0, rise))
+                                        * smoothstep(0.0, 0.06, rise),
+                                ),
+                            );
+                        }
                     }
                 }
-                c
+                if !vessel.brim {
+                    let glow = skin_glow_fine(sunk, fine);
+                    blood = add_lin(blood, [glow.r, glow.g, glow.b]);
+                }
+                if paint.hot {
+                    blood = scale_lin(blood, 1.22);
+                }
+                color = blood;
             } else if in_face {
-                // Far edge of the surface: skin brightening
-                // toward the front edge.
-                let across = ((local_y - (surface - lip)) / lip.max(0.5)) as f32;
-                lin_col(mix_lin([0.36, 0.016, 0.020], [1.0, 0.215, 0.150], across))
-            } else if wet {
-                // Air above the surface is dark glass with a red
-                // glow rising off the liquid, never dry tint.
-                let over = (surface - lip - local_y).max(0.0) as f32;
-                let glow = (-over / (7.0 + small as f32 * 0.05)).exp();
-                lin_col(add_lin(
-                    [0.0205, 0.0150, 0.0160],
-                    scale_lin([0.110, 0.0060, 0.0072], glow),
-                ))
-            } else {
-                let base = lerp_col(dry_top, dry_bottom, t);
-                let mut c = scale_col(base, 0.88 + 0.22 * pool);
-                c = lerp_col(c, hex_col(BONE_HEX), vein * 0.20 * detail);
-                c
-            };
-            // Glass reflection streak down the left wall.
-            let streak = smoothstep(3.0, 7.0, local_x as f32)
-                * (1.0 - smoothstep(8.0, (13.0 + rect.w * 0.02) as f32, local_x as f32))
-                * smoothstep(5.0, 30.0, local_y as f32)
-                * smoothstep(5.0, 60.0, (rect.h - local_y) as f32);
-            if streak > 0.0 {
-                color = lerp_col(
+                let across = ((local_y - back) / (front - back).max(0.5)) as f32;
+                let skin = skin_color(across);
+                color = [skin.r, skin.g, skin.b];
+            }
+            // Reflections on the front of the glass.
+            if !paint.group && fine > 0.0 {
+                let wet_k = if in_liquid || in_face { 1.0 } else { 0.0 };
+                let streak = smoothstep(3.0, 7.0, local_x as f32)
+                    * (1.0 - smoothstep(8.0, (13.0 + rect.w * 0.02) as f32, local_x as f32))
+                    * smoothstep(5.0, 30.0, local_y as f32)
+                    * smoothstep(5.0, 60.0, (rect.h - local_y) as f32);
+                color = add_lin(
                     color,
-                    hex_col(0xffe8e2),
-                    streak * if in_liquid { 0.10 } else { 0.045 },
+                    scale_lin(
+                        [1.0, 0.72, 0.70],
+                        fine * streak * (0.0045 + (0.055 - 0.0045) * wet_k),
+                    ),
+                );
+                color = add_lin(
+                    color,
+                    scale_lin(
+                        [1.0, 0.75, 0.72],
+                        fine * (-(local_y as f32) / 5.0).exp() * (0.004 + (0.045 - 0.004) * wet_k),
+                    ),
                 );
             }
-            canvas.blend(x, y, color, alpha);
+            // Edge ring: the outer 1pt band inside the outline.
+            let aa = 0.5f32;
+            let inside = (0.5 - d as f32 / (2.0 * aa)).clamp(0.0, 1.0);
+            let rim = (0.5 - (d as f32 + 1.0) / (2.0 * aa)).clamp(0.0, 1.0);
+            let ring = (inside - rim).clamp(0.0, 1.0);
+            if ring > 0.0 {
+                let mut edge = mix_lin([0.056, 0.040, 0.042], [0.022, 0.015, 0.016], down);
+                if paint.group && !paint.outer {
+                    edge = scale_lin(edge, 0.62);
+                }
+                let wet_k = if in_liquid || in_face { 0.85 } else { 0.0 };
+                edge = mix_lin(
+                    edge,
+                    mix_lin(
+                        [1.0, 0.13, 0.11],
+                        [0.30, 0.006, 0.016],
+                        smoothstep(0.0, 0.9, down),
+                    ),
+                    wet_k,
+                );
+                if paint.dry {
+                    edge = mix_lin(
+                        edge,
+                        add_lin(scale_lin(color, 2.35), [0.070, 0.045, 0.04]),
+                        0.70,
+                    );
+                }
+                if paint.hot {
+                    edge = mix_lin(edge, [0.62, 0.50, 0.47], 0.62);
+                }
+                color = mix_lin(
+                    color,
+                    edge,
+                    ring * (0.35 + 0.65 * smoothstep(4.0, 14.0, small as f32)),
+                );
+            }
+            // Picked band: 2.25pt inside the edge, bone.
+            if paint.picked {
+                let band = (0.5 - (d as f32 + 2.25) / (2.0 * aa)).clamp(0.0, 1.0);
+                color = mix_lin(color, [0.93, 0.85, 0.80], (inside - band).clamp(0.0, 1.0));
+            }
+            canvas.blend(x, y, lin_col(color), paint.alpha);
         }
     }
 }
@@ -1090,14 +1414,12 @@ fn marble_tile(canvas: &mut Canvas, rect: Rect, seed: u64, dry_hex: u32, level: 
 /// a bright wine body below — the flow shader's drop mode,
 /// frozen at a fixed clock phase for the shot. The drop body is
 /// ~73% of the box width, not the full box.
-fn paint_drop(canvas: &mut Canvas, rect: Rect, level: Option<f64>) {
-    // Fixed clock phase (turns of the 8s clock): surface swell
-    // and bubble ages are deterministic in the shot.
-    let t = 0.40f32;
-    let x0 = rect.x.floor() as i32;
-    let y0 = rect.y.floor() as i32;
-    let x1 = (rect.x + rect.w).ceil() as i32;
-    let y1 = (rect.y + rect.h).ceil() as i32;
+fn paint_drop(canvas: &mut Canvas, rect: Rect, level: Option<f64>, clock: f32) {
+    // `clock` is seconds on the 8-second flow clock (the
+    // shader's `t`); the shot passes FROZEN_CLOCK.
+    let t = clock;
+    let (x0, x1) = canvas.clip_axis(rect.x, rect.x + rect.w, true);
+    let (y0, y1) = canvas.clip_axis(rect.y, rect.y + rect.h, false);
     for y in y0..y1 {
         for x in x0..x1 {
             let u = ((f64::from(x) + 0.5 - rect.x) / rect.w.max(1.0)) as f32;
@@ -1338,57 +1660,14 @@ fn shot_tiles_selected(
         FrameOptions::default(),
     );
     let at = |rect: Rect| Rect::new(map.x + rect.x, map.y + rect.y, rect.w, rect.h);
-    // Halo pass: light wet vessels throw on their neighbours
-    // (upstream strength by level and size), soft SDF falloff
-    // instead of a hard expanded rect.
-    for cell in &cells {
-        if !cell.is_group && cell.level() >= 0.12 && cell.rect.w * cell.rect.h >= 700.0 {
-            let rect = at(cell.rect);
-            let size = (rect.w.min(rect.h) / 90.0).min(1.0);
-            let strength = 0.48 * (0.25 + 0.75 * cell.level().min(1.0)) * (0.30 + 0.70 * size);
-            canvas.glow_rounded_rect(
-                rect,
-                vessel_radius(rect.w, rect.h, cell.level()),
-                hex_col(FRESH_HEX),
-                strength as f32 * 0.55,
-            );
-        }
-    }
+    let picked = |cell: &FrameCell| {
+        selected
+            .iter()
+            .any(|path| path == &cell.path || path == &cell.deep_path)
+    };
+    // Tile bodies first (upstream `vessels` order).
     for cell in &cells {
         let rect = at(cell.rect);
-        if cell.is_group {
-            canvas.gradient_rect(rect, 11.0, hex_col(0x171114), hex_col(0x0d090a), false, 1.0);
-            canvas.stroke_rounded_rect(rect, 11.0, hex_col(BONE_HEX), 0.14);
-            if cell.head_height > 0.0 {
-                let (size, alpha) = if cell.depth == 0 {
-                    (12.5, 0.92)
-                } else {
-                    (11.0, 0.62)
-                };
-                let name = crate::fonts::fit(Face::SansSemiBold, &cell.title, size, rect.w - 18.0);
-                draw_text(
-                    canvas,
-                    rect.x + 9.0,
-                    rect.y + (cell.head_height - size) / 2.0,
-                    size,
-                    hex_col(BONE_HEX),
-                    alpha,
-                    Face::SansSemiBold,
-                    &name,
-                );
-                draw_text_right(
-                    canvas,
-                    rect.x + rect.w - 8.0,
-                    rect.y + (cell.head_height - 11.0) / 2.0,
-                    11.0,
-                    hex_col(BONE_HEX),
-                    alpha * 0.62,
-                    Face::Sans,
-                    &size_text(cell.bytes),
-                );
-            }
-            continue;
-        }
         let dry = if cell.is_dir || cell.is_rest {
             GLASS_TINT
         } else {
@@ -1399,132 +1678,212 @@ fn shot_tiles_selected(
             rect,
             seed_of(&cell.path.to_string_lossy()),
             dry,
-            cell.level(),
-            1.0,
+            TilePaint {
+                level: if cell.is_group { 0.0 } else { cell.level() },
+                alpha: 1.0,
+                // Settled shot: no stir, so no bubbles.
+                stir: 0.0,
+                hot: false,
+                picked: picked(cell),
+                group: cell.is_group,
+                outer: cell.depth == 0,
+                rest: cell.is_rest,
+                dry: !cell.is_group && !cell.is_rest && cell.level() <= 0.0,
+            },
         );
-        canvas.stroke_rounded_rect(
-            rect,
-            vessel_radius(rect.w, rect.h, cell.level()),
-            hex_col(BONE_HEX),
-            0.16,
-        );
-        // Hero label on a large cleanup tile: title, detail and
-        // the serif size at the bottom-left, as upstream.
-        let hero = cell.is_item && rect.w > 174.0 && rect.h > 111.0;
-        if hero {
-            let relative = cell
-                .path
-                .strip_prefix(&disk.root.path)
-                .unwrap_or(&cell.path);
-            let title = relative
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .map(|parent| parent.display().to_string())
-                .unwrap_or_else(|| cell.name.clone());
-            let age = disk
-                .items
-                .iter()
-                .find(|item| item.path == cell.path)
-                .map(|item| age_text(now.saturating_sub(item.newest) / 86_400))
-                .unwrap_or_else(|| "today".to_string());
+    }
+    // Halo pass after the tiles, additive: light wet vessels
+    // throw on their neighbours (upstream strength by level
+    // and size; only cells at level >= 0.12 and 700 sq pt).
+    for cell in &cells {
+        if !cell.is_group && cell.level() >= 0.12 && cell.rect.w * cell.rect.h >= 700.0 {
+            let rect = at(cell.rect);
+            let size = (rect.w.min(rect.h) / 90.0).min(1.0);
+            let strength = 0.48 * (0.25 + 0.75 * cell.level().min(1.0)) * (0.30 + 0.70 * size);
+            canvas.glow_rounded_rect(rect, 6.0, false, strength as f32);
+        }
+    }
+    // Picked white halo, strength alpha * 0.6 (the picked band
+    // itself is in the tile body).
+    for cell in &cells {
+        if picked(cell) {
+            canvas.glow_rounded_rect(at(cell.rect), 6.0, true, 0.6);
+        }
+    }
+    // Labels last (upstream label pass conditions): a group
+    // needs a head, a leaf needs 46x22, and the rect must be
+    // wider than 40.
+    for cell in &cells {
+        let rect = at(cell.rect);
+        if cell.is_group && !cell.head {
+            continue;
+        }
+        if !cell.is_group && (rect.w < 46.0 || rect.h < 22.0) {
+            continue;
+        }
+        if rect.w <= 40.0 {
+            continue;
+        }
+        shot_label(canvas, disk, cell, rect, now);
+    }
+}
+
+/// One cell label, upstream `label`: hero form on a large
+/// cleanup tile, generic name/size otherwise. A REST label
+/// that does not fit whole is suppressed entirely.
+fn shot_label(canvas: &mut Canvas, disk: &Disk, cell: &FrameCell, rect: Rect, now: u64) {
+    let item = disk
+        .items
+        .iter()
+        .find(|item| item.path == cell.path || item.path == cell.deep_path);
+    // Hero: not a group, not REST, over 174x111, bloat present,
+    // and a cleanup item. Insets 14, rows at -100/-85, +20, +39.
+    if !cell.is_group && !cell.is_rest && rect.w > 174.0 && rect.h > 111.0 && cell.bloat_bytes > 0 {
+        if let Some(item) = item {
             let big = rect.w > 260.0 && rect.h > 150.0;
             let number = if big { 36.0 } else { 24.0 };
-            let base = rect.y + rect.h - if big { 104.0 } else { 88.0 };
+            let inset = 14.0;
+            let room = rect.w - 2.0 * inset;
+            let y = rect.y + rect.h - if big { 100.0 } else { 85.0 };
+            let title = item_title(item, &disk.root.path);
+            let detail = if item.kind == Kind::Tree {
+                "Git worktree".to_string()
+            } else {
+                cell.name.clone()
+            };
+            let age = age_text(now.saturating_sub(item.newest) / 86_400);
             draw_text(
                 canvas,
-                rect.x + 15.0,
-                base,
+                rect.x + inset,
+                y,
                 14.0,
                 hex_col(BONE_HEX),
                 1.0,
                 Face::SansSemiBold,
-                &crate::fonts::fit(Face::SansSemiBold, &title, 14.0, rect.w - 28.0),
+                &crate::fonts::fit(Face::SansSemiBold, &title, 14.0, room),
             );
             draw_text(
                 canvas,
-                rect.x + 15.0,
-                base + 21.0,
+                rect.x + inset,
+                y + 20.0,
                 12.0,
                 hex_col(BONE_HEX),
                 0.80,
                 Face::SansMedium,
-                &format!("{}  ·  {}", cell.name, age),
+                &crate::fonts::fit(
+                    Face::SansMedium,
+                    &format!("{detail}  ·  {age}"),
+                    12.0,
+                    room,
+                ),
             );
             draw_text(
                 canvas,
-                rect.x + 15.0,
-                base + 41.0,
+                rect.x + inset,
+                y + 39.0,
                 number,
                 hex_col(BONE_HEX),
                 1.0,
                 Face::Serif,
                 &size_text(cell.bytes),
             );
-        } else if rect.w > 46.0 && rect.h > 22.0 {
-            let size = if rect.w > 140.0 && rect.h > 80.0 {
-                13.0
-            } else {
-                11.0
-            };
-            let name = if cell.is_rest {
-                "small files".to_string()
-            } else {
-                cell.title.clone()
-            };
-            // Wet labels sit below the air band, inside the
-            // liquid (upstream `air(h) + 6`), not on the surface.
-            let label_top = if cell.level() > 0.5 {
-                air_gap(rect.h) + 6.0
-            } else {
-                5.0
-            };
-            draw_text(
-                canvas,
-                rect.x + 7.0,
-                rect.y + label_top,
-                size,
-                hex_col(BONE_HEX),
-                if cell.is_rest { 0.38 } else { 1.0 },
-                Face::SansMedium,
-                &crate::fonts::fit(Face::SansMedium, &name, size, rect.w - 14.0),
-            );
-            if rect.h > 40.0 {
-                draw_text(
-                    canvas,
-                    rect.x + 7.0,
-                    rect.y + label_top + size * 1.35,
-                    11.0,
-                    hex_col(BONE_HEX),
-                    0.91,
-                    Face::Sans,
-                    &size_text(cell.bytes),
-                );
-            }
+            return;
         }
     }
-    // Review selected outline: inside-edge 2.25pt bone band +
-    // white halo, following vessel radius (look.blood).
-    for cell in &cells {
-        if selected
-            .iter()
-            .any(|path| path == &cell.path || path == &cell.deep_path)
-        {
-            let rect = at(cell.rect);
-            let radius = vessel_radius(rect.w, rect.h, cell.level());
-            // Subtle bone halo outside, then the picked band:
-            // 2.25pt inside the edge, following the corner
-            // radius (shader `picked`).
-            canvas.glow_rounded_rect(rect, radius, hex_col(BONE_HEX), 0.16);
-            canvas.stroke_rounded_rect_band(rect, radius, 2.25, lin_col([0.93, 0.85, 0.80]), 0.96);
-        }
+    let outer = cell.depth == 0;
+    let size = if outer {
+        12.5
+    } else if !cell.is_group && rect.w > 140.0 && rect.h > 80.0 {
+        13.0
+    } else {
+        11.0
+    };
+    let face = if cell.is_group {
+        Face::SansSemiBold
+    } else {
+        Face::SansMedium
+    };
+    let left = rect.x
+        + if cell.is_group {
+            if outer { 9.0 } else { 6.0 }
+        } else {
+            7.0
+        };
+    let top = rect.y
+        + if cell.is_group {
+            if outer { 6.0 } else { 3.5 }
+        } else if cell.level() > 0.5 {
+            air_gap(rect.h) + 6.0
+        } else {
+            5.0
+        };
+    let bytes = size_text(cell.bytes);
+    let small = if size > 12.0 { 11.5 } else { 10.0 };
+    let wide = text_width(Face::Sans, &bytes, small);
+    let room = rect.x + rect.w - left - 7.0;
+    let side = cell.is_group && room > wide + 60.0;
+    let name = cell.title.clone();
+    let text = crate::fonts::fit(
+        face,
+        &name,
+        size,
+        if side { room - wide - 10.0 } else { room },
+    );
+    // REST suppression: a truncated remainder label says
+    // nothing, so it (and its size) is not painted at all.
+    if text.is_empty() || (cell.is_rest && text != name) {
+        return;
+    }
+    let bright = if cell.is_rest {
+        0.38
+    } else if cell.is_group {
+        if outer { 0.92 } else { 0.62 }
+    } else {
+        1.0
+    };
+    let line = size * 1.35;
+    draw_text(
+        canvas,
+        left,
+        top,
+        size,
+        hex_col(BONE_HEX),
+        bright,
+        face,
+        &text,
+    );
+    if side {
+        draw_text(
+            canvas,
+            rect.x + rect.w - 8.0 - wide,
+            top + 0.5,
+            small,
+            hex_col(BONE_HEX),
+            bright * 0.62,
+            Face::Sans,
+            &bytes,
+        );
+    } else if !cell.is_group && top + 2.0 * line < rect.y + rect.h && room > wide {
+        draw_text(
+            canvas,
+            left,
+            top + line,
+            small,
+            hex_col(BONE_HEX),
+            bright * 0.91,
+            Face::Sans,
+            &bytes,
+        );
     }
 }
 
 /// Funnel where the stream meets a slab (flow shader endpoint
 /// mode): elliptical meniscus ring with a frozen ripple.
-fn paint_funnel(canvas: &mut Canvas, center: Point) {
-    for y in (center.y - 22.0).floor() as i32..(center.y + 22.0).ceil() as i32 {
-        for x in (center.x - 42.0).floor() as i32..(center.x + 42.0).ceil() as i32 {
+fn paint_funnel(canvas: &mut Canvas, center: Point, clock: f32) {
+    let (x0, x1) = canvas.clip_axis(center.x - 42.0, center.x + 42.0, true);
+    let (y0, y1) = canvas.clip_axis(center.y - 22.0, center.y + 22.0, false);
+    for y in y0..y1 {
+        for x in x0..x1 {
             let pos = [
                 f64::from(x) + 0.5 - center.x,
                 (f64::from(y) + 0.5 - center.y) * 2.38,
@@ -1533,7 +1892,7 @@ fn paint_funnel(canvas: &mut Canvas, center: Point) {
             if r > 42.0 {
                 continue;
             }
-            let wave = 0.35f32;
+            let wave = (clock * 0.75).fract();
             let ripple = (1.0 - wave) * (-(r - 10.0 - wave * 25.0).abs() * 0.78).exp();
             let meniscus = (-(r - 15.0).abs() * 0.52).exp();
             let mut c = scale_lin(
@@ -1549,15 +1908,23 @@ fn paint_funnel(canvas: &mut Canvas, center: Point) {
     }
 }
 
-/// The 3D stream: one tapered ribbon between layer anchors
-/// (flow shader stream mode), 15-35pt wide — flared at both
-/// contacts, narrow mid-flight — with side shading, travelling
-/// cells, a gloss stripe and a soft glow. Frozen clock phase.
-fn paint_stream(canvas: &mut Canvas, anchors: &[Point]) {
-    if anchors.len() < 2 {
-        return;
+/// The 3D stream: one tapered ribbon per segment between
+/// consecutive layer anchors (flow shader stream mode is one
+/// quad per segment), flared at both contacts of every
+/// segment, narrow mid-flight — with side shading, travelling
+/// cells, a gloss stripe and a soft glow. `clock` is seconds
+/// on the 8-second flow clock; the shot passes FROZEN_CLOCK.
+fn paint_stream(canvas: &mut Canvas, anchors: &[Point], clock: f32) {
+    for (segment, pair) in anchors.windows(2).enumerate() {
+        paint_stream_segment(canvas, pair[0], pair[1], segment, clock);
     }
-    let path = vein_path(anchors);
+    for anchor in anchors {
+        paint_funnel(canvas, *anchor, clock);
+    }
+}
+
+fn paint_stream_segment(canvas: &mut Canvas, from: Point, to: Point, segment: usize, clock: f32) {
+    let path = vein_path(&[from, to]);
     // Cumulative arc length for the along-stream parameter.
     let mut cumulative = vec![0.0f64; path.len()];
     for i in 1..path.len() {
@@ -1569,8 +1936,10 @@ fn paint_stream(canvas: &mut Canvas, anchors: &[Point]) {
     let max_x = path.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max) + 46.0;
     let min_y = path.iter().map(|p| p.y).fold(f64::INFINITY, f64::min) - 46.0;
     let max_y = path.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max) + 46.0;
-    for y in min_y.floor() as i32..max_y.ceil() as i32 {
-        for x in min_x.floor() as i32..max_x.ceil() as i32 {
+    let (x0, x1) = canvas.clip_axis(min_x, max_x, true);
+    let (y0, y1) = canvas.clip_axis(min_y, max_y, false);
+    for y in y0..y1 {
+        for x in x0..x1 {
             let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
             // Nearest point on the centreline, with signed side.
             let (mut dist, mut signed, mut along) = (f64::INFINITY, 0.0, 0.0);
@@ -1588,39 +1957,46 @@ fn paint_stream(canvas: &mut Canvas, anchors: &[Point]) {
                     along = (cumulative[i] + t * len) / total;
                 }
             }
-            // Width profile: contacts flare, middle narrows.
-            let travel = along as f32 + 0.35;
-            let wave = (std::f32::consts::TAU * travel - 0.9).sin();
-            let bend = (std::f32::consts::PI * along as f32).sin();
-            let beat = (-26.0 * (along as f32 - 0.62).powi(2)).exp();
-            let half = (8.0 + 1.6 * wave + 10.0 * (1.0 - bend).max(0.0).powi(6) + 3.0 * beat)
-                .clamp(7.5, 17.5);
-            let edge = dist as f32 - half;
+            // Width profile per segment: both contacts flare,
+            // the middle narrows (shader stream mode, with
+            // `along` as its `y` and the segment index as the
+            // travel offset).
+            let along = along as f32;
+            let travel = along + segment as f32;
+            let phase = (clock * 0.5 - segment as f32 * 0.5).fract() * 2.0;
+            let beat = (-26.0 * (along - phase).powi(2)).exp();
+            let wave = (6.28 * travel - 1.57 * clock).sin();
+            let bend = (std::f32::consts::PI * along).sin();
+            let drift = bend * (8.0 * wave + 4.0 * (along * std::f32::consts::PI + 2.35619 * clock).sin());
+            let half = (7.5 + 1.6 * wave + 10.0 * (1.0 - bend).max(0.0).powi(6) + 3.0 * beat).max(1.0);
+            let signed = signed as f32 - drift;
+            let edge = signed.abs() - half;
+            let _ = dist;
             let body = 1.0 - smoothstep(-0.4, 0.55, edge);
             let glow = (-edge.max(0.0) * 0.13).exp();
             let alpha = body.max(glow * 0.42);
             if alpha < 0.01 {
                 continue;
             }
-            let side = (signed as f32 / half).clamp(-1.0, 1.0);
+            let side = (signed / half).clamp(-1.0, 1.0);
             let mut wine = mix_lin(
                 [0.12, 0.0005, 0.007],
                 [0.73, 0.003, 0.022],
                 smoothstep(-0.9, 0.89, side),
             );
-            let grain = (31.0 * travel + (8.0 * side + 5.0 * travel).sin()).sin();
+            let grain = (31.0 * travel - 6.283185 * clock + (8.0 * side + 5.0 * travel).sin()).sin();
             wine = scale_lin(wine, 0.78 + 0.15 * grain + 0.36 * beat);
             // Two speeds of cells under the surface.
             for j in 0..2 {
-                let row = travel * 9.0 - if j == 0 { 1.8 } else { 1.3 };
+                let row = travel * 9.0 - clock * if j == 0 { 4.5 } else { 3.25 };
                 let seed = row.floor() * 4.11 + j as f32 * 2.1;
                 let center_side =
                     0.32 * (seed + travel * 4.0).sin() + if j == 0 { -0.19 } else { 0.21 };
                 let b = [
-                    (side - center_side) * half,
+                    signed - half * center_side,
                     (row.fract() - 0.5) * (total as f32 / 9.0),
                 ];
-                let a = seed + 0.8;
+                let a = clock * 1.570796 + seed;
                 let spun = [
                     b[0] * a.cos() - b[1] * a.sin(),
                     (b[0] * a.sin() + b[1] * a.cos()) * (1.33 + 0.45 * (seed + travel * 5.0).sin()),
@@ -1645,11 +2021,8 @@ fn paint_stream(canvas: &mut Canvas, anchors: &[Point]) {
                 scale_lin([1.0, 0.39, 0.25], 0.54 * (-edge.abs() * 1.8).exp()),
             );
             let c = mix_lin(scale_lin([0.94, 0.009, 0.031], 0.68), wine, body);
-            canvas.blend(x, y, lin_col(c), alpha * 0.97);
+            canvas.blend(x, y, lin_col(c), alpha);
         }
-    }
-    for anchor in anchors {
-        paint_funnel(canvas, *anchor);
     }
 }
 
@@ -1675,6 +2048,9 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
     let layers = chain.len();
     let full = Rect::new(0.0, 0.0, map.w, map.h);
     let mut anchors: Vec<Point> = Vec::new();
+    // Branch rect per finished layer, for the anchor-chain
+    // projection of the next layer.
+    let mut anchor_rects: Vec<Rect> = Vec::new();
     // Chips are collected and painted after the stream, as
     // upstream.
     struct Chip {
@@ -1688,7 +2064,8 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
     }
     let mut chips: Vec<Chip> = Vec::new();
     for (layer, node) in chain.iter().enumerate() {
-        let projection = layer_projection(full, layer, layers, 1.0, DEFAULT_TURN);
+        let projection =
+            layer_projection_anchored(full, layer, layers, 1.0, DEFAULT_TURN, &anchor_rects);
         let cells = layout_frames(node, full, FrameOptions::detail());
         // Branch region: next layer's root, or on the top layer
         // the heaviest bloat cell (upstream traces the largest
@@ -1707,32 +2084,41 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
         };
         let mut anchor: Option<Point> = None;
         let mut fallback_anchor: Option<Point> = None;
+        let mut branch_rect: Option<Rect> = None;
+        // Active set, upstream `cutaway`: `red` updates only on
+        // depth-0 cells, so active is exactly the branch top
+        // and its descendants in paint order — not every item,
+        // not ancestors of the branch.
+        let mut current_top: Option<&std::path::Path> = None;
         for cell in &cells {
+            if cell.depth == 0 {
+                current_top = Some(&cell.path);
+                if branch.is_some_and(|path| cell.path == *path) {
+                    branch_rect = Some(cell.rect);
+                }
+            }
+            let on_branch = branch.is_some_and(|path| current_top == Some(path.as_path()));
             let corners = projection.project_rect(full, cell.rect);
             let corners: [Point; 4] = corners.map(|p| Point::new(map.x + p.x, map.y + p.y));
-            let depth = if cell.depth == 0 { 13.0 } else { 5.0 };
-            let faces = extrude_polygon(corners, depth, DEFAULT_TURN);
-            let on_branch = cell.is_item
-                || branch.is_some_and(|path| {
-                    cell.path == *path
-                        || path.starts_with(&cell.path)
-                        || cell.path.starts_with(path)
-                });
-            let base = if on_branch {
-                hex_col(0xc40f27)
-            } else if cell.is_group {
-                hex_col(0x241b1e)
+            let projected_h = cell.rect.h / full.h.max(1.0) * projection.at.h;
+            let thickness = slab_thickness(cell.depth, projection.lift, projected_h);
+            let faces = slab_faces(corners, thickness, projection.skew);
+            // Side faces (flow shader): active mixes toward
+            // red, inactive is flat dark; both catch light at
+            // the sweep's far edge.
+            let side_base = if on_branch {
+                lin_col(mix_lin([0.13, 0.001, 0.012], [0.94, 0.009, 0.031], 0.43))
             } else {
-                hex_col(0x2e2428)
+                lin_col([0.067, 0.029, 0.045])
             };
             canvas.fill_polygon(
                 &faces.side_b,
-                scale_col(base, face_shade(FaceKind::SideB)),
+                scale_col(side_base, face_shade(FaceKind::SideB)),
                 1.0,
             );
             canvas.fill_polygon(
                 &faces.side_a,
-                scale_col(base, face_shade(FaceKind::SideA)),
+                scale_col(side_base, face_shade(FaceKind::SideA)),
                 1.0,
             );
             // Light catching the slab's lower side edges.
@@ -1759,7 +2145,7 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
             // Roof: horizontal wavy vein bands (flow shader roof),
             // not the flat map's marble web.
             let seed = seed_of(&cell.path.to_string_lossy());
-            let phase = (seed % 32) as f32 * 0.37;
+            let seed_bits = (seed % 32) as f32;
             let min_x = faces.roof.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
             let max_x = faces
                 .roof
@@ -1772,31 +2158,50 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
                 .iter()
                 .map(|p| p.y)
                 .fold(f64::NEG_INFINITY, f64::max);
-            for y in min_y.floor() as i32..max_y.ceil() as i32 {
-                for x in min_x.floor() as i32..max_x.ceil() as i32 {
+            let (rx0, rx1) = canvas.clip_axis(min_x, max_x, true);
+            let (ry0, ry1) = canvas.clip_axis(min_y, max_y, false);
+            let center = Point::new((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);
+            let dim = [
+                ((max_x - min_x) / 2.0) as f32,
+                ((max_y - min_y) / 2.0) as f32,
+            ];
+            for y in ry0..ry1 {
+                for x in rx0..rx1 {
                     let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
                     if !point_in_polygon(&faces.roof, px, py) {
                         continue;
                     }
-                    let (lx, ly) = ((px - min_x) as f32, (py - min_y) as f32);
-                    let swirl = (lx * 0.025 + (ly * 0.07 + phase).sin() + phase).sin();
-                    let vein = (ly * 0.27 + swirl * 2.7 + (lx * 0.08 - phase).sin()).sin();
-                    let pool = marble_pool(seed, lx, ly, 90.0);
-                    let color = if on_branch {
-                        let crest = (vein * 0.5 + 0.5).powi(3);
-                        lerp_col(
-                            scale_col(base, 0.80 + 0.14 * swirl + 0.16 * vein + 0.12 * pool),
-                            hex_col(0xff8a7a),
-                            crest * 0.20,
-                        )
+                    // Flow-shader roof in local coordinates.
+                    let lx = (px - center.x) as f32;
+                    let ly = (py - center.y) as f32;
+                    let tone = 0.57 + 0.38 * (seed_bits * 2.35).cos();
+                    let swirl = (lx * 0.025
+                        + (ly * 0.07 + FROZEN_CLOCK * 1.57).sin()
+                        + FROZEN_CLOCK * 1.57
+                        + seed_bits)
+                        .sin();
+                    let vein = (ly * 0.27
+                        + swirl * 2.7
+                        + (lx * 0.08 - FROZEN_CLOCK * 1.57).sin())
+                    .sin();
+                    let mut c = scale_lin([0.052, 0.031, 0.047], tone + 0.12 * swirl);
+                    if on_branch {
+                        c = add_lin(
+                            scale_lin(
+                                [0.94, 0.009, 0.031],
+                                (tone * 0.62 + 0.105 * swirl + 0.072 * vein).max(0.025),
+                            ),
+                            [0.052, 0.001, 0.01],
+                        );
+                    }
+                    let dist = (lx.abs() - dim[0]).max(ly.abs() - dim[1]);
+                    let edge_color = if on_branch {
+                        [1.0, 0.39, 0.25]
                     } else {
-                        lerp_col(
-                            scale_col(base, 0.86 + 0.12 * swirl + 0.08 * vein + 0.14 * pool),
-                            hex_col(BONE_HEX),
-                            (vein * 0.5 + 0.5).powi(3) * 0.07,
-                        )
+                        [0.15, 0.077, 0.082]
                     };
-                    canvas.blend(x, y, color, 1.0);
+                    c = add_lin(c, scale_lin(edge_color, (-dist.abs() * 1.5).exp()));
+                    canvas.blend(x, y, lin_col(c), 1.0);
                 }
             }
             let mut rim = faces.roof.to_vec();
@@ -1825,6 +2230,9 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
         let anchor = anchor.or(fallback_anchor);
         if let Some(anchor) = anchor {
             anchors.push(anchor);
+        }
+        if let Some(rect) = branch_rect {
+            anchor_rects.push(rect);
         }
         // LEVEL gutter label.
         let target = layer_target(full, layer, layers);
@@ -1881,7 +2289,7 @@ fn shot_3d(canvas: &mut Canvas, disk: &Disk, map: Rect) {
             });
         }
     }
-    paint_stream(canvas, &anchors);
+    paint_stream(canvas, &anchors, FROZEN_CLOCK);
     // Label chips, upstream placement: a wide branch chip sits
     // beside the stream anchor, a narrow one below it; chips
     // stay inside their cell's projected bounds.
@@ -1968,7 +2376,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
     let sums = filter.category_sums(&disk.items, &disk.root.path, &disk.root.path, now);
 
     // Header: drop logo, serif wordmark, breadcrumb, view pills.
-    paint_drop(&mut canvas, Rect::new(16.0, 10.0, 30.0, 34.0), None);
+    paint_drop(&mut canvas, Rect::new(16.0, 10.0, 30.0, 34.0), None, FROZEN_CLOCK);
     draw_text(
         &mut canvas,
         54.0,
@@ -2138,6 +2546,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
         &mut canvas,
         Rect::new(inner_x + inner_w - 88.0, 18.0, 88.0, 101.0),
         Some(share),
+        FROZEN_CLOCK,
     );
     let tube = Rect::new(inner_x, 128.0, inner_w, 12.0);
     canvas.rounded_rect(tube, 6.0, hex_col(SOLID_HEX), 1.0);
@@ -2255,7 +2664,15 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
         // Liquid bar (vessel shader, bar mode): level 0.84 under
         // a bright face band, swinging curved end with lip
         // light, text band darkened, caustics near the surface.
-        let seed = seed_of(kind.label());
+        // Category mark seed bits are the kind index.
+        let seed_bits = kind.index() as f32;
+        let bar_vessel = Vessel::with_level(bar_w, 29.0, 0.84);
+        let bar_turn = FROZEN_CLOCK / 8.0;
+        let bar_wave = [
+            0.8 * (f64::from(seed_bits) + 2.0 * std::f64::consts::PI * f64::from(bar_turn) * 2.0).sin(),
+            0.9 * (f64::from(seed_bits) + 2.0 * std::f64::consts::PI * f64::from(bar_turn) * 3.0).cos(),
+            0.54,
+        ];
         let swing = (bar_w.min(inner_w - bar_w) * 0.14).clamp(0.0, 1.0);
         for px in inner_x as i32..(inner_x + inner_w).ceil() as i32 {
             for py in y as i32..(y + 29.0).ceil() as i32 {
@@ -2265,44 +2682,71 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
                     continue;
                 }
                 let down = (ly / 29.0) as f32;
-                let curve = 0.6 * (std::f32::consts::TAU * down).cos()
-                    + 0.55 * (std::f32::consts::TAU * (down + 0.31) + index as f32 * 1.7).sin();
+                // Bar curve at rest (stir 0): 0.6*cos(2pi*down).
+                let curve = 0.6 * (std::f32::consts::TAU * down).cos();
                 let right = bar_w - lx + swing * f64::from(curve);
                 let limit = smoothstep(-0.7, 0.7, right as f32);
                 if limit <= 0.0 {
                     continue;
                 }
                 let lip_light = swing as f32 * (-right.abs() as f32 * 1.3).exp();
-                // Surface at level 0.84; face band above it.
-                let top = 29.0 * (1.0 - 0.84);
-                let lip = 3.9;
-                let mut c = if ly >= top {
-                    let sunk = (ly - top) as f32;
+                // Surface at level 0.84 with the bar wave;
+                // face band between back and front edges.
+                let (front, back) = bar_vessel.surface_at(
+                    lx,
+                    bar_w,
+                    29.0,
+                    bar_wave,
+                    0.0,
+                    f64::from(seed_bits),
+                    f64::from(bar_turn),
+                    0.5,
+                );
+                let mut c = if ly >= front {
+                    let sunk = (ly - front.max(0.0)).max(0.0) as f32;
+                    // Reach clamps to 40 at this height.
+                    let reach = 40.0f32;
                     let mut blood = mix_lin(
                         [0.86, 0.018, 0.030],
                         [0.42, 0.0040, 0.014],
-                        smoothstep(0.0, 11.0, sunk),
+                        smoothstep(0.0, reach * 0.42, sunk),
                     );
-                    blood = mix_lin(blood, [0.050, 0.0009, 0.0042], smoothstep(5.7, 26.0, sunk));
-                    let vein = marble_vein(seed, lx as f32, ly as f32, 60.0);
+                    blood = mix_lin(
+                        blood,
+                        [0.050, 0.0009, 0.0042],
+                        smoothstep(reach * 0.22, reach, sunk),
+                    );
+                    // Caustic ridge, same field as the vessel.
+                    let fine = fine_factor(29.0);
+                    let turn = FROZEN_CLOCK / 8.0;
+                    let drift = (std::f32::consts::TAU * turn).sin() * 0.9;
+                    let gx = lx as f32 * 0.030 + seed_bits;
+                    let gy = sunk * 0.030 + seed_bits;
+                    let cos_turn = (std::f32::consts::TAU * turn).cos();
+                    let n1 = gradient_noise(gx + drift, gy * 1.7 + cos_turn * 0.6);
+                    let (tx, ty) = turned(gx, gy);
+                    let n2 = gradient_noise(tx * 2.1 - cos_turn * 0.8, ty * 2.1 + drift);
+                    let ridge = (1.0 - (n1 + n2 - 1.0).abs() * 2.6).clamp(0.0, 1.0);
                     blood = add_lin(
                         blood,
                         scale_lin(
                             [0.60, 0.040, 0.035],
-                            vein.powi(2) * (-sunk / 5.2).exp() * 0.45,
+                            fine * ridge.powi(3) * (-sunk / (reach * 0.20)).exp() * 0.62,
                         ),
                     );
-                    blood = add_lin(blood, scale_lin([0.62, 0.080, 0.055], (-sunk / 2.2).exp()));
+                    let glow = skin_glow_fine(sunk, fine);
+                    blood = add_lin(blood, [glow.r, glow.g, glow.b]);
                     blood
-                } else if ly >= top - lip {
-                    let across = ((ly - (top - lip)) / lip) as f32;
+                } else if ly >= back {
+                    let across = ((ly - back) / (front - back).max(0.5)) as f32;
                     mix_lin([0.36, 0.016, 0.020], [1.0, 0.215, 0.150], across)
                 } else {
                     [0.0205, 0.0150, 0.0160]
                 };
                 let text_band = smoothstep(0.16, 0.34, down) * (1.0 - smoothstep(0.72, 0.98, down));
                 c = scale_lin(c, 1.0 - 0.54 * text_band);
-                let highlight = 0.55 + 0.35 * (std::f32::consts::TAU * down).cos();
+                let highlight = 0.55
+                    + 0.35 * (std::f32::consts::TAU * (down + (FROZEN_CLOCK / 8.0) * 2.0)).cos();
                 c = add_lin(c, scale_lin([0.94, 0.19, 0.12], lip_light * highlight));
                 canvas.blend(px, py, lin_col(c), limit);
             }
@@ -2555,7 +2999,7 @@ fn wrap_text(face: Face, text: &str, size: f64, max_w: f64) -> Vec<String> {
 fn render_shot_review(disk: &Disk, now: u64) -> (u32, u32, Vec<u8>) {
     let mut canvas = Canvas::new(1200, 750, hex_col(BG_HEX));
     let bone = hex_col(BONE_HEX);
-    paint_drop(&mut canvas, Rect::new(16.0, 10.0, 30.0, 34.0), None);
+    paint_drop(&mut canvas, Rect::new(16.0, 10.0, 30.0, 34.0), None, FROZEN_CLOCK);
     draw_text(
         &mut canvas,
         54.0,
@@ -2706,7 +3150,7 @@ fn render_shot_updates() -> (u32, u32, Vec<u8>) {
             text,
         );
     };
-    paint_drop(&mut canvas, Rect::new(32.0, 32.0, 112.0, 112.0), None);
+    paint_drop(&mut canvas, Rect::new(32.0, 32.0, 112.0, 112.0), None, FROZEN_CLOCK);
     t(
         &mut canvas,
         82.0,
@@ -2795,7 +3239,7 @@ fn render_shot_menu(disk: &Disk) -> (u32, u32, Vec<u8>) {
     let mut canvas = Canvas::new(692, 688, hex_col(0x201a1d));
     let bone = hex_col(BONE_HEX);
     let (cleanup, trash) = super::menu_summary::menu_totals(disk);
-    paint_drop(&mut canvas, Rect::new(30.0, 26.0, 64.0, 64.0), None);
+    paint_drop(&mut canvas, Rect::new(30.0, 26.0, 64.0, 64.0), None, FROZEN_CLOCK);
     draw_text(
         &mut canvas,
         104.0,
@@ -2974,7 +3418,30 @@ fn render_shot_menu(disk: &Disk) -> (u32, u32, Vec<u8>) {
 /// Hand-rolled PNG encoder (stored zlib blocks, no new crate):
 /// signature, IHDR, one IDAT, IEND. Larger than a compressed
 /// PNG (~5 MB at 1440x900) but dependency-free and exact.
+///
+/// Inputs are validated: a zero dimension, a pixel buffer
+/// that is not exactly `width * height * 4` bytes (checked
+/// arithmetic), or a raw scanline payload too large for one
+/// PNG chunk returns an empty vector instead of a corrupt
+/// file or a panic.
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Vec::new();
+    }
+    // Raw payload: one filter byte per row plus the pixels;
+    // the IDAT chunk length must fit a u32.
+    let Some(raw_len) = expected.checked_add(height as usize) else {
+        return Vec::new();
+    };
+    if raw_len > u32::MAX as usize - 1024 {
+        return Vec::new();
+    }
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = 0xffff_ffffu32;
         for byte in bytes {
@@ -2998,7 +3465,7 @@ pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
         crc_data.extend_from_slice(data);
         out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
     }
-    let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
+    let mut raw = Vec::with_capacity(raw_len);
     for row in rgba.chunks_exact(width as usize * 4).take(height as usize) {
         raw.push(0);
         raw.extend_from_slice(row);
@@ -3050,6 +3517,7 @@ mod tests {
             files: 0,
             denied: false,
             incomplete: false,
+            protected: false,
             modified: 0,
             newest: 0,
             category,
@@ -3211,6 +3679,10 @@ mod tests {
         assert_eq!(parse_render_mode("intro"), MaterialMode::Liquid);
         assert_eq!(parse_render_mode("3d"), MaterialMode::ThreeD);
         assert_eq!(parse_render_mode("bogus"), MaterialMode::Flat);
+        // Exact case only: capitals are unknown words.
+        assert_eq!(parse_render_mode("FLOW"), MaterialMode::Flat);
+        assert_eq!(parse_render_mode("Liquid"), MaterialMode::Flat);
+        assert_eq!(parse_shot_mode("REVIEW"), ShotMode::Flat);
         // Flat through the mode entry point is the pinned frame.
         let spec = FrameSpec::new(320, 200);
         assert_eq!(
@@ -3327,7 +3799,7 @@ mod tests {
         // Drop gauge at low share: no light disc in dark glass
         // above the surface (grey-blob regression).
         let mut canvas = Canvas::new(88, 101, hex_col(BG_HEX));
-        paint_drop(&mut canvas, Rect::new(0.0, 0.0, 88.0, 101.0), Some(0.22));
+        paint_drop(&mut canvas, Rect::new(0.0, 0.0, 88.0, 101.0), Some(0.22), FROZEN_CLOCK);
         let at = ((101.0 * 0.60) as usize * 88 + 31) * 4;
         let px = &canvas.pixels[at..at + 4];
         assert!(px[0] < 90 && px[1] < 60, "blob pixel {px:?}");
@@ -3342,6 +3814,13 @@ mod tests {
         assert_eq!(&png[16..20], &2u32.to_be_bytes());
         assert_eq!(&png[20..24], &1u32.to_be_bytes());
         assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+        // Invalid inputs encode to nothing, never a corrupt PNG.
+        assert!(encode_png(0, 1, &[]).is_empty());
+        assert!(encode_png(1, 0, &[]).is_empty());
+        assert!(encode_png(0, 0, &[]).is_empty());
+        assert!(encode_png(2, 2, &rgba).is_empty(), "short buffer");
+        assert!(encode_png(1, 1, &rgba).is_empty(), "long buffer");
+        assert!(encode_png(u32::MAX, u32::MAX, &[]).is_empty());
     }
 
     #[test]
@@ -3356,5 +3835,13 @@ mod tests {
         assert_eq!(playback_progress(0, 1.0, 0.0), 1.0);
         assert_eq!(playback_progress(600, 0.0, 2.0), 0.0);
         assert_eq!(playback_progress(600, f64::NAN, 2.0), 0.0);
+        assert_eq!(playback_progress(600, f64::INFINITY, 2.0), 1.0);
+        assert_eq!(playback_progress(600, 1.0, f64::INFINITY), 0.0);
+        // Infinite/negative TO is rejected, not cast endless.
+        assert_eq!(render_frame_count(2.0), Some(120));
+        assert_eq!(render_frame_count(0.0), Some(0));
+        assert_eq!(render_frame_count(f64::INFINITY), None);
+        assert_eq!(render_frame_count(f64::NAN), None);
+        assert_eq!(render_frame_count(-1.0), None);
     }
 }

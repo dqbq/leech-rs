@@ -4,11 +4,33 @@
 //! Semantics kept from upstream:
 //! - sizes are allocated blocks (`st_blocks * 512`) on Unix, logical
 //!   file lengths on Windows (upstream's `--time` disclaimer there);
-//! - mounted subdirectories are skipped and mark their ancestors
-//!   incomplete: a different device than the root, or a `statx`
-//!   `STATX_ATTR_MOUNT_ROOT` attribute, which also catches same-device
-//!   bind mounts;
-//! - directory symlinks are not followed;
+//! - mounted entries are skipped and mark their ancestors
+//!   incomplete: on Linux a different device than the parent folder,
+//!   or a `statx` `STATX_ATTR_MOUNT_ROOT` attribute, which also
+//!   catches same-device bind mounts; a mounted directory gets no
+//!   child node and a mounted file is not counted (macOS bulk
+//!   listings count a mounted/dataless loose file, as upstream);
+//! - directory symlinks are not followed, and neither is a symlinked
+//!   scan root: it scans as denied and empty, as upstream's no-follow
+//!   root open does;
+//! - an enumeration or metadata error other than a vanished entry
+//!   (`ENOENT`) marks the folder denied and incomplete; the entry is
+//!   not counted;
+//! - `newest` is the newest file time in the subtree, never seeded
+//!   by a directory's own mtime (an empty folder's is 0), and does
+//!   not propagate across a bloat or managed boundary, so a project's
+//!   `newest` is its own last change; an in-project item's `touched`
+//!   is the later of its own and its parent folder's `newest`
+//!   (upstream `Disk.finish`);
+//! - a folder is `protected` when its role is not Project, it holds
+//!   a git marker, a protected name, or (Unix) an entry that is
+//!   hidden (other than `.DS_Store`), a symlink or special file, a
+//!   hard link or clone, or has no device/inode — upstream
+//!   `scan.blood`'s entry rule plus `disk.blood`'s role rule,
+//!   propagated to ancestors. Protection withholds the folder
+//!   identity (manual cleanup can never move it) except on a bloat
+//!   item itself, whose identity is the suggested-cleanup identity
+//!   upstream keeps separate; a clone inside withholds even that;
 //! - hard-linked files are counted once, and on macOS so are APFS
 //!   clones: folders are enumerated with `getattrlistbulk` (upstream
 //!   `list_unix`), a file with several links or clones is shared and
@@ -32,7 +54,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -43,12 +65,12 @@ use super::cargo::{
 };
 use super::classify::{
     Cleanup, KINDS, Kind, MARK_BARE, MARK_CACHE_TAG, MARK_GIT, classify, holds_projects, mark_of,
+    protected_folder_name,
 };
 #[cfg(windows)]
 use super::classify::{MARK_CARGO, MARK_WIN_CARGO_TARGET, windows_project_root};
 #[cfg(target_os = "linux")]
 use super::classify::{linux_cleanup, linux_cleanup_start, linux_extra_roots};
-use super::worktrees::linked_gitdir;
 
 #[derive(Debug, Clone)]
 pub struct FileNode {
@@ -100,10 +122,19 @@ pub struct Node {
     #[allow(dead_code)]
     pub incomplete: bool,
     pub modified: u64,
+    /// Newest file time in this subtree, not crossing a bloat or
+    /// managed boundary; 0 when no file counts. Never the folder's
+    /// own mtime. Clamped to the u32 seconds upstream stores.
     pub newest: u64,
     pub category: Option<Kind>,
-    /// A git checkout exists somewhere in this subtree.
+    /// A git checkout exists in this folder or, for a bloat/inside
+    /// folder, below it inside the enclosing cache (upstream
+    /// propagates checkout markers only inside a cache, so a project
+    /// around a cache does not claim the checkout inside it).
     pub contains_checkout: bool,
+    /// Manual cleanup must never move this folder (see the module
+    /// docs for the entry/role rules). Propagated from descendants.
+    pub protected: bool,
     /// Identity of this folder at scan time, for trash revalidation.
     pub identity: EntryId,
     /// Marker bits found in this folder (upstream `marks`).
@@ -132,28 +163,61 @@ pub struct Node {
 
 impl Node {
     /// Bloat bytes in this subtree (topmost classified folders only).
+    /// Iterative: a pathologically deep tree must not overflow the
+    /// caller's stack here (see the depth cap in `scan_dir`).
     pub fn bloat_bytes(&self) -> u64 {
-        if self.category.is_some() {
-            return self.bytes;
+        let mut total = 0u64;
+        let mut stack: Vec<&Node> = vec![self];
+        while let Some(node) = stack.pop() {
+            if node.category.is_some() {
+                total = total.saturating_add(node.bytes);
+            } else {
+                stack.extend(node.children.iter());
+            }
         }
-        self.children.iter().map(|c| c.bloat_bytes()).sum()
+        total
     }
 
     pub fn dir_count(&self) -> u64 {
-        1 + self.children.iter().map(|c| c.dir_count()).sum::<u64>()
+        let mut total = 0u64;
+        let mut stack: Vec<&Node> = vec![self];
+        while let Some(node) = stack.pop() {
+            total = total.saturating_add(1);
+            stack.extend(node.children.iter());
+        }
+        total
     }
 
     /// Upstream node count: folders plus files of at least 1 MB,
-    /// which get their own tile.
+    /// which get their own tile. One iterative pass, O(nodes).
     pub fn node_count(&self) -> u64 {
-        let big = self.loose.iter().filter(|f| f.bytes >= 1_000_000).count() as u64;
-        self.dir_count()
-            + big
-            + self
-                .children
-                .iter()
-                .map(|c| c.node_count() - c.dir_count())
-                .sum::<u64>()
+        let mut total = 0u64;
+        let mut stack: Vec<&Node> = vec![self];
+        while let Some(node) = stack.pop() {
+            total = total.saturating_add(1);
+            total = total.saturating_add(
+                node.loose.iter().filter(|f| f.bytes >= 1_000_000).count() as u64,
+            );
+            stack.extend(node.children.iter());
+        }
+        total
+    }
+}
+
+impl Drop for Node {
+    /// Dismantle deep trees iteratively: the derived drop recurses
+    /// once per level and a deep scan (see the depth cap) would
+    /// overflow whichever thread drops the disk.
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+            // `node` drops here with no children, so its own Drop
+            // returns at once instead of recursing.
+        }
     }
 }
 
@@ -170,7 +234,12 @@ pub struct Item {
     pub name: String,
     pub kind: Kind,
     pub bytes: u64,
+    /// Newest file time inside this folder itself.
     pub newest: u64,
+    /// Age basis (upstream `Item.touched`): for in-project kinds the
+    /// later of `newest` and the parent folder's `newest` (the
+    /// project's last change outside its bloat), otherwise `newest`.
+    pub touched: u64,
     /// Managed tree: review only, never moved to Trash.
     pub inspect_only: bool,
     /// Configured Cargo target; may be shared between projects.
@@ -205,13 +274,16 @@ pub struct Disk {
 pub type ProgressFn = Arc<dyn Fn(Disk) + Send + Sync>;
 
 struct Context {
-    // The bulk listing reports mount status directly on macOS, so
-    // the root device comparison only runs elsewhere.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    root_dev: u64,
     seen_links: Mutex<HashSet<(u64, u64)>>,
     cancel: Arc<AtomicBool>,
     progress: Option<ProgressFn>,
+    /// Worker permits for the bounded scan pool: spawned workers
+    /// plus the calling thread stay within `clamp(cpu, 2, 8)`
+    /// concurrent scanners across the whole scan (upstream
+    /// `MAX_WORKERS`); a folder that cannot get a permit is
+    /// scanned inline by its parent instead of spawning per
+    /// subdirectory without bound.
+    permits: AtomicUsize,
     /// Configured Linux manager roots (CARGO_HOME, Flatpak dirs…).
     #[cfg(target_os = "linux")]
     extra_roots: Vec<PathBuf>,
@@ -221,6 +293,42 @@ impl Context {
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
+
+    /// Take up to `want` worker permits; the count actually taken.
+    fn take_permits(&self, want: usize) -> usize {
+        let mut taken = 0;
+        while taken < want {
+            let available = self.permits.load(Ordering::Relaxed);
+            if available == 0 {
+                break;
+            }
+            if self
+                .permits
+                .compare_exchange_weak(
+                    available,
+                    available - 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                taken += 1;
+            }
+        }
+        taken
+    }
+
+    fn return_permits(&self, count: usize) {
+        self.permits.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+/// Upstream worker count: `clamp(cpu_count, 2, MAX_WORKERS)`.
+fn worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 8)
 }
 
 #[cfg(unix)]
@@ -234,17 +342,27 @@ fn allocated(meta: &fs::Metadata) -> u64 {
     meta.len()
 }
 
-#[cfg(unix)]
-fn device(meta: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    meta.dev()
+/// Unix seconds as upstream stores them: clamped to u32, so a
+/// far-future or pre-epoch time saturates instead of wrapping the
+/// age maths that subtracts from `now`.
+fn clamp_seconds(seconds: i64) -> u64 {
+    seconds.clamp(0, i64::from(u32::MAX)) as u64
 }
-#[cfg(not(unix))]
-fn device(_meta: &fs::Metadata) -> u64 {
-    0
+
+/// Nanosecond part of a timestamp, validated to a real sub-second
+/// value; anything outside is clamped, never trusted raw.
+fn clamp_nanos(nanos: i64) -> u32 {
+    nanos.clamp(0, 999_999_999) as u32
 }
 
 fn entry_id(path: &Path) -> EntryId {
+    // Linux identities come from `statx` when it answers, so the
+    // root's device encoding matches its children's (see
+    // `statx_entry`); elsewhere one symlink metadata read.
+    #[cfg(target_os = "linux")]
+    if let Ok(Some(info)) = statx_entry(path) {
+        return info.identity;
+    }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return EntryId::default();
     };
@@ -260,8 +378,8 @@ fn entry_id_of(meta: &fs::Metadata) -> EntryId {
         EntryId {
             device: meta.dev(),
             ino: meta.ino(),
-            seconds: meta.mtime().max(0) as u64,
-            nanos: meta.mtime_nsec().clamp(0, 999_999_999) as u32,
+            seconds: clamp_seconds(meta.mtime()),
+            nanos: clamp_nanos(meta.mtime_nsec()),
         }
     }
     #[cfg(not(unix))]
@@ -269,6 +387,16 @@ fn entry_id_of(meta: &fs::Metadata) -> EntryId {
         let _ = meta;
         EntryId::default()
     }
+}
+
+/// Whether an entry sits on a mount relative to its parent folder:
+/// a different device than the parent, or a mount-root attribute
+/// (same-device bind mount). Pure so the rule is tested without a
+/// mount fixture. A zero parent device (unknown) never mounts by
+/// device alone.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn entry_mounted(parent_device: u64, device: u64, mount_root: bool) -> bool {
+    mount_root || (parent_device != 0 && device != parent_device)
 }
 
 /// Upstream `win_skip`: skip reparse points (symlinks, junctions,
@@ -289,6 +417,16 @@ fn win_skip(attrs: u32) -> bool {
 fn win_skip_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("$Recycle.Bin")
         || name.eq_ignore_ascii_case("System Volume Information")
+}
+
+/// Whether a Windows entry may contribute marker bits: upstream
+/// `list_windows` judges marks only inside the non-skipped branch,
+/// so a reparse/offline entry or a volume system folder named like
+/// a marker (`Cargo.toml` junction, `$Recycle.Bin`) marks nothing.
+/// Unknown attributes count as skipped, as in the scan loop.
+#[cfg(any(windows, test))]
+fn win_marker_counts(attrs: Option<u32>, name: &str) -> bool {
+    attrs.is_some_and(|attrs| !win_skip(attrs)) && !win_skip_name(name)
 }
 
 /// `SF_DATALESS`: the contents are in the cloud; listing or opening
@@ -351,12 +489,11 @@ impl BulkEntry {
     /// non-directory that is not a plain single-link, single-clone
     /// regular file, a hidden name other than `.DS_Store`, or a
     /// missing device/inode makes the containing folder protected
-    /// from manual cleanup. The scan applies the clone part of this
-    /// rule to the folder identity (see `scan_dir`); the rest stays
-    /// recorded here for parity, because this port's single identity
-    /// field also carries the suggested-item identity, which upstream
-    /// does not withhold for a hidden file inside a cache.
-    #[allow(dead_code)]
+    /// from manual cleanup. `scan_dir` records it on the folder and
+    /// withholds the folder identity, except on a bloat item itself
+    /// (upstream keeps the suggested-item identity separate from
+    /// the manual folder identity this rule guards).
+    #[allow(dead_code)] // scan applies the same rule via ListedEntry
     fn protected(&self) -> bool {
         (!self.dir && (!self.regular || self.links != 1 || self.clones > 1))
             || (self.name.first() == Some(&b'.') && self.name != b".DS_Store")
@@ -452,8 +589,8 @@ fn decode_bulk_entry(raw: &[u8], at: usize) -> Option<(BulkEntry, usize)> {
     if common & 0x400 != 0 {
         // ATTR_CMN_MODTIME: a 16-byte timespec.
         let seconds = u64_at(raw, q, end)? as i64;
-        entry.modified = seconds.clamp(0, i64::from(u32::MAX)) as u64;
-        entry.nanos = u32_at(raw, q + 8, end)?;
+        entry.modified = clamp_seconds(seconds);
+        entry.nanos = clamp_nanos(i64::from(u32_at(raw, q + 8, end)?));
         q += 16;
     }
     if common & 0x4_0000 != 0 {
@@ -499,6 +636,12 @@ fn decode_bulk_entry(raw: &[u8], at: usize) -> Option<(BulkEntry, usize)> {
 /// listed before a failure and marks the folder denied.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn decode_bulk_batch(raw: &[u8], count: usize) -> (Vec<BulkEntry>, bool) {
+    // Cap the claimed count by what the buffer could hold (a record
+    // is at least its 24-byte header): a corrupt count must not
+    // drive a huge allocation or loop. Over-claiming is malformed.
+    let cap = raw.len() / 24;
+    let complete_claim = count <= cap;
+    let count = count.min(cap);
     let mut entries = Vec::with_capacity(count);
     let mut at = 0;
     for _ in 0..count {
@@ -510,15 +653,23 @@ fn decode_bulk_batch(raw: &[u8], count: usize) -> (Vec<BulkEntry>, bool) {
             None => return (entries, false),
         }
     }
-    (entries, true)
+    (entries, complete_claim)
 }
 
 fn modified_secs(meta: &fs::Metadata) -> u64 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        clamp_seconds(meta.mtime())
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs().min(u64::from(u32::MAX)))
+            .unwrap_or(0)
+    }
 }
 
 /// The fixed 43-byte CACHEDIR.TAG header. Only the header is
@@ -530,49 +681,143 @@ pub fn valid_cache_tag_bytes(bytes: &[u8]) -> bool {
     bytes.len() >= CACHE_TAG_HEADER.len() && &bytes[..CACHE_TAG_HEADER.len()] == CACHE_TAG_HEADER
 }
 
-/// Whether the CACHEDIR.TAG at `path` is a regular file carrying the
-/// signature. A directory, symlink target swap or truncated file with
-/// that name does not make its folder a cache (upstream
-/// `valid_cache_tag`, which also rechecks the opened file is the
-/// inode the enumeration saw; `expected_ino` carries that check when
-/// the bulk listing supplied one).
-fn valid_cache_tag(path: &Path, expected_ino: Option<u64>) -> bool {
-    let Ok(mut file) = fs::File::open(path) else {
+/// Open a marker file without following a symlink and without
+/// blocking on a FIFO the name may have become since enumeration
+/// (upstream `marker_flags`: `O_NOFOLLOW | O_NONBLOCK` on Unix).
+/// The caller rechecks the opened file is regular (and, on macOS,
+/// not dataless) before reading.
+fn open_marker(path: &Path) -> Option<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()
+    }
+    #[cfg(not(unix))]
+    {
+        fs::File::open(path).ok()
+    }
+}
+
+/// Recheck an opened marker: regular file, the inode enumeration
+/// saw (Unix; a missing/zero expected inode never validates, as
+/// upstream), and not dataless on macOS, where reading would
+/// download it.
+fn marker_recheck(file: &fs::File, expected_ino: Option<u64>) -> bool {
+    let Ok(meta) = file.metadata() else {
         return false;
     };
-    match file.metadata() {
-        Ok(meta) if meta.is_file() => {
-            #[cfg(unix)]
-            if let Some(ino) = expected_ino {
-                use std::os::unix::fs::MetadataExt;
-                if ino == 0 || meta.ino() != ino {
-                    return false;
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = expected_ino;
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match expected_ino {
+            Some(ino) if ino != 0 && meta.ino() == ino => {}
+            _ => return false,
         }
-        _ => return false,
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        if meta.st_flags() & DATALESS != 0 {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_ino;
+    true
+}
+
+/// Whether the CACHEDIR.TAG at `path` is a regular file carrying the
+/// signature. A directory, symlink target swap, FIFO or truncated
+/// file with that name does not make its folder a cache (upstream
+/// `valid_cache_tag`, which also rechecks the opened file is the
+/// inode the enumeration saw; `expected_ino` carries that check).
+fn valid_cache_tag(path: &Path, expected_ino: Option<u64>) -> bool {
+    let Some(mut file) = open_marker(path) else {
+        return false;
+    };
+    if !marker_recheck(&file, expected_ino) {
+        return false;
     }
     let mut buf = [0u8; 43];
     file.read_exact(&mut buf).is_ok() && valid_cache_tag_bytes(&buf)
 }
 
-/// `STATX_ATTR_MOUNT_ROOT`: this directory is the root of a mount,
-/// including a same-device bind mount a device comparison cannot see.
+/// The gitdir a linked worktree's `.git` file points at, read with
+/// the same no-follow/non-blocking marker open and inode/dataless
+/// recheck as the cache tag (upstream `linked_tree`): the file must
+/// be one `gitdir: <path>` line whose second-to-last component is
+/// `worktrees`. A relative gitdir resolves against `folder`.
+fn linked_gitdir_marker(folder: &Path, expected_ino: Option<u64>) -> Option<PathBuf> {
+    let mut file = open_marker(&folder.join(".git"))?;
+    if !marker_recheck(&file, expected_ino) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.by_ref().take(4096).read_to_end(&mut bytes).ok()?;
+    let content = String::from_utf8_lossy(&bytes);
+    let line = content.trim();
+    if line.contains('\n') {
+        return None;
+    }
+    let target = line.strip_prefix("gitdir: ")?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let normalized = target.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    if parts.len() < 3 || parts[parts.len() - 2] != "worktrees" {
+        return None;
+    }
+    let gitdir = PathBuf::from(target);
+    if gitdir.is_absolute() {
+        Some(gitdir)
+    } else {
+        Some(folder.join(gitdir))
+    }
+}
+
+/// One Linux entry as `statx` reports it: everything the scan needs
+/// from a single syscall per entry (upstream `linux_entry`), so no
+/// separate metadata/mount/identity stats follow it.
 #[cfg(target_os = "linux")]
-fn is_mount_root(path: &Path) -> bool {
+struct StatxEntry {
+    regular: bool,
+    dir: bool,
+    mount_root: bool,
+    bytes: u64,
+    links: u32,
+    identity: EntryId,
+}
+
+/// `statx(AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC)` on `path`.
+/// `Ok(None)` when the kernel or policy refuses `statx` itself
+/// (`ENOSYS`/`EPERM`): the caller falls back to plain metadata, as
+/// upstream does. Other errors are the entry's own (`ENOENT` for a
+/// vanished name, `EACCES`, …) and are returned for the caller to
+/// judge.
+#[cfg(target_os = "linux")]
+fn statx_entry(path: &Path) -> std::io::Result<Option<StatxEntry>> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
     const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
     const AT_STATX_DONT_SYNC: libc::c_int = 0x4000;
     const STATX_BASIC_STATS: libc::c_uint = 0x0000_07ff;
-    // struct statx is 256 bytes; `attributes` is the u64 at offset 8
-    // (after mask: u32 and blksize: u32).
-    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // struct statx is 256 bytes: mask u32@0, blksize u32@4,
+    // attributes u64@8, nlink u32@16, uid/gid u32@20/24, mode
+    // u16@28, ino u64@32, size u64@40, blocks u64@48,
+    // attributes_mask u64@56, atime/btime/ctime 16B each @64/80/96,
+    // mtime sec i64@112 + nsec u32@120, rdev major/minor u32@128/132,
+    // dev major/minor u32@136/140.
     let mut buf = [0u8; 256];
     // SAFETY: c_path is NUL-terminated, buf is a valid 256-byte
     // statx buffer for the duration of the call.
@@ -587,16 +832,37 @@ fn is_mount_root(path: &Path) -> bool {
         )
     };
     if rc != 0 {
-        return false; // old kernel / restricted: device check still applies
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOSYS) | Some(libc::EPERM) => Ok(None),
+            _ => Err(error),
+        };
     }
-    let attributes = u64::from_ne_bytes(buf[8..16].try_into().unwrap_or([0; 8]));
-    attributes & STATX_ATTR_MOUNT_ROOT != 0
-}
-
-#[cfg(not(target_os = "linux"))]
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn is_mount_root(_path: &Path) -> bool {
-    false
+    let u16_at = |at: usize| u16::from_ne_bytes(buf[at..at + 2].try_into().unwrap_or([0; 2]));
+    let u32_at = |at: usize| u32::from_ne_bytes(buf[at..at + 4].try_into().unwrap_or([0; 4]));
+    let u64_at = |at: usize| u64::from_ne_bytes(buf[at..at + 8].try_into().unwrap_or([0; 8]));
+    let mode = u32::from(u16_at(28));
+    let kind = mode & 0xF000;
+    // glibc makedev encoding, matching `st_dev` so identities from
+    // statx compare equal to metadata identities in revalidation.
+    let (major, minor) = (u64::from(u32_at(136)), u64::from(u32_at(140)));
+    let device = ((major & 0xfff) << 8)
+        | (minor & 0xff)
+        | ((minor & !0xff) << 12)
+        | ((major & !0xfff) << 32);
+    Ok(Some(StatxEntry {
+        regular: kind == 0x8000,
+        dir: kind == 0x4000,
+        mount_root: u64_at(8) & STATX_ATTR_MOUNT_ROOT != 0,
+        bytes: u64_at(48).saturating_mul(512),
+        links: u32_at(16),
+        identity: EntryId {
+            device,
+            ino: u64_at(32),
+            seconds: clamp_seconds(u64_at(112) as i64),
+            nanos: clamp_nanos(i64::from(u32_at(120))),
+        },
+    }))
 }
 
 /// One enumerated folder entry, whichever listing produced it: the
@@ -617,92 +883,166 @@ struct ListedEntry {
     dataless: bool,
     clone_protected: bool,
     bulk: bool,
-    /// The entry's metadata could not be read (non-macOS loose
-    /// entries): counted nowhere, as before.
-    unreadable: bool,
+    /// Hard-link count (1 when the listing cannot know, e.g.
+    /// Windows) and APFS clone count (bulk listing only).
+    links: u32,
+    clones: u32,
     /// Windows file attributes, or `None` when they could not be
     /// read; both the skip rules and alias collection judge by them.
     #[cfg(windows)]
     win_attrs: Option<u32>,
 }
 
+impl ListedEntry {
+    /// Upstream's protected-entry rule (`scan.blood`): this entry
+    /// makes its containing folder protected from manual cleanup.
+    /// Unix only — upstream applies it on macOS, where folder
+    /// identities exist; this port records identities on Linux too,
+    /// so the same rule guards manual cleanup there. Windows has
+    /// no scan identity to withhold and upstream records none.
+    fn protected_entry(&self) -> bool {
+        #[cfg(unix)]
+        {
+            (!self.is_dir && (!self.regular || self.links != 1 || self.clones > 1))
+                || (self.name.starts_with('.') && self.name != ".DS_Store")
+                || self
+                    .identity
+                    .is_none_or(|id| id.device == 0 || id.ino == 0)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
 /// List `path` with `read_dir` (every platform except macOS).
-/// `None` when the folder cannot be read at all: a denied folder.
+/// The second answer marks the folder denied: it could not be read,
+/// enumeration failed, or an entry's metadata could not be read for
+/// a reason other than the entry vanishing (`ENOENT`) between
+/// listing and stat — upstream's rule on every platform. A denied
+/// entry is dropped and counted nowhere; entries listed before a
+/// failure are kept. `parent_device` is the containing folder's
+/// device for the per-entry mount check (0 when unknown).
+///
+/// One stat per entry: `statx` on Linux (size, identity, link count
+/// and mount-root attribute together), entry metadata elsewhere.
+/// The folder's own identity/modified and each child's come from
+/// this listing, so no later stat repeats it.
 #[cfg(not(target_os = "macos"))]
-fn list_entries(path: &Path) -> Option<Vec<ListedEntry>> {
-    let read = fs::read_dir(path).ok()?;
+fn list_entries(path: &Path, parent_device: u64) -> (Vec<ListedEntry>, bool) {
+    let read = match fs::read_dir(path) {
+        Ok(read) => read,
+        Err(_) => return (Vec::new(), true),
+    };
     let mut entries = Vec::new();
-    for entry in read.filter_map(|e| e.ok()) {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
+    let mut denied = false;
+    for entry in read {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                denied = true;
+                continue;
+            }
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    denied = true;
+                }
+                continue;
+            }
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         let entry_path = entry.path();
-        #[cfg(windows)]
-        let win_attrs = {
-            use std::os::windows::fs::MetadataExt;
-            entry.metadata().ok().map(|meta| meta.file_attributes())
+        // Per-entry facts from the one stat. `None` after judging an
+        // error: vanished entries skip quietly, others deny.
+        #[cfg(target_os = "linux")]
+        let statx = match statx_entry(&entry_path) {
+            Ok(info) => info,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    denied = true;
+                }
+                continue;
+            }
         };
-        if file_type.is_dir() {
+        #[cfg(target_os = "linux")]
+        if let Some(info) = statx {
+            let shared_key = (info.regular && info.links > 1)
+                .then_some((info.identity.device, info.identity.ino));
             entries.push(ListedEntry {
                 name,
                 path: entry_path,
-                is_dir: true,
-                regular: false,
-                bytes: 0,
-                modified: 0,
-                identity: None,
-                shared_key: None,
-                mounted: false,
+                is_dir: info.dir,
+                regular: info.regular,
+                bytes: if info.dir { 0 } else { info.bytes },
+                modified: info.identity.seconds,
+                identity: Some(info.identity),
+                shared_key,
+                mounted: entry_mounted(parent_device, info.identity.device, info.mount_root),
                 dataless: false,
                 clone_protected: false,
                 bulk: false,
-                unreadable: false,
-                #[cfg(windows)]
-                win_attrs,
+                links: info.links,
+                clones: 1,
             });
             continue;
         }
-        // Loose entry: regular file, symlink (never followed), or
-        // other. Its metadata is the link's own, never the target's.
-        let (bytes, modified, identity, shared_key, unreadable) = match entry.metadata() {
-            Ok(meta) => {
-                #[cfg(unix)]
-                let shared_key = {
-                    use std::os::unix::fs::MetadataExt;
-                    (file_type.is_file() && meta.nlink() > 1).then(|| (meta.dev(), meta.ino()))
-                };
-                #[cfg(not(unix))]
-                let shared_key = None;
-                (
-                    allocated(&meta),
-                    modified_secs(&meta),
-                    Some(entry_id_of(&meta)),
-                    shared_key,
-                    false,
-                )
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    denied = true;
+                }
+                continue;
             }
-            Err(_) => (0, 0, None, None, true),
         };
+        #[cfg(windows)]
+        let win_attrs = {
+            use std::os::windows::fs::MetadataExt;
+            Some(meta.file_attributes())
+        };
+        #[cfg(unix)]
+        let (identity, shared_key, links, mounted) = {
+            use std::os::unix::fs::MetadataExt;
+            let links = meta.nlink().min(u64::from(u32::MAX)) as u32;
+            (
+                Some(entry_id_of(&meta)),
+                (file_type.is_file() && links > 1).then(|| (meta.dev(), meta.ino())),
+                links,
+                entry_mounted(parent_device, meta.dev(), false),
+            )
+        };
+        #[cfg(not(unix))]
+        let (identity, shared_key, links, mounted) = (None, None, 1, false);
+        #[cfg(not(unix))]
+        let _ = parent_device;
         entries.push(ListedEntry {
             name,
             path: entry_path,
-            is_dir: false,
+            is_dir: file_type.is_dir(),
             regular: file_type.is_file(),
-            bytes,
-            modified,
+            bytes: if file_type.is_dir() {
+                0
+            } else {
+                allocated(&meta)
+            },
+            modified: modified_secs(&meta),
             identity,
             shared_key,
-            mounted: false,
+            mounted,
             dataless: false,
             clone_protected: false,
             bulk: false,
-            unreadable,
+            links,
+            clones: 1,
             #[cfg(windows)]
             win_attrs,
         });
     }
-    Some(entries)
+    (entries, denied)
 }
 
 /// The attribute set `getattrlistbulk` must return for every entry,
@@ -740,7 +1080,7 @@ unsafe extern "C" {
 /// reported an error — entries listed before the failure are kept,
 /// as upstream keeps them. There is no `read_dir` fallback.
 #[cfg(target_os = "macos")]
-fn list_entries(path: &Path) -> (Vec<ListedEntry>, bool) {
+fn list_entries(path: &Path, _parent_device: u64) -> (Vec<ListedEntry>, bool) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -761,7 +1101,18 @@ fn list_entries(path: &Path) -> (Vec<ListedEntry>, bool) {
     }
     let mut entries = Vec::new();
     let mut denied = false;
-    let mut buffer = vec![0u8; 256 * 1024];
+    // Reuse one bulk buffer per worker thread (upstream keeps one
+    // per worker for the whole scan) instead of allocating 256 KiB
+    // per folder. Listing never re-enters on the same thread: a
+    // folder's entries are fully listed before any child is scanned.
+    thread_local! {
+        static BULK_BUFFER: std::cell::RefCell<Vec<u8>> =
+            std::cell::RefCell::new(Vec::new());
+    }
+    let mut buffer = BULK_BUFFER.with(|held| std::mem::take(&mut *held.borrow_mut()));
+    if buffer.len() < 256 * 1024 {
+        buffer.resize(256 * 1024, 0);
+    }
     loop {
         let mut want = AttrList {
             bitmap_count: 5,
@@ -814,7 +1165,8 @@ fn list_entries(path: &Path) -> (Vec<ListedEntry>, bool) {
                 dataless: entry.flags & DATALESS != 0,
                 clone_protected: entry.clone_protected(),
                 bulk: true,
-                unreadable: false,
+                links: entry.links,
+                clones: entry.clones,
             });
         }
         if !complete {
@@ -825,6 +1177,7 @@ fn list_entries(path: &Path) -> (Vec<ListedEntry>, bool) {
     unsafe {
         libc::close(fd);
     }
+    BULK_BUFFER.with(|held| *held.borrow_mut() = buffer);
     (entries, denied)
 }
 
@@ -838,23 +1191,68 @@ pub fn scan(root: &Path) -> Disk {
 /// has `cancelled` set and partial totals. `progress`, when given,
 /// receives a partial [`Disk`] snapshot as each top-level folder
 /// finishes (throttled), so a UI can draw the map while scanning.
+///
+/// The walk runs on a thread with a large stack: `scan_dir` recurses
+/// to the depth cap (1024, beyond which folders land incomplete —
+/// upstream's queue has no cap, this port's recursion does; tree
+/// walks and drop are iterative so only the scan itself recurses).
+/// If that thread cannot spawn, the scan runs inline.
 pub fn scan_with(root: &Path, cancel: Arc<AtomicBool>, progress: Option<ProgressFn>) -> Disk {
+    let root_owned = root.to_path_buf();
+    let thread_cancel = cancel.clone();
+    let thread_progress = progress.clone();
+    let spawned = std::thread::Builder::new()
+        .name("leech-scan".to_string())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || scan_inner(&root_owned, thread_cancel, thread_progress));
+    match spawned {
+        Ok(handle) => match handle.join() {
+            Ok(disk) => disk,
+            Err(panic) => std::panic::resume_unwind(panic),
+        },
+        Err(_) => scan_inner(root, cancel, progress),
+    }
+}
+
+/// Linux canonical root without following a final symlink (upstream
+/// `canonical_linux_path(root, false)`): open the folder itself
+/// no-follow and read its path back from `/proc/self/fd`. Parent
+/// symlinks and `..` resolve; a symlinked root fails to open.
+#[cfg(target_os = "linux")]
+fn canonical_linux_root(root: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(root)
+        .ok()?;
+    let resolved = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()?;
+    let text = resolved.to_str()?;
+    if !text.starts_with('/') || text.ends_with(" (deleted)") {
+        return None;
+    }
+    Some(resolved)
+}
+
+fn scan_inner(root: &Path, cancel: Arc<AtomicBool>, progress: Option<ProgressFn>) -> Disk {
     // Linux: resolve the root through any parent symlink so managed
-    // data is recognized even through aliases (upstream Scan.run).
-    // When resolution fails the scan still shows sizes, but offers no
-    // Trash: the root is treated as protected.
+    // data is recognized even through aliases (upstream Scan.run),
+    // without following a final symlink. When resolution fails the
+    // scan still shows sizes, but offers no Trash: the root is
+    // treated as protected.
     #[cfg(target_os = "linux")]
     let (root_owned, root_cleanup, extra_roots) = {
         let extra = linux_extra_roots();
-        match fs::canonicalize(root) {
-            Ok(resolved) => {
+        match canonical_linux_root(root) {
+            Some(resolved) => {
                 let mut cleanup = linux_cleanup_start(&resolved, &extra);
                 if cleanup == Cleanup::Normal {
                     cleanup = linux_cleanup_start(root, &extra);
                 }
                 (resolved, cleanup, extra)
             }
-            Err(_) => {
+            None => {
                 let mut cleanup = linux_cleanup_start(root, &extra);
                 if cleanup == Cleanup::Normal {
                     cleanup = Cleanup::Protected;
@@ -866,16 +1264,34 @@ pub fn scan_with(root: &Path, cancel: Arc<AtomicBool>, progress: Option<Progress
     #[cfg(not(target_os = "linux"))]
     let (root_owned, root_cleanup) = (root.to_path_buf(), Cleanup::Normal);
     let root = root_owned.as_path();
-    let root_meta = fs::metadata(root).ok();
+    let root_str = root.to_string_lossy();
+    let name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root_str.clone().into_owned());
+    // A symlinked, non-directory or missing root is never followed
+    // or enumerated: denied and empty, as upstream's no-follow root
+    // open leaves it.
+    let root_meta = fs::symlink_metadata(root).ok();
+    if root_meta
+        .as_ref()
+        .is_none_or(|meta| meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        let mut node = empty_node(root, &name);
+        node.denied = true;
+        node.incomplete = true;
+        node.protected = true;
+        node.modified = root_meta.as_ref().map(modified_secs).unwrap_or(0);
+        return build_disk(node, cancel.load(Ordering::Relaxed));
+    }
     let ctx = Context {
-        root_dev: root_meta.as_ref().map(device).unwrap_or(0),
         seen_links: Mutex::new(HashSet::new()),
         cancel,
         progress,
+        permits: AtomicUsize::new(worker_count().saturating_sub(1).max(1)),
         #[cfg(target_os = "linux")]
         extra_roots,
     };
-    let root_str = root.to_string_lossy();
     // Upstream judges the root by every component on Windows
     // (`windows_project_root`); elsewhere a hidden or Library
     // component anywhere in the path makes it a system root.
@@ -883,10 +1299,15 @@ pub fn scan_with(root: &Path, cancel: Arc<AtomicBool>, progress: Option<Progress
     let root_project = windows_project_root(root);
     #[cfg(not(windows))]
     let root_project = !root_str.contains("/.") && !root_str.contains("/Library");
-    let name = root
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| root_str.clone().into_owned());
+    let root_identity = entry_id(root);
+    let root_modified = root_meta.as_ref().map(modified_secs).unwrap_or(0);
+    #[cfg(windows)]
+    let root_win_attrs = {
+        use std::os::windows::fs::MetadataExt;
+        root_meta.as_ref().map(|meta| meta.file_attributes())
+    };
+    #[cfg(not(windows))]
+    let root_win_attrs: Option<u32> = None;
     let (tree, _clone_protected) = scan_dir(
         root,
         &name,
@@ -897,7 +1318,9 @@ pub fn scan_with(root: &Path, cancel: Arc<AtomicBool>, progress: Option<Progress
         false,
         true,
         0,
-        None,
+        Some(root_identity),
+        root_modified,
+        root_win_attrs,
         root_cleanup,
         &ctx,
     );
@@ -962,13 +1385,14 @@ fn apply_configured_targets(disk: &mut Disk) {
                 config_entry(cargo, "config.toml"),
             ));
         }
-        for child in &node.children {
-            collect(child, projects, tags);
-        }
     }
     let mut projects = Vec::new();
     let mut tags = HashSet::new();
-    collect(&disk.root, &mut projects, &mut tags);
+    let mut stack: Vec<&Node> = vec![&disk.root];
+    while let Some(node) = stack.pop() {
+        collect(node, &mut projects, &mut tags);
+        stack.extend(node.children.iter());
+    }
     if projects.is_empty() {
         return;
     }
@@ -989,12 +1413,16 @@ fn apply_configured_targets(disk: &mut Disk) {
         {
             item.kind = Kind::Rust;
             item.configured = true;
-            let caches = &mut disk.sums[Kind::Caches.index()];
-            caches.bytes = caches.bytes.saturating_sub(item.bytes);
-            caches.count = caches.count.saturating_sub(1);
-            let rust = &mut disk.sums[Kind::Rust.index()];
-            rust.bytes += item.bytes;
-            rust.count += 1;
+            // Zero-byte items are excluded from sums, so only a
+            // counted item moves its sum across.
+            if item.bytes > 0 {
+                let caches = &mut disk.sums[Kind::Caches.index()];
+                caches.bytes = caches.bytes.saturating_sub(item.bytes);
+                caches.count = caches.count.saturating_sub(1);
+                let rust = &mut disk.sums[Kind::Rust.index()];
+                rust.bytes = rust.bytes.saturating_add(item.bytes);
+                rust.count = rust.count.saturating_add(1);
+            }
         }
     }
 }
@@ -1013,43 +1441,86 @@ fn build_disk(tree: Node, cancelled: bool) -> Disk {
         cancelled,
         root: tree,
     };
-    collect_items(&disk.root, false, &mut disk.items);
-    disk.items.sort_by_key(|item| std::cmp::Reverse(item.bytes));
+    collect_items(&disk.root, &mut disk.items);
+    crate::engine::filter::apply_touched(&mut disk.items, &disk.root);
+    // Largest first; equal sizes order by path so the list is
+    // deterministic across scans (upstream sorts by bytes only).
+    disk.items
+        .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
     disk.linked_worktrees = disk
         .items
         .iter()
         .filter(|item| item.kind == Kind::Tree)
         .count() as u64;
-    // Bloat total counts topmost non-worktree items once: a managed
-    // tree inside the Trash is listed, but its bytes already sit in
-    // the Trash item (upstream Disk.measure).
-    let mut counted: Vec<&Path> = Vec::new();
-    for item in &disk.items {
-        if item.kind == Kind::Tree {
-            continue;
-        }
-        let sum = &mut disk.sums[item.kind.index()];
-        sum.bytes += item.bytes;
-        sum.count += 1;
-        if !counted.iter().any(|path| item.path.starts_with(path)) {
-            disk.bloat_bytes += item.bytes;
-            counted.push(&item.path);
-        }
-    }
+    disk.bloat_bytes = summarize_items(&disk.items, &mut disk.sums);
     disk
 }
 
-fn count_denied(node: &Node) -> u64 {
-    (node.denied as u64) + node.children.iter().map(count_denied).sum::<u64>()
+/// Per-kind sums and the bloat total for `items`. Zero-byte items
+/// are listed but excluded from every sum (upstream `Disk.measure`
+/// skips them); worktree items sum under `Kind::Tree` but are not
+/// bloat. The bloat total counts topmost non-worktree items once:
+/// a managed tree inside the Trash is listed, but its bytes already
+/// sit in the Trash item. Counted ancestors are found with a
+/// path-sorted stack, O(n log n), not a scan of every counted path
+/// per item.
+pub(crate) fn summarize_items(items: &[Item], sums: &mut [Sum; 15]) -> u64 {
+    *sums = [Sum::default(); 15];
+    for item in items {
+        if item.bytes == 0 {
+            continue;
+        }
+        let sum = &mut sums[item.kind.index()];
+        sum.bytes = sum.bytes.saturating_add(item.bytes);
+        sum.count = sum.count.saturating_add(1);
+    }
+    let mut paths: Vec<(&Path, u64)> = items
+        .iter()
+        .filter(|item| item.bytes > 0 && item.kind != Kind::Tree)
+        .map(|item| (item.path.as_path(), item.bytes))
+        .collect();
+    paths.sort_unstable();
+    let mut bloat_bytes = 0u64;
+    let mut counted: Vec<&Path> = Vec::new();
+    for (path, bytes) in paths {
+        while counted
+            .last()
+            .is_some_and(|ancestor| !path.starts_with(ancestor))
+        {
+            counted.pop();
+        }
+        if counted.is_empty() {
+            // Not inside an already counted item: count it once;
+            // nested items below it are already in its bytes.
+            bloat_bytes = bloat_bytes.saturating_add(bytes);
+            counted.push(path);
+        }
+    }
+    bloat_bytes
 }
 
-fn item_of(node: &Node, kind: Kind) -> Item {
+fn count_denied(node: &Node) -> u64 {
+    let mut total = 0u64;
+    let mut stack: Vec<&Node> = vec![node];
+    while let Some(node) = stack.pop() {
+        total = total.saturating_add(u64::from(node.denied));
+        stack.extend(node.children.iter());
+    }
+    total
+}
+
+fn item_of(node: &Node, kind: Kind, parent_newest: u64) -> Item {
     Item {
         path: node.path.clone(),
         name: node.name.clone(),
         kind,
         bytes: node.bytes,
         newest: node.newest,
+        touched: if kind.in_project() {
+            node.newest.max(parent_newest)
+        } else {
+            node.newest
+        },
         inspect_only: node.inspect_only,
         configured: node.configured,
         incomplete: node.incomplete,
@@ -1058,47 +1529,54 @@ fn item_of(node: &Node, kind: Kind) -> Item {
     }
 }
 
-/// Gather cleanup candidates. `inside_trash` keeps only review-only
-/// items (managed trees, worktrees) visible inside the Trash itself.
-fn collect_items(node: &Node, inside_trash: bool, out: &mut Vec<Item>) {
-    if node.inspect_only {
-        // Managed tree root: measured once, never offered for cleanup,
-        // and its contents are not separate items.
-        out.push(item_of(node, Kind::Packages));
-        return;
-    }
-    if let Some(kind) = node.category {
-        if kind.drains() && (node.contains_checkout || node.contains_managed || node.incomplete) {
-            // Protect checkouts, worktrees and managed installs inside
-            // generic caches; the enclosing cache is not suggested,
-            // but review-only items inside it stay visible.
-            for child in &node.children {
-                collect_items(child, inside_trash, out);
+/// Gather cleanup candidates, iteratively. A bloat item's
+/// descendants are inside it and never separate bloat items, but a
+/// linked worktree or managed tree inside any cache — suppressed,
+/// suggested, or inside the Trash — stays visible as its own
+/// review item (upstream keeps `trees` and inspect-only items
+/// regardless of the enclosing cache). Zero-byte worktrees are
+/// kept; sums exclude them (see [`summarize_items`]).
+fn collect_items(root: &Node, out: &mut Vec<Item>) {
+    // (node, parent newest, inside trash, inside a suggested item)
+    let mut stack: Vec<(&Node, u64, bool, bool)> = vec![(root, 0, false, false)];
+    while let Some((node, parent_newest, inside_trash, inside_item)) = stack.pop() {
+        if node.inspect_only {
+            // Managed tree root: measured once, never offered for
+            // cleanup, and its contents are not separate items.
+            out.push(item_of(node, Kind::Packages, parent_newest));
+            continue;
+        }
+        let mut child_inside_trash = inside_trash;
+        let mut child_inside_item = inside_item;
+        if let Some(kind) = node.category {
+            // Protect checkouts, worktrees and managed installs
+            // inside generic caches; the enclosing cache is not
+            // suggested, but review items inside it stay visible.
+            let suppressed = kind.drains()
+                && (node.contains_checkout || node.contains_managed || node.incomplete);
+            if !suppressed && !inside_trash && !inside_item {
+                out.push(item_of(node, kind, parent_newest));
             }
-            return;
-        }
-        if !inside_trash {
-            out.push(item_of(node, kind));
-        }
-        if kind == Kind::Trash {
-            // Leech never moves the Trash itself, so its contents must
-            // not hide a managed tree or worktree inside it.
-            for child in &node.children {
-                collect_items(child, true, out);
+            if kind == Kind::Trash {
+                // Leech never moves the Trash itself, so its
+                // contents must not hide a managed tree or worktree
+                // inside it; bloat inside it is not suggested.
+                child_inside_trash = true;
+            } else if !suppressed {
+                child_inside_item = true;
             }
+        } else if node.linked {
+            out.push(item_of(node, Kind::Tree, parent_newest));
         }
-        return; // descendants are inside this item
-    }
-    if node.linked && node.bytes > 0 {
-        out.push(item_of(node, Kind::Tree));
-    }
-    for child in &node.children {
-        collect_items(child, inside_trash, out);
+        // Reverse so items collect in tree order before the size sort.
+        for child in node.children.iter().rev() {
+            stack.push((child, node.newest, child_inside_trash, child_inside_item));
+        }
     }
 }
 
 /// A zeroed node for a folder that could not be scanned at all
-/// (scan worker panic containment).
+/// (scan worker panic containment, denied root).
 fn empty_node(path: &Path, name: &str) -> Node {
     Node {
         name: name.to_string(),
@@ -1111,6 +1589,7 @@ fn empty_node(path: &Path, name: &str) -> Node {
         newest: 0,
         category: None,
         contains_checkout: false,
+        protected: true,
         identity: EntryId::default(),
         marks: 0,
         is_project: false,
@@ -1128,7 +1607,8 @@ fn empty_node(path: &Path, name: &str) -> Node {
 
 /// Scan one folder. The second answer is clone protection: this
 /// folder or a descendant holds an APFS clone, so the folder's scan
-/// identity is withheld and no cleanup path can move it.
+/// identity is withheld even on a bloat item and no cleanup path
+/// can move it. Ordinary protection rides on `Node::protected`.
 #[allow(clippy::too_many_arguments)]
 fn scan_dir(
     path: &Path,
@@ -1141,9 +1621,12 @@ fn scan_dir(
     is_root: bool,
     depth: usize,
     identity: Option<EntryId>,
+    modified: u64,
+    win_attrs: Option<u32>,
     cleanup: Cleanup,
     ctx: &Context,
 ) -> (Node, bool) {
+    let parent_device = identity.map(|id| id.device).unwrap_or(0);
     let mut node = Node {
         name: name.to_string(),
         path: path.to_path_buf(),
@@ -1151,13 +1634,14 @@ fn scan_dir(
         files: 0,
         denied: false,
         incomplete: false,
-        modified: identity
-            .map(|id| id.seconds)
-            .unwrap_or_else(|| fs::metadata(path).map(|m| modified_secs(&m)).unwrap_or(0)),
+        modified,
+        // Never seeded by the folder's own mtime: an empty folder's
+        // newest is 0 (upstream `Listed.newest` starts at 0).
         newest: 0,
         category: None,
         contains_checkout: false,
-        identity: identity.unwrap_or_else(|| entry_id(path)),
+        protected: true,
+        identity: identity.unwrap_or_default(),
         marks: 0,
         is_project: false,
         cache_tag: false,
@@ -1170,46 +1654,38 @@ fn scan_dir(
         children: Vec::new(),
         loose: Vec::new(),
     };
-    node.newest = node.modified;
-    if ctx.cancelled() || depth > 256 {
+    if ctx.cancelled() || depth > 1024 {
         // Depth cap: pathologically deep trees must not overflow
-        // the scan thread stack (uncatchable abort).
+        // the scan thread stack (uncatchable abort). The scan runs
+        // on a 32 MiB stack (see `scan_with`); beyond the cap the
+        // folder lands incomplete and protected, never guessed.
         node.incomplete = true;
         return (node, false);
     }
     // A reparse/offline folder itself is never enumerated (upstream
     // `list_windows` checks the folder before listing it): denied,
     // so the parent — or the `--time` private count — says so.
+    // Attributes come from the parent listing (or the root check),
+    // so no extra stat per folder.
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && win_skip(meta.file_attributes())
-        {
-            node.denied = true;
-            node.incomplete = true;
-            return (node, false);
-        }
+    if win_attrs.is_some_and(win_skip) {
+        node.denied = true;
+        node.incomplete = true;
+        return (node, false);
     }
+    #[cfg(not(windows))]
+    let _ = win_attrs;
 
-    // macOS lists with `getattrlistbulk` and keeps the entries found
-    // before a failure, marking the folder denied; elsewhere an
-    // unreadable folder is denied and empty, as before.
-    #[cfg(target_os = "macos")]
-    let (entries, listing_denied) = list_entries(path);
-    #[cfg(not(target_os = "macos"))]
-    let (entries, listing_denied) = match list_entries(path) {
-        Some(entries) => (entries, false),
-        None => {
-            node.denied = true;
-            node.incomplete = true;
-            return (node, false);
-        }
-    };
+    // Entries listed before a failure are kept; the folder is
+    // denied and incomplete (see `list_entries`).
+    let (entries, listing_denied) = list_entries(path, parent_device);
     if listing_denied {
         node.denied = true;
         node.incomplete = true;
     }
+    // Protected-entry rule over every listed entry, skipped ones
+    // included, as upstream judges it before the skip check.
+    let own_entry_protected = entries.iter().any(|entry| entry.protected_entry());
 
     // Marker files in this folder decide what it and its children are.
     // Inside managed data the generic rules never apply (upstream
@@ -1220,13 +1696,15 @@ fn scan_dir(
     let mut aliases: u16 = 0;
     if cleanup == Cleanup::Normal {
         for entry in &entries {
-            let mark = mark_of(&entry.name, entry.regular);
-            // Windows alias names are collected from entries the
-            // scan did not skip, and promoted after the loop only
-            // when this directory is proven case-insensitive
-            // (upstream `list_windows` + `win_cargo_alias_marks`).
+            // Windows marks are judged only on non-skipped entries
+            // (upstream `list_windows`): a reparse/offline entry or
+            // volume system folder marks nothing, aliases included.
             #[cfg(windows)]
-            if entry.win_attrs.is_some_and(|attrs| !win_skip(attrs)) && !win_skip_name(&entry.name)
+            if !win_marker_counts(entry.win_attrs, &entry.name) {
+                continue;
+            }
+            let mark = mark_of(&entry.name, entry.regular);
+            #[cfg(windows)]
             {
                 if entry.is_dir
                     && entry.name != "target"
@@ -1241,24 +1719,27 @@ fn scan_dir(
                     aliases |= MARK_CARGO;
                 }
             }
-            // A CACHEDIR.TAG only counts with its signature verified
-            // and, on macOS, never when dataless: opening it would
-            // download it. The name alone (or a directory with that
-            // name) is not a cache.
+            // A CACHEDIR.TAG only validates with its signature
+            // verified and, on macOS, never when dataless: opening
+            // it would download it. Off Windows an invalid tag
+            // contributes no mark; on Windows upstream retains the
+            // mark (the folder classifies as a cache) and only the
+            // exact validated tag promotes a configured target.
             if mark == MARK_CACHE_TAG {
                 if entry.regular
                     && !entry.dataless
                     && valid_cache_tag(&entry.path, entry.identity.map(|id| id.ino))
                 {
                     node.cache_tag = true;
-                } else {
+                } else if cfg!(not(windows)) {
                     continue;
                 }
             }
             if mark == MARK_GIT
                 && entry.regular
                 && !entry.dataless
-                && let Some(gitdir) = linked_gitdir(path)
+                && let Some(gitdir) =
+                    linked_gitdir_marker(path, entry.identity.map(|id| id.ino))
             {
                 node.linked = true;
                 node.gitdir = Some(gitdir);
@@ -1303,38 +1784,47 @@ fn scan_dir(
     let child_project = role == Role::Project;
     node.is_project = child_project;
     let child_inside = matches!(role, Role::Bloat | Role::Inside);
+    // Upstream `Node.protected`: entry rule, non-project role, git
+    // marker, or a protected folder name under a project parent.
+    // Descendants propagate into it below.
+    node.protected = own_entry_protected
+        || role != Role::Project
+        || own_marks & MARK_GIT != 0
+        || (!is_root && parent_project && protected_folder_name(name));
 
-    let mut subdirs: Vec<&ListedEntry> = Vec::new();
+    let mut subdirs: Vec<ListedEntry> = Vec::new();
     let mut own_clone_protected = false;
-    for entry in &entries {
+    for entry in entries {
         // Windows: reparse/offline/recall entries and the volume
         // system folders are omitted entirely — not counted, not
         // recursed into — and the parent is marked incomplete so
         // its total never claims to be the whole folder. Attributes
         // come from the entry's own metadata (no link followed).
         #[cfg(windows)]
-        if entry.win_attrs.is_none_or(win_skip) || win_skip_name(&entry.name) {
+        if !win_marker_counts(entry.win_attrs, &entry.name) {
             node.incomplete = true;
             continue;
         }
         if entry.is_dir {
-            if entry.bulk && (entry.mounted || entry.dataless) {
+            if entry.mounted || entry.dataless {
                 // Mounted or dataless folder: never enumerated, no
                 // child node, ancestors incomplete (upstream
-                // `skip_entry` on a directory).
+                // `skip_entry` on a directory; Linux mount check
+                // against the parent device, bind mounts included).
                 node.incomplete = true;
                 continue;
             }
             subdirs.push(entry);
             continue;
         }
-        if entry.unreadable {
+        if entry.mounted && !entry.bulk {
+            // Linux mounted file (bind mount, other device): skipped
+            // and not counted, as upstream `list_linux` skips it.
+            // A macOS bulk-listed mounted/dataless loose file counts
+            // and marks the folder incomplete, as upstream does.
+            node.incomplete = true;
             continue;
         }
-        // Loose entry: regular file, symlink (never followed), or
-        // other. Upstream counts every non-directory entry, dataless
-        // and mounted ones included, and marks the folder skipped
-        // (incomplete here) for those.
         if entry.bulk && (entry.mounted || entry.dataless) {
             node.incomplete = true;
         }
@@ -1342,7 +1832,7 @@ fn scan_dir(
             own_clone_protected = true;
         }
         let mut bytes = entry.bytes;
-        node.files += 1;
+        node.files = node.files.saturating_add(1);
         if bytes > 0
             && let Some(key) = entry.shared_key
         {
@@ -1354,79 +1844,48 @@ fn scan_dir(
             }
         }
         node.newest = node.newest.max(entry.modified);
-        node.bytes += bytes;
-        // A bulk-listed file keeps its identity only when upstream
+        node.bytes = node.bytes.saturating_add(bytes);
+        // A loose file keeps its identity only when upstream
         // records one (`file_ids`): a plain regular file with one
         // link, one clone, no mount or dataless flag, and a real
-        // device/inode. A clone file can therefore never be picked
-        // for manual cleanup. Other listings keep their identity
-        // exactly as before.
-        let identity = if entry.bulk
-            && (!entry.regular
-                || entry.shared_key.is_some()
-                || entry.mounted
-                || entry.dataless
-                || entry
-                    .identity
-                    .is_none_or(|id| id.device == 0 || id.ino == 0))
+        // device/inode. A clone, hard link, symlink or special file
+        // can therefore never be picked for manual cleanup.
+        let identity = if !entry.regular
+            || entry.links != 1
+            || entry.clones > 1
+            || entry.mounted
+            || entry.dataless
+            || entry
+                .identity
+                .is_none_or(|id| id.device == 0 || id.ino == 0)
         {
             EntryId::default()
         } else {
             entry.identity.unwrap_or_default()
         };
+        // Move the listed name/path into the file node: no second
+        // PathBuf clone per loose file. (Aggregating small loose
+        // files upstream-style, with nodes only from 1 MB, is
+        // deferred: the treemap and manual cleanup read `loose`.)
         node.loose.push(FileNode {
-            name: entry.name.clone(),
-            path: entry.path.clone(),
+            name: entry.name,
+            path: entry.path,
             bytes,
             modified: entry.modified,
             identity,
         });
     }
 
-    // Recurse into subdirectories; fan out near the top of the tree.
+    // Recurse into subdirectories. The mount decision was made per
+    // entry in the listing; identity and modified come from it too,
+    // so no stat repeats here.
     let scan_child = |entry: &ListedEntry| -> (Node, bool) {
-        let child_path = entry.path.as_path();
-        // The mount check by device/statx is the non-macOS rule; the
-        // bulk listing already reported mount status on macOS.
-        #[cfg(not(target_os = "macos"))]
-        if let Some(meta) = fs::metadata(child_path).ok()
-            && ((ctx.root_dev != 0 && device(&meta) != ctx.root_dev) || is_mount_root(child_path))
-        {
-            // Mounted subdirectory: skip it, mark incomplete.
-            return (
-                Node {
-                    name: entry.name.clone(),
-                    path: entry.path.clone(),
-                    bytes: 0,
-                    files: 0,
-                    denied: false,
-                    incomplete: true,
-                    modified: modified_secs(&meta),
-                    newest: modified_secs(&meta),
-                    category: None,
-                    contains_checkout: false,
-                    identity: entry_id(child_path),
-                    marks: 0,
-                    is_project: false,
-                    cache_tag: false,
-                    linked: false,
-                    gitdir: None,
-                    inspect_only: false,
-                    managed_data: false,
-                    contains_managed: false,
-                    configured: false,
-                    children: Vec::new(),
-                    loose: Vec::new(),
-                },
-                false,
-            );
-        }
         let child_cleanup = if cleanup != Cleanup::Normal {
             Cleanup::Protected // nested inside managed/protected data
         } else {
             #[cfg(target_os = "linux")]
             {
-                linux_cleanup(child_path, &ctx.extra_roots)
+                linux_cleanup(&entry.path, &ctx.extra_roots)
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -1434,7 +1893,7 @@ fn scan_dir(
             }
         };
         scan_dir(
-            child_path,
+            &entry.path,
             &entry.name,
             name,
             parent,
@@ -1444,6 +1903,17 @@ fn scan_dir(
             false,
             depth + 1,
             entry.identity,
+            entry.modified,
+            {
+                #[cfg(windows)]
+                {
+                    entry.win_attrs
+                }
+                #[cfg(not(windows))]
+                {
+                    None
+                }
+            },
             child_cleanup,
             ctx,
         )
@@ -1456,7 +1926,7 @@ fn scan_dir(
         // land, so the map grows instead of appearing all at once.
         let progress = ctx.progress.clone().expect("checked above");
         let mut last_emit = Instant::now() - Duration::from_millis(200);
-        emit_snapshot(&node, own_marks, &progress);
+        emit_snapshot(&node, own_marks, ctx.cancelled(), &progress);
         for (index, entry) in subdirs.iter().enumerate() {
             if ctx.cancelled() {
                 break;
@@ -1466,32 +1936,12 @@ fn scan_dir(
             node.children.push(child);
             let last = index + 1 == subdirs.len();
             if last || last_emit.elapsed() >= Duration::from_millis(100) {
-                emit_snapshot(&node, own_marks, &progress);
+                emit_snapshot(&node, own_marks, ctx.cancelled(), &progress);
                 last_emit = Instant::now();
             }
         }
-    } else if depth < 2 && subdirs.len() > 1 {
-        let children: Vec<(Node, bool)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = subdirs
-                .iter()
-                .map(|entry| scope.spawn(|| scan_child(entry)))
-                .collect();
-            handles
-                .into_iter()
-                .zip(subdirs.iter())
-                .map(|(h, entry)| {
-                    // One panicking subtree must not kill the scan:
-                    // it lands as a denied/incomplete folder.
-                    h.join().unwrap_or_else(|_| {
-                        let mut node = empty_node(&entry.path, &entry.name);
-                        node.denied = true;
-                        node.incomplete = true;
-                        (node, false)
-                    })
-                })
-                .collect()
-        });
-        for (child, protected) in children {
+    } else if subdirs.len() > 1 && (depth < 3 || subdirs.len() >= 4) {
+        for (child, protected) in scan_children_pool(&subdirs, ctx, &scan_child) {
             child_clone_protected |= protected;
             node.children.push(child);
         }
@@ -1503,58 +1953,182 @@ fn scan_dir(
         }
     }
 
-    node.contains_checkout =
-        own_marks & MARK_GIT != 0 || node.children.iter().any(|c| c.contains_checkout);
+    // Checkout markers propagate only inside the enclosing cache
+    // (upstream `Disk.finish`): a bloat/inside folder claims a
+    // checkout below it, the project around the cache does not.
+    node.contains_checkout = own_marks & MARK_GIT != 0
+        || (matches!(role, Role::Bloat | Role::Inside)
+            && node.children.iter().any(|c| c.contains_checkout));
     node.contains_managed = node.managed_data || node.children.iter().any(|c| c.contains_managed);
     for child in &node.children {
         node.bytes = node.bytes.saturating_add(child.bytes);
         node.files = node.files.saturating_add(child.files);
-        node.newest = node.newest.max(child.newest);
+        // Newest does not cross a bloat or managed boundary: bloat
+        // writes do not make the project look touched, and managed
+        // data does not touch the folder around it. Inside a bloat
+        // or managed tree it propagates normally.
+        let child_bloat = child.category.is_some() && !child.inspect_only;
+        let managed_crossing = child.managed_data && !node.managed_data;
+        if !child_bloat && !managed_crossing {
+            node.newest = node.newest.max(child.newest);
+        }
         if child.incomplete {
             node.incomplete = true;
         }
+        if child.protected {
+            node.protected = true;
+        }
     }
-    node.children
-        .sort_by_key(|child| std::cmp::Reverse(child.bytes));
-    node.loose.sort_by_key(|file| std::cmp::Reverse(file.bytes));
-    // Clone protection withholds the folder identity (upstream
-    // `folder_ids` + protected propagation): the folder stays listed
-    // with its measured size, but manual selection refuses it and
-    // suggested-cleanup revalidation cannot match it, so it never
-    // moves. Ancestors inherit the protection the same way.
+    // Largest first, ties by name then path: deterministic order.
+    node.children.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    node.loose.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    // Protection withholds the folder identity (upstream
+    // `folder_ids`): the folder stays listed with its measured
+    // size, but manual selection refuses it and revalidation
+    // cannot match it, so it never moves. A bloat item keeps its
+    // identity — that is the suggested-cleanup identity upstream
+    // stores separately — unless a clone inside protects it, which
+    // withholds every identity on the path up.
     let clone_protected = own_clone_protected || child_clone_protected;
-    if clone_protected {
+    if clone_protected || (node.protected && (node.category.is_none() || node.inspect_only)) {
         node.identity = EntryId::default();
     }
     (node, clone_protected)
 }
 
+/// Scan subdirectories on the bounded worker pool: spawned workers
+/// (permits from `ctx`, at most `clamp(cpu, 2, 8)` across the whole
+/// scan) plus the calling thread pull folder indexes from a shared
+/// queue, so no thread is spawned per subdirectory and a spawn
+/// failure just leaves more work for the queue's remaining workers.
+/// A panicking subtree lands as a denied/incomplete folder.
+fn scan_children_pool<F>(
+    subdirs: &[ListedEntry],
+    ctx: &Context,
+    scan_child: &F,
+) -> Vec<(Node, bool)>
+where
+    F: Fn(&ListedEntry) -> (Node, bool) + Sync,
+{
+    let results: Mutex<Vec<Option<(Node, bool)>>> =
+        Mutex::new((0..subdirs.len()).map(|_| None).collect());
+    let next = AtomicUsize::new(0);
+    let work = || loop {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let Some(entry) = subdirs.get(index) else {
+            break;
+        };
+        let scanned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scan_child(entry)
+        }))
+        .unwrap_or_else(|_| {
+            let mut node = empty_node(&entry.path, &entry.name);
+            node.denied = true;
+            node.incomplete = true;
+            (node, false)
+        });
+        if let Some(slot) = results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(index)
+        {
+            *slot = Some(scanned);
+        }
+    };
+    let permits = ctx.take_permits(subdirs.len().saturating_sub(1).min(worker_count()));
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..permits {
+            match std::thread::Builder::new()
+                .name("leech-scan-worker".to_string())
+                .stack_size(32 * 1024 * 1024)
+                .spawn_scoped(scope, &work)
+            {
+                Ok(handle) => handles.push(handle),
+                // Spawn failure is graceful: the calling thread and
+                // any workers that did spawn drain the queue.
+                Err(_) => break,
+            }
+        }
+        work();
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+    ctx.return_permits(permits);
+    results
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .zip(subdirs.iter())
+        .map(|(slot, entry)| {
+            slot.unwrap_or_else(|| {
+                let mut node = empty_node(&entry.path, &entry.name);
+                node.denied = true;
+                node.incomplete = true;
+                (node, false)
+            })
+        })
+        .collect()
+}
+
 /// Publish a partial [`Disk`] from the root node scanned so far.
 /// Totals are recomputed from the loose files plus finished children,
-/// so they only grow towards the final scan.
-fn emit_snapshot(root: &Node, own_marks: u16, progress: &ProgressFn) {
+/// so they only grow towards the final scan. The snapshot owns its
+/// tree (`ProgressFn` takes a `Disk`), so finished children are
+/// cloned — throttled by the caller; sharing them would need an
+/// `Arc` tree API. Incompleteness already on the root (denied
+/// listing, skipped entries, cancellation) is preserved, never
+/// recomputed away.
+fn emit_snapshot(root: &Node, own_marks: u16, cancelled: bool, progress: &ProgressFn) {
     let mut partial = root.clone();
-    partial.bytes = partial.loose.iter().map(|f| f.bytes).sum::<u64>()
-        + partial.children.iter().map(|c| c.bytes).sum::<u64>();
-    partial.files =
-        partial.loose.len() as u64 + partial.children.iter().map(|c| c.files).sum::<u64>();
-    partial.newest = partial
+    partial.bytes = partial
+        .loose
+        .iter()
+        .map(|f| f.bytes)
+        .chain(partial.children.iter().map(|c| c.bytes))
+        .fold(0u64, u64::saturating_add);
+    partial.files = partial
         .children
         .iter()
-        .map(|c| c.newest)
-        .chain(partial.loose.iter().map(|f| f.modified))
+        .map(|c| c.files)
+        .fold(partial.loose.len() as u64, u64::saturating_add);
+    partial.newest = partial
+        .loose
+        .iter()
+        .map(|f| f.modified)
+        .chain(partial.children.iter().filter_map(|child| {
+            let child_bloat = child.category.is_some() && !child.inspect_only;
+            let managed_crossing = child.managed_data && !partial.managed_data;
+            (!child_bloat && !managed_crossing).then_some(child.newest)
+        }))
         .max()
-        .unwrap_or(partial.modified)
-        .max(partial.modified);
-    partial.incomplete = partial.denied || partial.children.iter().any(|c| c.incomplete);
-    partial.contains_checkout =
-        own_marks & MARK_GIT != 0 || partial.children.iter().any(|c| c.contains_checkout);
+        .unwrap_or(0);
+    partial.incomplete = root.incomplete || partial.children.iter().any(|c| c.incomplete);
+    partial.protected = root.protected || partial.children.iter().any(|c| c.protected);
+    partial.contains_checkout = own_marks & MARK_GIT != 0
+        || (partial.category.is_some()
+            && !partial.inspect_only
+            && partial.children.iter().any(|c| c.contains_checkout));
     partial.contains_managed =
         partial.managed_data || partial.children.iter().any(|c| c.contains_managed);
-    partial
-        .children
-        .sort_by_key(|child| std::cmp::Reverse(child.bytes));
-    progress(build_disk(partial, false));
+    partial.children.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    progress(build_disk(partial, cancelled));
 }
 
 /// Kinds in upstream order, for `--time` summary lines.
@@ -1720,9 +2294,36 @@ mod tests {
         write_file(&root.join("directory/data.bin"), 10_000);
 
         let disk = scan(&root);
-        assert_eq!(disk.items.len(), 1, "items {:?}", disk.items);
-        assert_eq!(disk.items[0].kind, Kind::Caches);
-        assert_eq!(disk.items[0].name, "valid");
+        // Off Windows only the valid tag classifies. On Windows
+        // upstream retains the CACHEDIR.TAG mark even when the
+        // signature is invalid (or the name is a directory), so all
+        // three folders classify as caches; only the valid tag is
+        // recorded for configured-target promotion.
+        #[cfg(not(windows))]
+        {
+            assert_eq!(disk.items.len(), 1, "items {:?}", disk.items);
+            assert_eq!(disk.items[0].kind, Kind::Caches);
+            assert_eq!(disk.items[0].name, "valid");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(disk.items.len(), 3, "items {:?}", disk.items);
+            assert!(disk.items.iter().all(|i| i.kind == Kind::Caches));
+            let valid = disk
+                .root
+                .children
+                .iter()
+                .find(|child| child.name == "valid")
+                .expect("valid folder scanned");
+            assert!(valid.cache_tag);
+            assert!(
+                disk.root
+                    .children
+                    .iter()
+                    .filter(|child| child.name != "valid")
+                    .all(|child| !child.cache_tag)
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1844,9 +2445,11 @@ mod tests {
         assert_eq!(trees.len(), 1);
         assert_eq!(trees[0].name, "wt");
         assert!(trees[0].bytes >= 20_000);
-        // Worktree bytes are not bloat.
+        // Worktree bytes are not bloat, but they sum under their
+        // own kind.
         assert_eq!(disk.bloat_bytes, 0);
-        assert_eq!(disk.sums[Kind::Tree.index()].count, 0);
+        assert_eq!(disk.sums[Kind::Tree.index()].count, 1);
+        assert!(disk.sums[Kind::Tree.index()].bytes >= 20_000);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1919,6 +2522,243 @@ mod tests {
         assert_eq!(disk.items.len(), 1, "items {:?}", disk.items);
         assert_eq!(disk.items[0].kind, Kind::Rust);
         assert_eq!(disk.items[0].name, "TARGET");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn set_mtime(path: &Path, seconds: i64) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: seconds,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: seconds,
+                tv_nsec: 0,
+            },
+        ];
+        // SAFETY: c_path is NUL-terminated, times is a valid pair.
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+        assert_eq!(rc, 0, "utimensat {}", path.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn newest_and_touched_follow_project_not_bloat() {
+        let root = fixture("touched");
+        write_file(&root.join("app/package.json"), 2);
+        write_file(&root.join("app/src.rs"), 100);
+        write_file(&root.join("app/node_modules/bundle.js"), 10_000);
+        fs::create_dir_all(root.join("empty")).unwrap();
+        set_mtime(&root.join("app/package.json"), 1_600_000_000);
+        set_mtime(&root.join("app/src.rs"), 1_800_000_000);
+        set_mtime(&root.join("app/node_modules/bundle.js"), 1_700_000_000);
+
+        let disk = scan(&root);
+        assert_eq!(disk.items.len(), 1, "items {:?}", disk.items);
+        let item = &disk.items[0];
+        // Own newest is the bundle; touched is the project's later
+        // source change. The project folder's newest excludes the
+        // bloat subtree entirely.
+        assert_eq!(item.newest, 1_700_000_000);
+        assert_eq!(item.touched, 1_800_000_000);
+        let app = disk
+            .root
+            .children
+            .iter()
+            .find(|child| child.name == "app")
+            .expect("app scanned");
+        assert_eq!(app.newest, 1_800_000_000);
+        // An empty folder's newest is 0, never its directory mtime.
+        let empty = disk
+            .root
+            .children
+            .iter()
+            .find(|child| child.name == "empty")
+            .expect("empty scanned");
+        assert_eq!(empty.newest, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_entries_withhold_folder_identity_not_item_identity() {
+        let root = fixture("protected-entries");
+        write_file(&root.join("app/package.json"), 2);
+        write_file(&root.join("app/.hidden"), 10);
+        write_file(&root.join("app/node_modules/bundle.js"), 10_000);
+        let disk = scan(&root);
+        let app = disk
+            .root
+            .children
+            .iter()
+            .find(|child| child.name == "app")
+            .expect("app scanned");
+        // Hidden entry: the project folder is protected and its
+        // manual-cleanup identity is withheld.
+        assert!(app.protected);
+        assert_eq!(app.identity, EntryId::default());
+        // The bloat item inside keeps its suggested-cleanup identity.
+        assert_eq!(disk.items.len(), 1);
+        assert_ne!(disk.items[0].identity.ino, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_errors_deny_the_folder_and_count_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores permission bits; the fixture proves nothing.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = fixture("denied-meta");
+        write_file(&root.join("locked/secret.bin"), 10_000);
+        write_file(&root.join("open.bin"), 10_000);
+        // Readable but not executable: names list, stats fail EACCES.
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o444)).unwrap();
+        let disk = scan(&root);
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        let locked = disk
+            .root
+            .children
+            .iter()
+            .find(|child| child.name == "locked")
+            .expect("locked scanned");
+        assert!(locked.denied, "locked {locked:?}");
+        assert!(locked.incomplete);
+        assert!(disk.root.incomplete);
+        assert!(disk.denied >= 1);
+        // The unreadable entry is not counted as a file.
+        assert_eq!(disk.files, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_root_is_denied_and_empty() {
+        let root = fixture("root-link");
+        write_file(&root.join("real/big.bin"), 50_000);
+        let link = root.join("link");
+        std::os::unix::fs::symlink(root.join("real"), &link).unwrap();
+        let disk = scan(&link);
+        assert!(disk.root.denied);
+        assert!(disk.root.incomplete);
+        assert_eq!(disk.files, 0);
+        assert_eq!(disk.root.bytes, 0);
+        assert!(disk.items.is_empty());
+        assert_eq!(disk.root.path, link);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mount_check_is_against_the_parent_device() {
+        assert!(entry_mounted(10, 11, false), "other device mounts");
+        assert!(!entry_mounted(10, 10, false), "same device is local");
+        assert!(entry_mounted(10, 10, true), "bind mount root mounts");
+        assert!(!entry_mounted(0, 11, false), "unknown parent never mounts by device");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mounted_directory_gets_no_child_node() {
+        // /dev/pts is a separate mount on typical Linux; when the
+        // fixture shape is absent this proves nothing and passes.
+        let dev = Path::new("/dev");
+        let pts = dev.join("pts");
+        let (Ok(dev_meta), Ok(pts_meta)) = (fs::metadata(dev), fs::metadata(&pts)) else {
+            return;
+        };
+        if device_of(&dev_meta) == device_of(&pts_meta) {
+            return;
+        }
+        let disk = scan(dev);
+        assert!(
+            disk.root.children.iter().all(|child| child.name != "pts"),
+            "mounted pts must not be a child node"
+        );
+        assert!(disk.root.incomplete, "mount marks the root incomplete");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn device_of(meta: &fs::Metadata) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        meta.dev()
+    }
+
+    #[test]
+    fn windows_markers_only_count_on_non_skipped_entries() {
+        assert!(win_marker_counts(Some(0x10), "Cargo.toml"));
+        assert!(win_marker_counts(Some(0), "target"));
+        // Reparse point, offline, recall: no marks.
+        for attrs in [0x400u32, 0x1000, 0x0004_0000, 0x0040_0000] {
+            assert!(!win_marker_counts(Some(attrs), "Cargo.toml"), "{attrs:#x}");
+        }
+        // Volume system folders and unknown attributes: no marks.
+        assert!(!win_marker_counts(Some(0x10), "$Recycle.Bin"));
+        assert!(!win_marker_counts(Some(0x10), "System Volume Information"));
+        assert!(!win_marker_counts(None, "Cargo.toml"));
+    }
+
+    #[test]
+    fn zero_byte_items_are_listed_but_never_summed() {
+        let mut tree = empty_node(Path::new("/work/wt"), "wt");
+        tree.linked = true;
+        let mut cache = empty_node(Path::new("/work/cache"), "cache");
+        cache.category = Some(Kind::Caches);
+        let mut root = empty_node(Path::new("/work"), "work");
+        root.children = vec![tree, cache];
+        let disk = build_disk(root, false);
+        // Both zero-byte items are kept, the worktree included.
+        assert_eq!(disk.items.len(), 2, "items {:?}", disk.items);
+        assert_eq!(disk.linked_worktrees, 1);
+        assert_eq!(disk.sums[Kind::Tree.index()].count, 0);
+        assert_eq!(disk.sums[Kind::Caches.index()].count, 0);
+        assert_eq!(disk.bloat_bytes, 0);
+    }
+
+    #[test]
+    fn worktree_inside_cache_and_trash_stays_visible() {
+        let root = fixture("tree-in-cache");
+        // Ordinary cache holding a linked worktree: the cache is
+        // suppressed, the worktree surfaces.
+        fs::create_dir_all(root.join("cache")).unwrap();
+        fs::write(root.join("cache/CACHEDIR.TAG"), CACHE_TAG_HEADER).unwrap();
+        fs::create_dir_all(root.join("cache/wt")).unwrap();
+        fs::write(
+            root.join("cache/wt/.git"),
+            "gitdir: /elsewhere/main/.git/worktrees/wt\n",
+        )
+        .unwrap();
+        write_file(&root.join("cache/wt/file.bin"), 20_000);
+        // Worktree inside a cache inside the Trash: both enclosing
+        // folders are non-suggested, the worktree still surfaces.
+        fs::create_dir_all(root.join("Users/me/.Trash/inner")).unwrap();
+        fs::write(
+            root.join("Users/me/.Trash/inner/CACHEDIR.TAG"),
+            CACHE_TAG_HEADER,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("Users/me/.Trash/inner/wt2")).unwrap();
+        fs::write(
+            root.join("Users/me/.Trash/inner/wt2/.git"),
+            "gitdir: /elsewhere/main/.git/worktrees/wt2\n",
+        )
+        .unwrap();
+        write_file(&root.join("Users/me/.Trash/inner/wt2/file.bin"), 20_000);
+
+        let disk = scan(&root);
+        let trees: Vec<&Item> = disk.items.iter().filter(|i| i.kind == Kind::Tree).collect();
+        assert_eq!(trees.len(), 2, "items {:?}", disk.items);
+        assert!(
+            disk.items.iter().all(|i| i.kind != Kind::Caches),
+            "enclosing caches are not suggested: {:?}",
+            disk.items
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

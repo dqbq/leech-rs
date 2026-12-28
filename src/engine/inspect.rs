@@ -11,7 +11,10 @@
 //! - an in-project kind takes the project folder's name, prefixed
 //!   with the grandparent (`dev/app`) when the project is nested
 //!   below the root; an item directly under the root takes the
-//!   root's own name.
+//!   root's own name;
+//! - a configured Cargo target keeps its own name: it may be shared
+//!   between projects, so no single project owns its title;
+//! - the scan root itself is titled by its own name.
 
 use std::path::{Path, PathBuf};
 
@@ -54,8 +57,12 @@ fn name_of(path: &Path) -> String {
 }
 
 /// What to call an item in a list: the tool or app that owns a cache,
-/// the project for a build folder, else the folder itself.
+/// the project for a build folder, else the folder itself. A
+/// configured target is titled by its own name, never a project's.
 pub fn item_title(item: &Item, root: &Path) -> String {
+    if item.configured {
+        return name_of(&item.path);
+    }
     title_for(item.kind, &item.path, root)
 }
 
@@ -107,7 +114,32 @@ fn age_days(now: u64, touched: u64) -> u64 {
 
 /// Describe a bloat item.
 pub fn inspect_item(item: &Item, root: &Path, now: u64) -> Inspect {
-    let (status, remedy) = if item.inspect_only {
+    inspect_item_filtered(item, root, now, true)
+}
+
+/// [`inspect_item`] with the item's standing under the current
+/// filters: an item the filters exclude says so in its remedy
+/// ("Outside the current filters") instead of describing how it
+/// would come back, since it is not in the cleanup list at all. The
+/// status badge still names a managed, worktree, or configured item.
+/// Age is measured from the item's touched time (`newest`, stamped
+/// by `super::filter::apply_touched`).
+pub fn inspect_item_filtered(item: &Item, root: &Path, now: u64, matched: bool) -> Inspect {
+    let (status, remedy) = if !matched {
+        let status = if item.inspect_only {
+            "Managed · review only"
+        } else if item.kind == Kind::Tree {
+            "Linked worktree · review only"
+        } else if item.configured {
+            "Configured Cargo target"
+        } else {
+            ""
+        };
+        (
+            status.to_string(),
+            "Outside the current filters".to_string(),
+        )
+    } else if item.inspect_only {
         (
             "Managed · review only".to_string(),
             "Use the package manager for cleanup".to_string(),
@@ -140,6 +172,15 @@ pub fn inspect_item(item: &Item, root: &Path, now: u64) -> Inspect {
 /// Describe a tree node: its category when it is bloat, else a plain
 /// folder titled by its own name.
 pub fn inspect_node(node: &Node, root: &Path, now: u64) -> Inspect {
+    inspect_node_filtered(node, root, now, true)
+}
+
+/// [`inspect_node`] with the node's standing under the current
+/// filters, as in [`inspect_item_filtered`]: an unmatched bloat node
+/// carries the "Outside the current filters" remedy. A configured
+/// target node is titled by its own name, and the scan root node by
+/// the root's name, whatever name the scan recorded for it.
+pub fn inspect_node_filtered(node: &Node, root: &Path, now: u64, matched: bool) -> Inspect {
     let (title, kind_label, remedy, status) = if node.inspect_only {
         (
             node.name.clone(),
@@ -161,6 +202,15 @@ pub fn inspect_node(node: &Node, root: &Path, now: u64) -> Inspect {
             "Use the package manager for cleanup".to_string(),
             "Managed · review only".to_string(),
         )
+    } else if node.configured {
+        (
+            name_of(&node.path),
+            node.category
+                .map(|kind| kind.label().to_string())
+                .unwrap_or_else(|| "Folder".to_string()),
+            "Configured Cargo target · may be shared".to_string(),
+            "Configured Cargo target".to_string(),
+        )
     } else {
         match node.category {
             Some(kind) => (
@@ -177,6 +227,16 @@ pub fn inspect_node(node: &Node, root: &Path, now: u64) -> Inspect {
             ),
         }
     };
+    let remedy = if !matched && node.category.is_some() {
+        "Outside the current filters".to_string()
+    } else {
+        remedy
+    };
+    let title = if node.path == root {
+        name_of(root)
+    } else {
+        title
+    };
     Inspect {
         title,
         kind_label,
@@ -189,11 +249,12 @@ pub fn inspect_node(node: &Node, root: &Path, now: u64) -> Inspect {
     }
 }
 
-/// Describe a loose file.
+/// Describe a loose file: one large file with its own tile, not a
+/// folder of bloat.
 pub fn inspect_file(name: &str, path: &Path, bytes: u64, modified: u64, now: u64) -> Inspect {
     Inspect {
         title: name.to_string(),
-        kind_label: "File".to_string(),
+        kind_label: "One large file".to_string(),
         path: path.to_path_buf(),
         bytes,
         age_days: age_days(now, modified),
@@ -221,6 +282,7 @@ mod tests {
             kind,
             bytes: 5_000_000,
             newest: NOW - 40 * SECONDS_PER_DAY,
+            touched: NOW - 40 * SECONDS_PER_DAY,
             inspect_only: false,
             configured: false,
             incomplete: false,
@@ -300,6 +362,7 @@ mod tests {
             files: 3,
             denied: false,
             incomplete: false,
+            protected: false,
             modified: NOW,
             newest: NOW - 2 * SECONDS_PER_DAY,
             category,
@@ -339,11 +402,58 @@ mod tests {
         let path = PathBuf::from("/home/u/big.iso");
         let seen = inspect_file("big.iso", &path, 4_000_000_000, NOW - SECONDS_PER_DAY, NOW);
         assert_eq!(seen.title, "big.iso");
-        assert_eq!(seen.kind_label, "File");
+        assert_eq!(seen.kind_label, "One large file");
         assert_eq!(seen.path, path);
         assert_eq!(seen.bytes, 4_000_000_000);
         assert_eq!(seen.age_days, 1);
         assert_eq!(seen.remedy, "");
         assert!(!seen.is_dir);
+    }
+
+    #[test]
+    fn configured_title_is_its_own_name() {
+        // A configured target may be shared, so no project title.
+        let mut configured = item("/home/u/dev/app/shared-target", Kind::Rust);
+        configured.configured = true;
+        assert_eq!(item_title(&configured, &root()), "shared-target");
+        let seen = inspect_item(&configured, &root(), NOW);
+        assert_eq!(seen.title, "shared-target");
+        assert_eq!(seen.status, "Configured Cargo target");
+
+        let mut node = node("/home/u/dev/app/shared-target", Some(Kind::Rust));
+        node.configured = true;
+        let seen = inspect_node(&node, &root(), NOW);
+        assert_eq!(seen.title, "shared-target");
+        assert_eq!(seen.status, "Configured Cargo target");
+    }
+
+    #[test]
+    fn unmatched_remedy_outside_the_current_filters() {
+        let it = item("/home/u/dev/app/node_modules", Kind::Node);
+        let seen = inspect_item_filtered(&it, &root(), NOW, false);
+        assert_eq!(seen.remedy, "Outside the current filters");
+        assert_eq!(seen.title, "dev/app");
+        // Matched keeps the kind remedy.
+        let seen = inspect_item_filtered(&it, &root(), NOW, true);
+        assert_eq!(seen.remedy, "Comes back with npm install");
+
+        let bloat = node("/home/u/proj/target", Some(Kind::Rust));
+        let seen = inspect_node_filtered(&bloat, &root(), NOW, false);
+        assert_eq!(seen.remedy, "Outside the current filters");
+        // A plain folder has no filter standing to report.
+        let folder = node("/home/u/dev", None);
+        let seen = inspect_node_filtered(&folder, &root(), NOW, false);
+        assert_eq!(seen.remedy, "");
+    }
+
+    #[test]
+    fn root_title_is_the_root_name() {
+        let mut root_node = node("/home/u", None);
+        root_node.name = String::new();
+        let seen = inspect_node(&root_node, &root(), NOW);
+        assert_eq!(seen.title, "u");
+        let root_item = item("/home/u", Kind::Caches);
+        assert_eq!(item_title(&root_item, &root()), "u");
+        assert_eq!(inspect_item(&root_item, &root(), NOW).title, "u");
     }
 }

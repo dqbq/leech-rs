@@ -1,0 +1,17 @@
+# cargo-audit configuration (CI job "cargo audit (RustSec)").
+#
+# The audit is blocking. An advisory may be allowlisted here only
+# with the RUSTSEC id, the reason it cannot affect leech-rs (or
+# cannot be fixed yet), and a date to revisit it, e.g.:
+#
+# [advisories]
+# ignore = [
+#   # RUSTSEC-0000-0000: <crate> <issue>; not reachable because
+#   # <reason>. Revisit by YYYY-MM-DD.
+#   "RUSTSEC-0000-0000",
+# ]
+#
+# No advisories are currently allowlisted.
+
+[advisories]
+ignore = []

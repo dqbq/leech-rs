@@ -24,19 +24,19 @@ impl Rect {
     }
 }
 
-/// Worst aspect ratio of a row of `areas` laid along `side`.
-fn worst(areas: &[f64], side: f64) -> f64 {
-    if areas.is_empty() || side <= 0.0 {
+/// Worst aspect ratio of a row of items laid along `side`.
+fn worst(items: &[(usize, f64)], side: f64) -> f64 {
+    if items.is_empty() || side <= 0.0 {
         return f64::INFINITY;
     }
-    let sum: f64 = areas.iter().sum();
+    let sum: f64 = items.iter().map(|item| item.1).sum();
     if sum <= 0.0 {
         return f64::INFINITY;
     }
     let row_len = sum / side;
-    areas
+    items
         .iter()
-        .map(|a| {
+        .map(|(_, a)| {
             let other = if row_len > 0.0 { a / row_len } else { 0.0 };
             if other <= 0.0 || row_len <= 0.0 {
                 f64::INFINITY
@@ -48,81 +48,114 @@ fn worst(areas: &[f64], side: f64) -> f64 {
 }
 
 /// Lay out `sizes` (any non-negative weights) inside `area`, returning one
-/// rect per input, in input order. Zero-size inputs get an empty rect.
+/// rect per input, in input order. Zero, negative and non-finite
+/// (NaN/infinite) sizes are rejected: they get an empty rect and take
+/// no share. A non-finite or empty `area` lays out nothing. The row
+/// walk is iterative (upstream `squarify` is a loop, not recursion),
+/// so a long size list cannot overflow the stack.
 pub fn squarify(sizes: &[f64], area: Rect) -> Vec<Rect> {
-    let mut out = vec![Rect::new(area.x, area.y, 0.0, 0.0); sizes.len()];
-    let total: f64 = sizes.iter().filter(|s| **s > 0.0).sum();
-    if total <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
+    let origin = Rect::new(
+        if area.x.is_finite() { area.x } else { 0.0 },
+        if area.y.is_finite() { area.y } else { 0.0 },
+        0.0,
+        0.0,
+    );
+    let mut out = vec![origin; sizes.len()];
+    if !area.x.is_finite()
+        || !area.y.is_finite()
+        || !area.w.is_finite()
+        || !area.h.is_finite()
+        || area.w <= 0.0
+        || area.h <= 0.0
+    {
+        return out;
+    }
+    let total: f64 = sizes
+        .iter()
+        .filter(|s| s.is_finite() && **s > 0.0)
+        .sum();
+    if !total.is_finite() || total <= 0.0 {
         return out;
     }
     let scale = area.area() / total;
-    // Indices of positive entries, in input order.
+    if !scale.is_finite() || scale <= 0.0 {
+        return out;
+    }
+    // Indices of positive finite entries, in input order, scaled to
+    // square points. A size so small its scaled area underflows to
+    // zero is dropped like a zero size.
     let items: Vec<(usize, f64)> = sizes
         .iter()
         .enumerate()
-        .filter(|(_, s)| **s > 0.0)
+        .filter(|(_, s)| s.is_finite() && **s > 0.0)
         .map(|(i, s)| (i, s * scale))
+        .filter(|(_, scaled)| scaled.is_finite() && *scaled > 0.0)
         .collect();
     layout(&items, area, &mut out);
     out
 }
 
 fn layout(items: &[(usize, f64)], area: Rect, out: &mut [Rect]) {
-    if items.is_empty() || area.w <= 0.0 || area.h <= 0.0 {
-        return;
-    }
-    if items.len() == 1 {
-        out[items[0].0] = area;
-        return;
-    }
-    let side = area.w.min(area.h);
-    // Grow the first row while it improves the worst aspect ratio.
-    let mut row_len = 1;
-    let mut row_areas: Vec<f64> = vec![items[0].1];
-    while row_len < items.len() {
-        let mut trial = row_areas.clone();
-        trial.push(items[row_len].1);
-        if worst(&trial, side) <= worst(&row_areas, side) {
-            row_areas = trial;
-            row_len += 1;
-        } else {
+    let mut rest = area;
+    let mut start = 0;
+    while start < items.len() && rest.w > 0.0 && rest.h > 0.0 {
+        if items.len() - start == 1 {
+            out[items[start].0] = rest;
             break;
         }
-    }
-    let row_sum: f64 = row_areas.iter().sum();
-    let (row_rect, rest) = if area.w >= area.h {
-        // Row is a vertical strip on the left.
-        let strip_w = row_sum / area.h;
-        (
-            Rect::new(area.x, area.y, strip_w, area.h),
-            Rect::new(area.x + strip_w, area.y, area.w - strip_w, area.h),
-        )
-    } else {
-        // Row is a horizontal strip on top.
-        let strip_h = row_sum / area.w;
-        (
-            Rect::new(area.x, area.y, area.w, strip_h),
-            Rect::new(area.x, area.y + strip_h, area.w, area.h - strip_h),
-        )
-    };
-    // Place the row's items along the strip.
-    let mut cursor = if area.w >= area.h {
-        row_rect.y
-    } else {
-        row_rect.x
-    };
-    for (idx, item_area) in &items[..row_len] {
-        if area.w >= area.h {
-            let h = item_area / row_rect.w;
-            out[*idx] = Rect::new(row_rect.x, cursor, row_rect.w, h);
-            cursor += h;
-        } else {
-            let w = item_area / row_rect.h;
-            out[*idx] = Rect::new(cursor, row_rect.y, w, row_rect.h);
-            cursor += w;
+        let side = rest.w.min(rest.h);
+        // Grow the row while it improves the worst aspect ratio.
+        // Areas are read from the item slice; no trial row is cloned.
+        let mut end = start + 1;
+        while end < items.len()
+            && worst(&items[start..end + 1], side) <= worst(&items[start..end], side)
+        {
+            end += 1;
         }
+        let row_sum: f64 = items[start..end].iter().map(|item| item.1).sum();
+        let (row_rect, next) = if rest.w >= rest.h {
+            // Row is a vertical strip on the left.
+            let strip_w = (row_sum / rest.h).min(rest.w);
+            (
+                Rect::new(rest.x, rest.y, strip_w, rest.h),
+                Rect::new(rest.x + strip_w, rest.y, rest.w - strip_w, rest.h),
+            )
+        } else {
+            // Row is a horizontal strip on top.
+            let strip_h = (row_sum / rest.w).min(rest.h);
+            (
+                Rect::new(rest.x, rest.y, rest.w, strip_h),
+                Rect::new(rest.x, rest.y + strip_h, rest.w, rest.h - strip_h),
+            )
+        };
+        // Place the row's items along the strip.
+        let mut cursor = if rest.w >= rest.h {
+            row_rect.y
+        } else {
+            row_rect.x
+        };
+        for (idx, item_area) in &items[start..end] {
+            if rest.w >= rest.h {
+                let h = if row_rect.w > 0.0 {
+                    item_area / row_rect.w
+                } else {
+                    0.0
+                };
+                out[*idx] = Rect::new(row_rect.x, cursor, row_rect.w, h);
+                cursor += h;
+            } else {
+                let w = if row_rect.h > 0.0 {
+                    item_area / row_rect.h
+                } else {
+                    0.0
+                };
+                out[*idx] = Rect::new(cursor, row_rect.y, w, row_rect.h);
+                cursor += w;
+            }
+        }
+        rest = next;
+        start = end;
     }
-    layout(&items[row_len..], rest, out);
 }
 
 #[cfg(test)]
@@ -167,6 +200,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn non_finite_sizes_and_area_are_rejected() {
+        let area = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let rects = squarify(&[f64::NAN, 10.0, f64::INFINITY, -5.0, 10.0], area);
+        assert_eq!(rects[0].area(), 0.0);
+        assert_eq!(rects[2].area(), 0.0);
+        assert_eq!(rects[3].area(), 0.0);
+        assert!((rects[1].area() - area.area() / 2.0).abs() < 0.01);
+        assert!((rects[4].area() - area.area() / 2.0).abs() < 0.01);
+        for bad in [
+            Rect::new(f64::NAN, 0.0, 100.0, 100.0),
+            Rect::new(0.0, 0.0, f64::INFINITY, 100.0),
+            Rect::new(0.0, 0.0, 100.0, f64::NAN),
+        ] {
+            let rects = squarify(&[1.0, 1.0], bad);
+            assert!(rects.iter().all(|r| r.area() == 0.0));
+            assert!(rects
+                .iter()
+                .all(|r| r.x.is_finite() && r.y.is_finite()));
+        }
+        // A long list lays out iteratively, area conserved.
+        let sizes = vec![1.0; 5_000];
+        let rects = squarify(&sizes, area);
+        assert!((total_area(&rects) - area.area()).abs() < 1.0);
     }
 
     #[test]

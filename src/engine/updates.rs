@@ -18,9 +18,13 @@
 //! same release fetch / parse / semver code so existing UI call sites do
 //! not break; [`panel`] now renders through [`update_panel`] with an
 //! `Unknown` installation, so its strings are upstream's manual-update
-//! strings. There is still no Sparkle provider: a `Direct` installation
-//! is panel-installable exactly as upstream, but completing that install
-//! is the coordinator's provider work, not this module's.
+//! strings. There is no Sparkle provider in this port, so a `Direct`
+//! installation is manual-only: it classifies as
+//! [`Action::ShowRelease`], is never [`installable`], never arms an
+//! automatic install, and the panel sends the user to the release page
+//! instead of promising a signed automatic update nobody here can
+//! deliver. [`Action::AskSparkle`] remains in the taxonomy for API
+//! compatibility but is never produced or honoured.
 //!
 //! Std only, no new crates: the release JSON is hand-parsed (top-level
 //! fields only, so a nested `author.html_url` cannot shadow the release
@@ -44,21 +48,28 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use super::menu_summary::write_atomic_excl;
+use super::worktrees::{
+    absolute_tool, collect_capped, kill_process_group, prepare_process_group, scrub_env_prefixes,
+    scrub_git_env, spawn_capped_reader,
+};
 
 /// Version of this build, from `Cargo.toml`.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// GitHub repository whose releases are checked.
-pub const REPO: &str = "turjaun985123/leech-rs";
+pub const REPO: &str = "dqbq/leech-rs";
 
 /// Homebrew formula token (upstream `FORMULA`, retargeted to this repo's
 /// tap; see `packaging/homebrew/Formula/leech-rs.rb`).
-pub const FORMULA: &str = "turjaun985123/tap/leech-rs";
+pub const FORMULA: &str = "dqbq/tap/leech-rs";
 
 /// Homebrew cask token (see `packaging/homebrew/Casks/leech-rs.rb`).
-pub const CASK: &str = "turjaun985123/tap/leech-rs";
+pub const CASK: &str = "dqbq/tap/leech-rs";
 
 /// Bundle identifier of the macOS app (upstream `bundle_id` in
 /// `update_config`, retargeted; matches `packaging/macos/Info.plist`).
@@ -171,46 +182,87 @@ pub trait ReleaseSource {
 /// a release, so an error payload from one tool still lets the other try.
 pub struct SystemReleaseSource;
 
+/// `gh api` command for the latest release: `--hostname github.com`
+/// pins the host (an inherited `GH_HOST`, removed here, or a `gh`
+/// default host must never steer the request — and its auth token —
+/// to an Enterprise look-alike), `GIT_*` is scrubbed because `gh`
+/// may shell out to git, and the binary is an absolute path where
+/// one is known (fixed install path on Windows; see
+/// `worktrees::absolute_tool` for the documented `PATH` fallback).
+fn gh_release_command() -> Command {
+    #[cfg(windows)]
+    let mut gh = Command::new("C:\\Program Files\\GitHub CLI\\gh.exe");
+    #[cfg(not(windows))]
+    let mut gh = Command::new(absolute_tool(
+        "gh",
+        &["/usr/bin/gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"],
+    ));
+    scrub_git_env(&mut gh);
+    gh.env_remove("GH_HOST")
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1");
+    gh.args([
+        "api",
+        "--hostname",
+        "github.com",
+        &format!("repos/{REPO}/releases/latest"),
+    ]);
+    gh
+}
+
+/// `curl` command for the latest release. `-q` first, so no
+/// `~/.curlrc` can inject options (output file, insecure TLS, a
+/// different URL); `--proto =https --proto-redir =https` refuse any
+/// downgrade or redirect to another scheme, and redirects are
+/// capped. The binary is `/usr/bin/curl` where that exists, with
+/// the documented `PATH` fallback otherwise.
+fn curl_release_command() -> Command {
+    #[cfg(windows)]
+    let mut curl = Command::new("C:\\Windows\\System32\\curl.exe");
+    #[cfg(not(windows))]
+    let mut curl = Command::new(absolute_tool("curl", &["/usr/bin/curl"]));
+    scrub_git_env(&mut curl);
+    curl.args([
+        "-q",
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-redirs",
+        "5",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        "8",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        &format!("User-Agent: leech-rs/{CURRENT_VERSION}"),
+        &format!("https://api.github.com/repos/{REPO}/releases/latest"),
+    ]);
+    curl
+}
+
 impl ReleaseSource for SystemReleaseSource {
     fn latest_release_json(&self) -> Option<String> {
-        // Fixed GitHub CLI install path on Windows, consistent with
-        // the worktree PR check (`worktrees::SystemGh`): a `gh` found
-        // through PATH could be any program a hostile folder planted.
-        #[cfg(windows)]
-        let mut gh = Command::new("C:\\Program Files\\GitHub CLI\\gh.exe");
-        #[cfg(not(windows))]
-        let mut gh = Command::new("gh");
-        gh.args(["api", &format!("repos/{REPO}/releases/latest")])
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1");
-        if let Some(json) = run_capture(&mut gh)
+        if let Some(json) = run_capture(&mut gh_release_command())
             && parse_release_json(&json).is_some()
         {
             return Some(json);
         }
-
-        let mut curl = Command::new("curl");
-        curl.args([
-            "-fsSL",
-            "--connect-timeout",
-            "5",
-            "--max-time",
-            "8",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            &format!("User-Agent: leech-rs/{CURRENT_VERSION}"),
-            &format!("https://api.github.com/repos/{REPO}/releases/latest"),
-        ]);
-        let json = run_capture(&mut curl)?;
+        let json = run_capture(&mut curl_release_command())?;
         parse_release_json(&json).map(|_| json)
     }
 }
 
 /// Run one source command, capturing stdout. `None` on spawn failure,
-/// non-zero exit, timeout (the child is killed), oversize output or
-/// non-UTF-8 output. Stderr is discarded: failure is silent by design.
+/// non-zero exit, timeout (the child's whole process group is
+/// killed), oversize output, a pipe held open past the bounded
+/// collection grace, or non-UTF-8 output. Stderr is discarded:
+/// failure is silent by design.
 fn run_capture(cmd: &mut Command) -> Option<String> {
+    prepare_process_group(cmd);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -219,20 +271,21 @@ fn run_capture(cmd: &mut Command) -> Option<String> {
         .ok()?;
     // Drain stdout on its own thread, capped, so a chatty tool cannot
     // deadlock against a full pipe buffer while we poll for exit.
-    let stdout_thread = child.stdout.take().map(|pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut buf);
-            buf
-        })
-    });
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_capped_reader(pipe, MAX_RESPONSE_BYTES));
     let deadline = std::time::Instant::now() + ATTEMPT_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stdout = stdout_thread
-                    .map(|t| t.join().unwrap_or_default())
-                    .unwrap_or_default();
+                let stdout = match collect_capped(stdout_rx, Duration::from_millis(500)) {
+                    Some(stdout) => stdout,
+                    None => {
+                        kill_process_group(&mut child);
+                        return None;
+                    }
+                };
                 if !status.success() || stdout.len() as u64 > MAX_RESPONSE_BYTES {
                     return None;
                 }
@@ -240,18 +293,13 @@ fn run_capture(cmd: &mut Command) -> Option<String> {
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    // Kill and reap, but do not join the reader thread: a
-                    // grandchild holding the pipe open must not stretch
-                    // the timeout.
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_group(&mut child);
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_group(&mut child);
                 return None;
             }
         }
@@ -372,7 +420,9 @@ pub enum Installation {
     /// Not classified (or not classifiable).
     #[default]
     Unknown,
-    /// Direct download / app bundle (upstream's Sparkle provider).
+    /// Direct download / app bundle. Upstream installs these through
+    /// Sparkle; this port has no Sparkle provider, so `Direct` is
+    /// manual-only ([`Action::ShowRelease`], never [`installable`]).
     Direct,
     /// Installed through Homebrew, with the provider state.
     Homebrew(HomebrewState),
@@ -403,6 +453,9 @@ pub enum Action {
     /// `brew upgrade --cask` the cask.
     UpgradeCask,
     /// Ask the direct-download provider (upstream Sparkle) to install.
+    /// Retained for API compatibility; never produced or honoured in
+    /// this port, which has no Sparkle provider — `Direct` copies are
+    /// manual-only ([`Action::ShowRelease`]).
     AskSparkle,
     /// Automatic install is deferred until Leech is idle.
     Defer,
@@ -416,6 +469,106 @@ pub struct Policy {
     /// A scan, worktree check or cleanup is running; automatic install
     /// and restart must wait.
     pub busy: bool,
+}
+
+/// Every kind of in-flight work that must defer an automatic install
+/// or restart, spelled out instead of collapsed into one `busy`
+/// boolean at the call site. Additive widening of the busy
+/// predicate: [`Policy`] keeps its two fields (existing callers
+/// construct it literally), and callers that can report the richer
+/// picture build the policy through [`Policy::with_busy_inputs`] or
+/// poll through [`Updater::poll_with_busy_inputs`]. Any one input
+/// set means busy — installing or restarting under any of them can
+/// race work that is reading, moving or deleting the very files an
+/// upgrade replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BusyInputs {
+    /// A disk scan is running.
+    pub scanning: bool,
+    /// A cleanup drain (items moving to Trash / being deleted).
+    pub cleaning: bool,
+    /// A linked-worktree review (online leg included) is running.
+    pub reviewing_worktrees: bool,
+    /// A bulk move to Trash outside a cleanup drain.
+    pub moving_to_trash: bool,
+    /// An update install is already in flight.
+    pub installing_update: bool,
+    /// An update check is in flight.
+    pub checking_update: bool,
+    /// A restart into an installed update is pending or outstanding.
+    pub restart_pending: bool,
+    /// A modal operation (export, repair, …) owns the app.
+    pub modal_work: bool,
+}
+
+impl BusyInputs {
+    /// Whether any input defers automatic install / restart.
+    pub fn is_busy(self) -> bool {
+        self.scanning
+            || self.cleaning
+            || self.reviewing_worktrees
+            || self.moving_to_trash
+            || self.installing_update
+            || self.checking_update
+            || self.restart_pending
+            || self.modal_work
+    }
+}
+
+impl Policy {
+    /// A policy whose `busy` is the widened [`BusyInputs`] predicate.
+    pub fn with_busy_inputs(automatic: bool, busy: BusyInputs) -> Policy {
+        Policy {
+            automatic,
+            busy: busy.is_busy(),
+        }
+    }
+}
+
+/// Cancellation handle for one in-flight check, issued by
+/// [`Updater::cancellation_token`]. The fetch/probe/complete legs of
+/// [`run_check_with_token`] consult it between legs, so cancelling
+/// (or opting out of automatic updates, which cancels a pending
+/// automatic check) stops the pipeline at the next leg boundary
+/// instead of completing a check nobody wants anymore. The
+/// generation distinguishes this check from any later one: a stale
+/// token can never cancel or complete a newer check. A leg already
+/// running (a `gh`/`curl`/`brew` subprocess) is not interrupted
+/// mid-flight; it is bounded by its own timeout and process-group
+/// kill, and its result is discarded at the next boundary.
+#[derive(Debug, Clone)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+    generation: u64,
+}
+
+impl CancellationToken {
+    /// A token that is already cancelled (for callers with no check
+    /// in flight, and tests).
+    pub fn cancelled() -> CancellationToken {
+        CancellationToken {
+            cancelled: Arc::new(AtomicBool::new(true)),
+            generation: 0,
+        }
+    }
+
+    /// Ask the pipeline holding this token to stop at the next leg
+    /// boundary. Idempotent; also cancels the updater's in-flight
+    /// check when the token came from it, because they share the
+    /// flag.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, AtomicOrdering::SeqCst);
+    }
+
+    /// Whether cancellation was requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(AtomicOrdering::SeqCst)
+    }
+
+    /// The check generation this token was issued for.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 /// One point-in-time view of the updater (upstream
@@ -477,24 +630,27 @@ impl Snapshot {
     }
 }
 
-/// Whether `snapshot` may install (upstream `installable` verbatim, plus
-/// the cask twin of `UpgradeFormula`): only an `Available` snapshot whose
-/// action matches its verified provider — Homebrew `Ready` with an
-/// upgrade action, or `Direct` with `AskSparkle`. Every other pairing
-/// (pinned, unavailable, inspection-failed, unknown, mismatched action)
-/// stays manual.
+/// Whether `snapshot` may install: only an `Available` Homebrew
+/// `Ready` snapshot whose action matches its verified provider kind
+/// exactly — formula with [`Action::UpgradeFormula`], cask with
+/// [`Action::UpgradeCask`]. A `Ready` snapshot with no kind, or a
+/// kind/action mismatch, stays manual: the upgrade argv is built
+/// from the kind, so an inconsistent pairing must never reach it.
+/// `Direct` is manual-only in this port (no Sparkle provider), so
+/// even a hand-built `Direct` + [`Action::AskSparkle`] snapshot is
+/// not installable. Every other pairing (pinned, unavailable,
+/// inspection-failed, unknown) stays manual too.
 pub fn installable(snapshot: &Snapshot) -> bool {
     if snapshot.status != Status::Available {
         return false;
     }
-    match snapshot.installation {
-        Installation::Homebrew(HomebrewState::Ready) => {
-            matches!(
-                snapshot.action,
-                Action::UpgradeFormula | Action::UpgradeCask
-            )
+    match (snapshot.installation, snapshot.homebrew_kind) {
+        (Installation::Homebrew(HomebrewState::Ready), Some(HomebrewKind::Formula)) => {
+            snapshot.action == Action::UpgradeFormula
         }
-        Installation::Direct => snapshot.action == Action::AskSparkle,
+        (Installation::Homebrew(HomebrewState::Ready), Some(HomebrewKind::Cask)) => {
+            snapshot.action == Action::UpgradeCask
+        }
         _ => false,
     }
 }
@@ -533,8 +689,10 @@ pub fn release_url(repo: &str, tag: &str) -> Option<String> {
 /// opt-in only for `Direct` or Homebrew-`Unavailable` copies (a current
 /// Homebrew install has a verified receipt but no newer version to
 /// probe); an `Available` snapshot only for `Direct` or
-/// Homebrew-`Ready`. Pinned / inspection-failed / unknown copies are
-/// never offered automatic updates.
+/// Homebrew-`Ready`. For `Direct` the opt-in covers automatic
+/// *checks* (notification) only — there is no automatic-install arm
+/// for it. Pinned / inspection-failed / unknown copies are never
+/// offered automatic updates.
 pub fn update_panel(snapshot: &Snapshot, busy: bool) -> UpdatePanel {
     let current = &snapshot.current_version;
     let mut panel = UpdatePanel {
@@ -577,11 +735,7 @@ pub fn update_panel(snapshot: &Snapshot, busy: bool) -> UpdatePanel {
                 "Wait for the scan, worktree check or cleanup to finish.".to_owned()
             } else if installable(snapshot) {
                 panel.command = COMMAND_INSTALL;
-                if snapshot.installation == Installation::Direct {
-                    "Sparkle will verify the signed update.".to_owned()
-                } else {
-                    "Homebrew will update this copy of Leech.".to_owned()
-                }
+                "Homebrew will update this copy of Leech.".to_owned()
             } else if snapshot.installation == Installation::Homebrew(HomebrewState::Pinned) {
                 "Homebrew has pinned this version.".to_owned()
             } else if snapshot.installation
@@ -731,7 +885,10 @@ impl Config {
     /// `Failed(Configuration)` on the next poll, as upstream's fixture
     /// does, rather than refusing to start.
     fn is_valid(&self) -> bool {
-        release_url(&self.repo, "v0.0.0").is_some() && parse_version(&self.current).is_some()
+        release_url(&self.repo, "v0.0.0").is_some()
+            && parse_version(&self.current).is_some()
+            && valid_brew_token(&self.formula)
+            && valid_brew_token(&self.cask)
     }
 }
 
@@ -783,8 +940,10 @@ pub enum RestartOutcome {
     /// Homebrew install: the caller owns the final quit decision via
     /// the single-use [`QuitRequest`].
     Homebrew(QuitRequest),
-    /// Direct install: the provider sends its own quit event (upstream
-    /// Sparkle); keep the loop alive until then.
+    /// Direct install: upstream's provider sends its own quit event.
+    /// Retained for API compatibility; never produced in this port,
+    /// where `Direct` is manual-only and never reaches
+    /// `RestartRequired` through the updater.
     Direct,
     /// Restart was vetoed because Leech is busy; state is unchanged.
     Vetoed,
@@ -809,20 +968,43 @@ struct Inner {
     /// Unix seconds of the last check start, manual or automatic
     /// (automatic-check throttle).
     last_check_unix: u64,
+    /// Earliest Unix time an automatic check may start again after
+    /// a failure. A failure must not inherit the 24-hour throttle —
+    /// that would hide a transient outage for a day — but it must
+    /// not retry on every poll either, so failures back off for
+    /// [`FAILURE_RETRY_SECS`] instead.
+    auto_not_before_unix: u64,
+    /// Generation of the current/last check. Bumped when a check
+    /// begins, is cancelled, or is cancelled by opting out, so a
+    /// [`CancellationToken`] from an older check is recognisably
+    /// stale.
+    check_generation: u64,
+    /// Shared cancellation flag for the in-flight check; replaced
+    /// on every `begin_check`, set by cancel / opt-out.
+    check_cancelled: Arc<AtomicBool>,
     /// Next quit-request generation.
     next_quit_id: u64,
     /// Generation of the outstanding quit request, if any.
     outstanding_quit: Option<u64>,
 }
 
+/// Back-off before an automatic check retries after a failure:
+/// long enough not to hammer GitHub from a poll loop, far short of
+/// the 24-hour success throttle a failure must not inherit.
+pub const FAILURE_RETRY_SECS: u64 = 15 * 60;
+
 impl Inner {
     fn provider_action(&self) -> Action {
-        match self.snapshot.installation {
-            Installation::Homebrew(HomebrewState::Ready) => match self.snapshot.homebrew_kind {
-                Some(HomebrewKind::Cask) => Action::UpgradeCask,
-                _ => Action::UpgradeFormula,
-            },
-            Installation::Direct => Action::AskSparkle,
+        match (self.snapshot.installation, self.snapshot.homebrew_kind) {
+            (Installation::Homebrew(HomebrewState::Ready), Some(HomebrewKind::Formula)) => {
+                Action::UpgradeFormula
+            }
+            (Installation::Homebrew(HomebrewState::Ready), Some(HomebrewKind::Cask)) => {
+                Action::UpgradeCask
+            }
+            // `Direct` included: manual-only in this port (no
+            // Sparkle provider), and a Ready snapshot with no kind
+            // has no verified upgrade argv to authorize.
             _ => Action::ShowRelease,
         }
     }
@@ -839,10 +1021,19 @@ impl Inner {
         self.snapshot.progress = None;
         self.pending_automatic_check = automatic;
         self.pending_automatic_install = false;
+        self.check_generation += 1;
+        self.check_cancelled = Arc::new(AtomicBool::new(false));
         if now_unix > 0 {
             self.last_check_unix = now_unix;
         }
         true
+    }
+
+    /// Signal the in-flight check's pipeline to stop at its next
+    /// leg boundary and make its token stale.
+    fn signal_check_cancelled(&mut self) {
+        self.check_cancelled.store(true, AtomicOrdering::SeqCst);
+        self.check_generation += 1;
     }
 
     fn cancel_pending_automatic(&mut self) {
@@ -850,6 +1041,10 @@ impl Inner {
             self.snapshot.status = Status::Cancelled;
             self.snapshot.action = Action::None;
             self.snapshot.release = None;
+            // Opt-out generation: the fetch/probe pipeline holding
+            // this check's token stops at its next boundary and can
+            // never complete into a later check.
+            self.signal_check_cancelled();
         }
         self.pending_automatic_check = false;
         // Opting out also disarms a deferred automatic install; the
@@ -893,6 +1088,9 @@ impl Updater {
                 pending_automatic_check: false,
                 pending_automatic_install: false,
                 last_check_unix: 0,
+                auto_not_before_unix: 0,
+                check_generation: 0,
+                check_cancelled: Arc::new(AtomicBool::new(false)),
                 next_quit_id: 0,
                 outstanding_quit: None,
             })),
@@ -928,10 +1126,39 @@ impl Updater {
         inner.snapshot.status = Status::Cancelled;
         inner.snapshot.action = Action::None;
         inner.pending_automatic_check = false;
+        inner.signal_check_cancelled();
         // A cancelled check still counts for the automatic throttle,
         // so the next automatic poll does not immediately restart it.
         inner.last_check_unix = now_unix();
         true
+    }
+
+    /// The cancellation token for the in-flight check (or the last
+    /// check, when none is in flight — its flag is already settled
+    /// and its generation stale once a new check begins). Hand it
+    /// to [`run_check_with_token`] so cancel / opt-out stops the
+    /// fetch → probe → complete pipeline between legs.
+    pub fn cancellation_token(&self) -> CancellationToken {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        CancellationToken {
+            cancelled: Arc::clone(&inner.check_cancelled),
+            generation: inner.check_generation,
+        }
+    }
+
+    /// Cancel the in-flight check only if `token` belongs to it.
+    /// A stale token (an older check, already superseded) cancels
+    /// nothing. Returns whether a check was cancelled.
+    pub fn cancel_if_current(&self, token: &CancellationToken) -> bool {
+        {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if token.generation != inner.check_generation
+                || inner.snapshot.status != Status::Checking
+            {
+                return false;
+            }
+        }
+        self.cancel()
     }
 
     /// Record the automatic-updates preference changing. Opting out
@@ -963,6 +1190,22 @@ impl Updater {
         self.poll_at(policy, now_unix())
     }
 
+    /// [`Updater::poll`] with the widened [`BusyInputs`] predicate
+    /// instead of a pre-collapsed `busy` boolean.
+    pub fn poll_with_busy_inputs(&self, automatic: bool, busy: BusyInputs) -> Snapshot {
+        self.poll(Policy::with_busy_inputs(automatic, busy))
+    }
+
+    /// [`Updater::poll_with_busy_inputs`] at an explicit time.
+    pub fn poll_with_busy_inputs_at(
+        &self,
+        automatic: bool,
+        busy: BusyInputs,
+        now_unix: u64,
+    ) -> Snapshot {
+        self.poll_at(Policy::with_busy_inputs(automatic, busy), now_unix)
+    }
+
     /// [`Updater::poll`] at an explicit time (Unix seconds), for tests
     /// and for callers with their own clock.
     pub fn poll_at(&self, policy: Policy, now_unix: u64) -> Snapshot {
@@ -981,7 +1224,15 @@ impl Updater {
         if policy.automatic {
             match inner.snapshot.status {
                 Status::Idle | Status::Current | Status::Cancelled | Status::Failed(_) => {
-                    if should_check(inner.last_check_unix, now_unix) {
+                    // A failed check retries after the short failure
+                    // back-off, not the 24-hour success throttle;
+                    // every other state keeps the daily throttle.
+                    let due = if matches!(inner.snapshot.status, Status::Failed(_)) {
+                        now_unix >= inner.auto_not_before_unix
+                    } else {
+                        should_check(inner.last_check_unix, now_unix)
+                    };
+                    if due {
                         inner.begin_check(true, now_unix);
                     }
                 }
@@ -1025,12 +1276,28 @@ impl Updater {
         if inner.snapshot.status != Status::Checking {
             return false;
         }
+        if inner.check_cancelled.load(AtomicOrdering::SeqCst) {
+            // Cancelled through the token while the pipeline ran:
+            // the result is discarded, never completed.
+            inner.snapshot.status = Status::Cancelled;
+            inner.snapshot.action = Action::None;
+            inner.pending_automatic_check = false;
+            inner.pending_automatic_install = false;
+            return false;
+        }
         let automatic = inner.pending_automatic_check;
         inner.pending_automatic_check = false;
+        inner.auto_not_before_unix = 0;
         inner.snapshot.http_status = 200;
         inner.snapshot.retry_after_seconds = None;
         inner.snapshot.installation = installation;
-        inner.snapshot.homebrew_kind = homebrew_kind;
+        // Kind consistency: a Homebrew kind beside a non-Homebrew
+        // installation is meaningless and must not authorize an
+        // upgrade argv later, so it is dropped here, at the door.
+        inner.snapshot.homebrew_kind = match installation {
+            Installation::Homebrew(_) => homebrew_kind,
+            _ => None,
+        };
         let newer = version_newer(&release.version, &inner.config.current);
         inner.snapshot.release = Some(release);
         if newer {
@@ -1050,12 +1317,28 @@ impl Updater {
     /// failure fixtures require. Returns `false` when no check is in
     /// flight.
     pub fn fail_check(&self, failure: CheckFailure) -> bool {
+        self.fail_check_at(failure, now_unix())
+    }
+
+    /// [`Updater::fail_check`] at an explicit time (Unix seconds).
+    /// The failure arms only the short [`FAILURE_RETRY_SECS`]
+    /// back-off for the next automatic check — never the 24-hour
+    /// success throttle.
+    pub fn fail_check_at(&self, failure: CheckFailure, now_unix: u64) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.snapshot.status != Status::Checking {
             return false;
         }
+        if inner.check_cancelled.load(AtomicOrdering::SeqCst) {
+            inner.snapshot.status = Status::Cancelled;
+            inner.snapshot.action = Action::None;
+            inner.pending_automatic_check = false;
+            inner.pending_automatic_install = false;
+            return false;
+        }
         inner.pending_automatic_check = false;
         inner.pending_automatic_install = false;
+        inner.auto_not_before_unix = now_unix.saturating_add(FAILURE_RETRY_SECS);
         inner.snapshot.status = Status::Failed(failure.kind);
         inner.snapshot.action = Action::None;
         inner.snapshot.http_status = failure.http_status;
@@ -1109,8 +1392,9 @@ impl Updater {
     ///   state is unchanged and no quit is authorized.
     /// - Homebrew hands back a single-use [`QuitRequest`]; a second
     ///   restart while one is outstanding is `NotReady`.
-    /// - Direct is [`RestartOutcome::Direct`] and moves to
-    ///   `Restarting` (the provider sends its own quit event).
+    /// - Direct is manual-only (no provider), so it never reaches
+    ///   `RestartRequired` through the updater; if a snapshot claims
+    ///   it anyway, restart is `NotReady`, never a provider promise.
     /// - A failed update stays `Failed`; anything else is `NotReady`.
     pub fn restart(&self, busy: bool) -> RestartOutcome {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1135,11 +1419,7 @@ impl Updater {
                             inner: Arc::clone(&self.inner),
                         })
                     }
-                    Installation::Direct => {
-                        inner.snapshot.status = Status::Restarting;
-                        RestartOutcome::Direct
-                    }
-                    Installation::Unknown => RestartOutcome::NotReady,
+                    Installation::Direct | Installation::Unknown => RestartOutcome::NotReady,
                 }
             }
             Status::Failed(kind) => RestartOutcome::Failed(kind),
@@ -1318,22 +1598,46 @@ fn cmp_version(a: &Version, b: &Version) -> Ordering {
 /// Parse a GitHub `releases/latest` payload into a [`Release`].
 ///
 /// Only top-level fields are read (`tag_name`, `name`, `body`,
-/// `html_url`, `published_at`, `draft`, `prerelease`); nested objects
-/// and arrays are skipped correctly, string escapes (`\"`, `\\`, `\/`,
-/// `\n`, `\uXXXX` including surrogate pairs, …) are decoded, and a
-/// `body` containing escaped quotes cannot smuggle in a fake field.
-/// Returns `None` for malformed JSON, a missing/empty/unparseable
-/// `tag_name`, or a draft/prerelease payload (`draft`/`prerelease`
-/// present and `true` — `releases/latest` should never send those, but
-/// a hand-fed or future payload must not announce one).
+/// `published_at`, `draft`, `prerelease`); nested objects and arrays
+/// are skipped correctly, string escapes (`\"`, `\\`, `\/`, `\n`,
+/// `\uXXXX` including surrogate pairs, …) are decoded, and a `body`
+/// containing escaped quotes cannot smuggle in a fake field. The
+/// payload is treated as hostile until proven otherwise:
+///
+/// - duplicate top-level keys (or duplicate keys in any nested
+///   object) reject the whole payload — first-wins/last-wins
+///   ambiguity is exactly how a smuggled second `tag_name` or
+///   `draft` would hide;
+/// - `draft`/`prerelease`, when present, must be JSON booleans: a
+///   string `"false"`, a number, or `null` is malformed, not
+///   "not a draft"; `true` rejects, as before;
+/// - a prerelease *tag* (`v1.0.0-rc.1`) on a payload claiming to be
+///   the latest stable release rejects, whatever the flags say;
+/// - `html_url` is dropped entirely: [`Release::url`] is always the
+///   constructed exact-tag URL, so the payload cannot redirect the
+///   panel link (or anything that later opens it) off GitHub;
+/// - `name`/`body`/`published_at`, when present, must be strings or
+///   `null`; the tag must contain no whitespace.
+///
+/// Returns `None` for malformed JSON or any of the above, and for a
+/// missing/empty/unparseable `tag_name`.
 pub fn parse_release_json(json: &str) -> Option<Release> {
     let fields = top_level_fields(json)?;
-    if field_bool(&fields, "draft") == Some(true) || field_bool(&fields, "prerelease") == Some(true)
-    {
-        return None;
+    for flag in ["draft", "prerelease"] {
+        match fields.iter().find(|(name, _)| name == flag) {
+            Some((_, Field::Bool(true))) => return None,
+            Some((_, Field::Bool(false))) | None => {}
+            Some(_) => return None,
+        }
     }
-    let tag = field_str(&fields, "tag_name")?.trim().to_owned();
-    if tag.is_empty() {
+    for text in ["name", "body", "published_at"] {
+        match fields.iter().find(|(name, _)| name == text) {
+            Some((_, Field::Str(_))) | Some((_, Field::Null)) | None => {}
+            Some(_) => return None,
+        }
+    }
+    let tag = field_str(&fields, "tag_name")?.to_owned();
+    if tag.is_empty() || tag.bytes().any(|b| b.is_ascii_whitespace()) {
         return None;
     }
     let version = tag
@@ -1341,10 +1645,11 @@ pub fn parse_release_json(json: &str) -> Option<Release> {
         .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
         .unwrap_or(&tag)
         .to_owned();
-    parse_version(&version)?;
-    let url = field_str(&fields, "html_url")
-        .filter(|url| !url.trim().is_empty())
-        .map(str::to_owned)
+    let parsed = parse_version(&version)?;
+    if !parsed.prerelease.is_empty() {
+        return None;
+    }
+    let url = release_url(REPO, &tag)
         .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/tag/{tag}"));
     Some(Release {
         version,
@@ -1359,12 +1664,15 @@ pub fn parse_release_json(json: &str) -> Option<Release> {
 }
 
 /// One top-level JSON value, reduced to what this module reads. Numbers
-/// keep their raw token; `null`, objects and arrays collapse to `Other`
-/// (their contents were still validated while skipping).
+/// keep their raw token; objects and arrays collapse to `Other`
+/// (their contents were still validated while skipping). `null` is
+/// its own variant so strict field checks can tell "explicitly null"
+/// from "an object where a string belongs".
 enum Field {
     Str(String),
     Bool(bool),
     Num(String),
+    Null,
     Other,
 }
 
@@ -1384,8 +1692,9 @@ fn field_bool(fields: &[(String, Field)], key: &str) -> Option<bool> {
 
 /// Parse a JSON object and return its top-level `(key, value)` pairs in
 /// order. `None` unless the input is exactly one JSON object (plus
-/// surrounding whitespace). Duplicate keys keep the first occurrence for
-/// the `field_*` lookups above.
+/// surrounding whitespace), or any top-level key is duplicated:
+/// ambiguity about which value a lookup sees is rejected, never
+/// resolved first-wins.
 fn top_level_fields(json: &str) -> Option<Vec<(String, Field)>> {
     let mut scanner = Scanner {
         bytes: json.as_bytes(),
@@ -1402,6 +1711,9 @@ fn top_level_fields(json: &str) -> Option<Vec<(String, Field)>> {
     loop {
         scanner.skip_ws();
         let key = scanner.parse_string()?;
+        if fields.iter().any(|(name, _)| name == &key) {
+            return None;
+        }
         scanner.skip_ws();
         scanner.expect(b':')?;
         let value = scanner.parse_value(0)?;
@@ -1520,7 +1832,8 @@ impl Scanner<'_> {
             Json::Str(value) => Field::Str(value),
             Json::Bool(value) => Field::Bool(value),
             Json::Num(token) => Field::Num(token),
-            Json::Null | Json::Array(_) | Json::Object(_) => Field::Other,
+            Json::Null => Field::Null,
+            Json::Array(_) | Json::Object(_) => Field::Other,
         })
     }
 
@@ -1543,6 +1856,12 @@ impl Scanner<'_> {
                 loop {
                     self.skip_ws();
                     let key = self.parse_string()?;
+                    // Duplicate keys anywhere (release payload,
+                    // brew info) make the document ambiguous:
+                    // reject it rather than guess which wins.
+                    if fields.iter().any(|(name, _)| name == &key) {
+                        return None;
+                    }
                     self.skip_ws();
                     self.expect(b':')?;
                     let value = self.parse_json(depth + 1)?;
@@ -1690,48 +2009,121 @@ pub trait CommandRunner {
     fn run(&self, argv: &[&str]) -> Result<CommandOutput, String>;
 }
 
-/// The production [`CommandRunner`]: direct spawn, stdin closed, both
-/// streams captured with a size cap and a timeout.
+/// `HOMEBREW_*` variables always removed from provider commands, on
+/// top of the prefix scrub: an inherited `HOMEBREW_PREFIX` /
+/// `HOMEBREW_CELLAR` / `HOMEBREW_API_DOMAIN` / `HOMEBREW_GIT` could
+/// redirect `brew` at a different prefix, tap mirror, or git binary
+/// than the one this copy was installed from.
+const HOMEBREW_ENV_SCRUB: &[&str] = &[
+    "HOMEBREW_PREFIX",
+    "HOMEBREW_CELLAR",
+    "HOMEBREW_REPOSITORY",
+    "HOMEBREW_BREW_FILE",
+    "HOMEBREW_GIT",
+    "HOMEBREW_CURL",
+    "HOMEBREW_API_DOMAIN",
+    "HOMEBREW_BOTTLE_DOMAIN",
+    "HOMEBREW_ARTIFACT_DOMAIN",
+    "HOMEBREW_DOCKER_REGISTRY",
+    "HOMEBREW_TAP",
+];
+
+/// Resolve a provider program name to an absolute path where one is
+/// known. `brew` is derived from this executable's own Homebrew
+/// prefix when it has one (`<prefix>/bin/brew` — the brew that
+/// installed this copy, not whichever brew `PATH` finds first),
+/// then the known prefixes; `git`/`gh`/`curl` prefer `/usr/bin`.
+/// The bare-name `PATH` fallback is deliberate and documented (see
+/// `worktrees::absolute_tool`): a custom-prefix install must still
+/// work, but a known absolute path always wins.
+fn resolve_program(program: &str) -> String {
+    match program {
+        "brew" => {
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(prefix) = brew_prefix_for_exe(&exe)
+            {
+                let candidate = prefix.join("bin").join("brew");
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+            absolute_tool(
+                "brew",
+                &[
+                    "/opt/homebrew/bin/brew",
+                    "/usr/local/bin/brew",
+                    "/home/linuxbrew/.linuxbrew/bin/brew",
+                ],
+            )
+        }
+        "git" => absolute_tool("git", &["/usr/bin/git"]),
+        "gh" => absolute_tool(
+            "gh",
+            &["/usr/bin/gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"],
+        ),
+        "curl" => absolute_tool("curl", &["/usr/bin/curl"]),
+        other => other.to_owned(),
+    }
+}
+
+/// Build the provider command for `argv`: resolved absolute program,
+/// `HOMEBREW_*` and `GIT_*` scrubbed from the inherited environment
+/// (brew shells out to git; a stray `GIT_DIR` must not redirect
+/// it), then the few variables we set deliberately.
+/// `HOMEBREW_NO_AUTO_UPDATE=1` keeps `brew info`/`brew upgrade` from
+/// updating Homebrew itself mid-flight, which could change the
+/// stable version between probe and upgrade.
+fn system_runner_command(argv: &[&str]) -> Option<Command> {
+    let (program, args) = argv.split_first()?;
+    let mut cmd = Command::new(resolve_program(program));
+    cmd.args(args);
+    scrub_env_prefixes(&mut cmd, &["HOMEBREW_", "GIT_"], HOMEBREW_ENV_SCRUB);
+    scrub_git_env(&mut cmd);
+    cmd.env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .env("HOMEBREW_NO_ENV_HINTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    Some(cmd)
+}
+
+/// The production [`CommandRunner`]: direct spawn of the resolved
+/// absolute program (see [`resolve_program`]), scrubbed environment
+/// (see [`system_runner_command`]), stdin closed, both streams
+/// captured with a size cap, bounded collection, and a timeout that
+/// kills the whole process group.
 pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run(&self, argv: &[&str]) -> Result<CommandOutput, String> {
-        let (program, args) = argv.split_first().ok_or("empty argv")?;
-        let mut child = Command::new(program)
-            .args(args)
+        let mut cmd = system_runner_command(argv).ok_or("empty argv")?;
+        prepare_process_group(&mut cmd);
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| error.to_string())?;
-        let drain = |pipe: Option<std::process::ChildStdout>| {
-            pipe.map(|pipe| {
-                std::thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    let _ = pipe.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut buf);
-                    buf
-                })
-            })
-        };
-        let stdout_thread = drain(child.stdout.take());
-        let stderr_thread = child.stderr.take().map(|pipe| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = pipe.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut buf);
-                buf
-            })
-        });
+        let stdout_rx = child
+            .stdout
+            .take()
+            .map(|pipe| spawn_capped_reader(pipe, MAX_RESPONSE_BYTES));
+        let stderr_rx = child
+            .stderr
+            .take()
+            .map(|pipe| spawn_capped_reader(pipe, MAX_RESPONSE_BYTES));
         let deadline = std::time::Instant::now() + BREW_TIMEOUT;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    let collect = |thread: Option<std::thread::JoinHandle<Vec<u8>>>| {
-                        thread
-                            .map(|t| t.join().unwrap_or_default())
-                            .unwrap_or_default()
+                    let grace = Duration::from_millis(500);
+                    let stdout = collect_capped(stdout_rx, grace);
+                    let stderr = collect_capped(stderr_rx, grace);
+                    let (stdout, stderr) = match (stdout, stderr) {
+                        (Some(stdout), Some(stderr)) => (stdout, stderr),
+                        _ => {
+                            kill_process_group(&mut child);
+                            return Err("provider output pipe held open".to_owned());
+                        }
                     };
-                    let stdout = collect(stdout_thread);
-                    let stderr = collect(stderr_thread);
                     if stdout.len() as u64 > MAX_RESPONSE_BYTES
                         || stderr.len() as u64 > MAX_RESPONSE_BYTES
                     {
@@ -1745,15 +2137,13 @@ impl CommandRunner for SystemRunner {
                 }
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_process_group(&mut child);
                         return Err("provider command timed out".to_owned());
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_group(&mut child);
                     return Err(error.to_string());
                 }
             }
@@ -1765,57 +2155,240 @@ impl CommandRunner for SystemRunner {
 /// so this is far above the release-fetch timeout.
 const BREW_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Classify how this copy was installed from the executable path, and
-/// which Homebrew provider owns it when applicable:
-///
-/// - `…/Cellar/leech-rs/<version>/…` → Homebrew formula
-/// - `…/Caskroom/leech-rs/<version>/…` → Homebrew cask
-/// - `…/opt/leech-rs/…` → Homebrew formula (the `opt` symlink target
-///   layout; casks do not install under `opt`)
-/// - `…/Leech.app/Contents/MacOS/…` → `Direct`
-/// - anything else → `Unknown`
-///
-/// A Homebrew copy starts as `Homebrew(Unavailable)`: classified, with a
-/// verified receipt, but not probed. Only [`probe_homebrew`] — run only
-/// when a newer release exists — can move it to `Ready` / `Pinned` /
-/// `InspectionFailed`. Pure: both `/` and `\` separators are accepted
-/// so fixtures classify identically on every platform.
-pub fn classify_installation(exe_path: &Path) -> (Installation, Option<HomebrewKind>) {
-    let text = exe_path.to_string_lossy();
-    let parts: Vec<&str> = text
+/// Path components of `path`, split on both separators, empties
+/// dropped, so fixtures classify identically on every platform.
+fn path_parts(path: &Path) -> Vec<String> {
+    path.to_string_lossy()
         .split(['/', '\\'])
         .filter(|part| !part.is_empty())
-        .collect();
-    for pair in parts.windows(2) {
-        if pair[1] != "leech-rs" {
-            continue;
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `parts` starts with a known Homebrew prefix, returning
+/// the prefix length in components: `/opt/homebrew` (Apple Silicon),
+/// `/usr/local` (Intel Mac), `/home/linuxbrew/.linuxbrew` (Linux),
+/// or `<home>/.linuxbrew` under `/home/<user>` / `/Users/<user>`.
+/// A `Cellar/leech-rs` tree anywhere else — `/tmp/evil/Cellar/…`, a
+/// downloaded tarball unpacked in Downloads — is not a Homebrew
+/// installation and must not authorize `brew upgrade`; custom-prefix
+/// installs classify `Unknown` (manual update), the fail-safe side.
+fn brew_prefix_len(parts: &[String]) -> Option<usize> {
+    let part = |index: usize| parts.get(index).map(String::as_str);
+    match (part(0), part(1), part(2)) {
+        (Some("opt"), Some("homebrew"), _) => Some(2),
+        (Some("usr"), Some("local"), _) => Some(2),
+        (Some("home"), Some("linuxbrew"), Some(".linuxbrew")) => Some(3),
+        (Some("home" | "Users"), Some(_), Some(".linuxbrew")) => Some(3),
+        _ => None,
+    }
+}
+
+/// The Homebrew prefix an executable path sits under, when it
+/// classifies as a Homebrew copy: `<prefix>` for
+/// `<prefix>/Cellar|Caskroom|opt/leech-rs/…`. Used to derive the
+/// `brew` binary (`<prefix>/bin/brew`) that owns this copy.
+pub fn brew_prefix_for_exe(exe_path: &Path) -> Option<PathBuf> {
+    let parts = path_parts(exe_path);
+    let prefix_len = brew_prefix_len(&parts)?;
+    match (
+        parts.get(prefix_len).map(String::as_str),
+        parts.get(prefix_len + 1).map(String::as_str),
+    ) {
+        (Some("Cellar" | "Caskroom" | "opt"), Some("leech-rs")) => {
+            let mut prefix = PathBuf::from("/");
+            for part in &parts[..prefix_len] {
+                prefix.push(part);
+            }
+            Some(prefix)
         }
-        match pair[0] {
-            "Cellar" | "opt" => {
-                return (
-                    Installation::Homebrew(HomebrewState::Unavailable),
-                    Some(HomebrewKind::Formula),
-                );
+        _ => None,
+    }
+}
+
+/// Classify how this copy was installed from the executable path, and
+/// which Homebrew provider owns it when applicable. Anchored: the
+/// Homebrew shapes must sit under a known prefix
+/// ([`brew_prefix_len`]) and the bundle shape under a known
+/// Applications directory, so a look-alike tree planted elsewhere
+/// cannot claim a provider:
+///
+/// - `<prefix>/Cellar/leech-rs/<version>/bin/…` → Homebrew formula
+/// - `<prefix>/Caskroom/leech-rs/<version>/…` → Homebrew cask
+/// - `<prefix>/opt/leech-rs/bin/…` → Homebrew formula (the `opt`
+///   symlink layout; casks do not install under `opt`)
+/// - `/Applications/Leech.app/Contents/MacOS/…`,
+///   `/System/Applications/…`, or
+///   `/Users/<user>/Applications/Leech.app/Contents/MacOS/…`
+///   → `Direct` (manual-only; see [`Installation::Direct`])
+/// - anything else → `Unknown`
+///
+/// A Homebrew copy starts as `Homebrew(Unavailable)`: classified but
+/// not probed. Only [`probe_homebrew`] — run only when a newer
+/// release exists — can move it to `Ready` / `Pinned` /
+/// `InspectionFailed`, and [`resolve_installation`] additionally
+/// verifies the on-disk receipt/bundle anchor before probing.
+/// Pure: both `/` and `\` separators are accepted.
+pub fn classify_installation(exe_path: &Path) -> (Installation, Option<HomebrewKind>) {
+    let parts = path_parts(exe_path);
+    let part = |index: usize| parts.get(index).map(String::as_str);
+    if let Some(prefix_len) = brew_prefix_len(&parts) {
+        let (shape, name, after) = (
+            part(prefix_len),
+            part(prefix_len + 1),
+            part(prefix_len + 2),
+        );
+        if name == Some("leech-rs") {
+            match shape {
+                // Cellar/<name>/<version>/bin/<exe>
+                Some("Cellar")
+                    if after.is_some()
+                        && part(prefix_len + 3) == Some("bin")
+                        && parts.len() > prefix_len + 4 =>
+                {
+                    return (
+                        Installation::Homebrew(HomebrewState::Unavailable),
+                        Some(HomebrewKind::Formula),
+                    );
+                }
+                // Caskroom/<name>/<version>/…
+                Some("Caskroom") if after.is_some() && parts.len() > prefix_len + 3 => {
+                    return (
+                        Installation::Homebrew(HomebrewState::Unavailable),
+                        Some(HomebrewKind::Cask),
+                    );
+                }
+                // opt/<name>/bin/<exe>
+                Some("opt") if after == Some("bin") && parts.len() > prefix_len + 3 => {
+                    return (
+                        Installation::Homebrew(HomebrewState::Unavailable),
+                        Some(HomebrewKind::Formula),
+                    );
+                }
+                _ => {}
             }
-            "Caskroom" => {
-                return (
-                    Installation::Homebrew(HomebrewState::Unavailable),
-                    Some(HomebrewKind::Cask),
-                );
-            }
-            _ => {}
         }
     }
-    if parts
-        .windows(3)
-        .any(|w| w[0].ends_with(".app") && w[1] == "Contents" && w[2] == "MacOS")
+    let bundle_at = match (part(0), part(1), part(2), part(3)) {
+        (Some("Applications"), _, _, _) => Some(1),
+        (Some("System"), Some("Applications"), _, _) => Some(2),
+        (Some("Users"), Some(_), Some("Applications"), _) => Some(3),
+        _ => None,
+    };
+    if let Some(at) = bundle_at
+        && part(at) == Some("Leech.app")
+        && part(at + 1) == Some("Contents")
+        && part(at + 2) == Some("MacOS")
+        && parts.len() > at + 3
     {
         return (Installation::Direct, None);
     }
     (Installation::Unknown, None)
 }
 
-/// `brew info` argv for probing one provider token.
+/// Verify the on-disk anchor behind a classified installation:
+///
+/// - Homebrew formula: an `INSTALL_RECEIPT.json` in the keg
+///   (`<prefix>/Cellar/leech-rs/<version>/`, or any keg version for
+///   the `opt` layout);
+/// - Homebrew cask: the cask metadata directory
+///   (`<prefix>/Caskroom/leech-rs/.metadata/`);
+/// - `Direct`: `Contents/Info.plist` naming our bundle id.
+///
+/// A path that does not exist on disk at all is not verified here —
+/// production passes `current_exe()`, which exists by definition,
+/// while tests classify fixture paths; the anchor *shape* is
+/// already enforced by [`classify_installation`]. An existing exe
+/// whose receipt/bundle anchor is missing or wrong is `false`:
+/// something is impersonating an installation.
+pub fn verify_installation_anchor(exe_path: &Path) -> bool {
+    let (installation, kind) = classify_installation(exe_path);
+    if exe_path.symlink_metadata().is_err() {
+        return true;
+    }
+    let parts = path_parts(exe_path);
+    match (installation, kind) {
+        (Installation::Homebrew(_), Some(HomebrewKind::Formula)) => {
+            let Some(prefix) = brew_prefix_for_exe(exe_path) else {
+                return false;
+            };
+            let cellar = prefix.join("Cellar").join("leech-rs");
+            // Direct keg layout names the version; `opt` layout
+            // accepts any installed keg's receipt (bounded scan).
+            let prefix_len = brew_prefix_len(&parts).unwrap_or(0);
+            if parts.get(prefix_len).map(String::as_str) == Some("Cellar")
+                && let Some(version) = parts.get(prefix_len + 2)
+            {
+                return cellar.join(version).join("INSTALL_RECEIPT.json").is_file();
+            }
+            match fs::read_dir(&cellar) {
+                Ok(entries) => entries
+                    .take(64)
+                    .filter_map(|entry| entry.ok())
+                    .any(|entry| entry.path().join("INSTALL_RECEIPT.json").is_file()),
+                Err(_) => false,
+            }
+        }
+        (Installation::Homebrew(_), Some(HomebrewKind::Cask)) => {
+            let Some(prefix) = brew_prefix_for_exe(exe_path) else {
+                return false;
+            };
+            prefix
+                .join("Caskroom")
+                .join("leech-rs")
+                .join(".metadata")
+                .is_dir()
+        }
+        (Installation::Direct, _) => {
+            // exe is …/Leech.app/Contents/MacOS/<exe>; the plist is
+            // two levels up. Capped read; the bundle id must appear.
+            let Some(contents) = exe_path.parent().and_then(Path::parent) else {
+                return false;
+            };
+            let plist = contents.join("Info.plist");
+            let Ok(file) = fs::File::open(&plist) else {
+                return false;
+            };
+            let mut bytes = Vec::new();
+            if file.take(256 * 1024).read_to_end(&mut bytes).is_err() {
+                return false;
+            }
+            String::from_utf8_lossy(&bytes).contains(BUNDLE_ID)
+        }
+        _ => true,
+    }
+}
+
+/// Whether `token` is a well-formed Homebrew formula/cask token:
+/// either a bare name (`leech-rs`) or a fully qualified
+/// `user/tap/name`. Each segment is lowercase alphanumerics plus
+/// `@`, `+`, `.`, `_`, `-` (versioned formulae like `python@3.12`),
+/// must start and end alphanumeric, and must not contain `..`.
+/// Anything else — a leading `-` (flag injection into the `brew`
+/// argv), whitespace, shell or path metacharacters, uppercase, an
+/// empty or extra segment — is refused before any command runs.
+pub fn valid_brew_token(token: &str) -> bool {
+    let segments: Vec<&str> = token.split('/').collect();
+    if segments.len() != 1 && segments.len() != 3 {
+        return false;
+    }
+    segments.iter().all(|segment| {
+        !segment.is_empty()
+            && !segment.contains("..")
+            && segment.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+            && segment.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+            && segment.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'@' | b'+' | b'.' | b'_' | b'-')
+            })
+    })
+}
+
+/// `brew info` argv for probing one provider token. The token is
+/// passed as one argv element, never through a shell; callers must
+/// still gate on [`valid_brew_token`] ([`probe_homebrew`] does) so
+/// a token can never be read as a `brew` flag.
 pub fn brew_info_argv(kind: HomebrewKind, token: &str) -> Vec<String> {
     match kind {
         HomebrewKind::Formula => vec![
@@ -1847,17 +2420,51 @@ pub fn brew_upgrade_argv(kind: HomebrewKind, token: &str) -> Vec<String> {
     }
 }
 
+/// Strip Homebrew's version decorations before comparing: a
+/// revision suffix (`2.0.0_1` is version `2.0.0`, revision 1) and a
+/// cask build suffix (`2.0.0,1234`). Without this a revision bump
+/// of the reviewed release would read as "stable moved" forever.
+fn normalize_brew_version(version: &str) -> &str {
+    let version = version.split(',').next().unwrap_or(version);
+    match version.rsplit_once('_') {
+        Some((base, revision))
+            if !base.is_empty()
+                && !revision.is_empty()
+                && revision.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => version,
+    }
+}
+
 /// Probe Homebrew for a newer `release` and resolve the provider state.
 ///
 /// Runs `brew info --json=v2` through `runner` and parses both the
 /// formula shape (`formulae[].versions.stable`,
 /// `formulae[].installed[].version`, `formulae[].pinned`) and the cask
 /// shape (`casks[].version`, `casks[].installed`, `casks[].pinned`).
+/// Strict about identity and shape:
+///
+/// - the token must pass [`valid_brew_token`] or nothing runs;
+/// - the entry must match by exact `full_name` (formula) /
+///   `full_token` (cask) — a same-named formula from another tap
+///   (`name`/`token` alone) never counts, and two exact entries are
+///   ambiguous;
+/// - `pinned` must be present and boolean; a missing or non-boolean
+///   `pinned` is `InspectionFailed`, never silently "not pinned";
+/// - stable/installed fields of the wrong type are
+///   `InspectionFailed`; a genuinely absent entry, an empty
+///   `installed` list, or a `null` cask `installed` is
+///   `Unavailable`;
+/// - brew revision/build suffixes are stripped before comparing
+///   ([`normalize_brew_version`]).
+///
 /// `Ready` iff installed == `current` && stable == `release.version`
 /// && not pinned; `Pinned` when pinned; `Unavailable` when the probe
-/// succeeds but any equality fails or the entry is absent;
-/// `InspectionFailed` when the command fails or its output does not
-/// parse. Callers must only probe when a newer release exists — see
+/// succeeds but any equality fails; `InspectionFailed` when the
+/// command fails or its output does not parse strictly. Callers must
+/// only probe when a newer release exists — see
 /// [`resolve_installation`], which enforces that.
 pub fn probe_homebrew(
     runner: &dyn CommandRunner,
@@ -1866,6 +2473,9 @@ pub fn probe_homebrew(
     current: &str,
     release: &Release,
 ) -> HomebrewState {
+    if !valid_brew_token(token) {
+        return HomebrewState::InspectionFailed;
+    }
     let argv = brew_info_argv(kind, token);
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let output = match runner.run(&argv_refs) {
@@ -1875,43 +2485,74 @@ pub fn probe_homebrew(
     let Some(document) = parse_json_document(&output.stdout) else {
         return HomebrewState::InspectionFailed;
     };
+    // Exactly one entry whose full name/token is the token asked
+    // for. Zero is "not in this tap" (Unavailable); more than one
+    // is ambiguous output (InspectionFailed).
+    let exact_entry = |entries: &[Json], key: &str| -> Result<Option<&Json>, ()> {
+        let mut matches = entries
+            .iter()
+            .filter(|entry| entry.get(key).and_then(Json::as_str) == Some(token));
+        match (matches.next(), matches.next()) {
+            (Some(entry), None) => Ok(Some(entry)),
+            (None, _) => Ok(None),
+            (Some(_), Some(_)) => Err(()),
+        }
+    };
     let (stable, installed, pinned) = match kind {
         HomebrewKind::Formula => {
             let Some(formulae) = document.get("formulae").and_then(Json::as_array) else {
                 return HomebrewState::InspectionFailed;
             };
-            let Some(entry) = formulae.iter().find(|entry| {
-                entry.get("name").and_then(Json::as_str) == Some("leech-rs")
-                    || entry.get("full_name").and_then(Json::as_str) == Some(token)
-            }) else {
-                return HomebrewState::Unavailable;
+            let entry = match exact_entry(formulae, "full_name") {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return HomebrewState::Unavailable,
+                Err(()) => return HomebrewState::InspectionFailed,
             };
-            let stable = entry
+            let Some(pinned) = entry.get("pinned").and_then(Json::as_bool) else {
+                return HomebrewState::InspectionFailed;
+            };
+            let stable = match entry
                 .get("versions")
                 .and_then(|versions| versions.get("stable"))
-                .and_then(Json::as_str);
-            let installed = entry
-                .get("installed")
-                .and_then(Json::as_array)
-                .and_then(|installed| installed.first())
-                .and_then(|first| first.get("version"))
-                .and_then(Json::as_str);
-            let pinned = entry.get("pinned").and_then(Json::as_bool).unwrap_or(false);
+            {
+                Some(Json::Str(stable)) => Some(stable.as_str()),
+                Some(Json::Null) => None,
+                _ => return HomebrewState::InspectionFailed,
+            };
+            let installed = match entry.get("installed") {
+                Some(Json::Array(list)) => match list.first() {
+                    None => None,
+                    Some(first) => match first.get("version") {
+                        Some(Json::Str(version)) => Some(version.as_str()),
+                        _ => return HomebrewState::InspectionFailed,
+                    },
+                },
+                _ => return HomebrewState::InspectionFailed,
+            };
             (stable, installed, pinned)
         }
         HomebrewKind::Cask => {
             let Some(casks) = document.get("casks").and_then(Json::as_array) else {
                 return HomebrewState::InspectionFailed;
             };
-            let Some(entry) = casks.iter().find(|entry| {
-                entry.get("token").and_then(Json::as_str) == Some("leech-rs")
-                    || entry.get("full_token").and_then(Json::as_str) == Some(token)
-            }) else {
-                return HomebrewState::Unavailable;
+            let entry = match exact_entry(casks, "full_token") {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return HomebrewState::Unavailable,
+                Err(()) => return HomebrewState::InspectionFailed,
             };
-            let stable = entry.get("version").and_then(Json::as_str);
-            let installed = entry.get("installed").and_then(Json::as_str);
-            let pinned = entry.get("pinned").and_then(Json::as_bool).unwrap_or(false);
+            let Some(pinned) = entry.get("pinned").and_then(Json::as_bool) else {
+                return HomebrewState::InspectionFailed;
+            };
+            let stable = match entry.get("version") {
+                Some(Json::Str(version)) => Some(version.as_str()),
+                Some(Json::Null) => None,
+                _ => return HomebrewState::InspectionFailed,
+            };
+            let installed = match entry.get("installed") {
+                Some(Json::Str(version)) => Some(version.as_str()),
+                Some(Json::Null) => None,
+                _ => return HomebrewState::InspectionFailed,
+            };
             (stable, installed, pinned)
         }
     };
@@ -1919,9 +2560,8 @@ pub fn probe_homebrew(
         return HomebrewState::Pinned;
     }
     let versions_equal = |a: Option<&str>, b: &str| match (a, parse_version(b)) {
-        (Some(a), Some(b)) => {
-            parse_version(a).is_some_and(|a| cmp_version(&a, &b) == Ordering::Equal)
-        }
+        (Some(a), Some(b)) => parse_version(normalize_brew_version(a))
+            .is_some_and(|a| cmp_version(&a, &b) == Ordering::Equal),
         _ => false,
     };
     if versions_equal(installed, current) && versions_equal(stable, &release.version) {
@@ -1931,11 +2571,45 @@ pub fn probe_homebrew(
     }
 }
 
+/// Upgrade through Homebrew only after re-probing immediately
+/// before the upgrade: the reviewed snapshot may be hours old, and
+/// `brew upgrade` installs whatever stable is *now*. If the fresh
+/// probe is not `Ready` — stable moved past the reviewed release,
+/// the copy got pinned, installed no longer matches `current`, or
+/// inspection fails — nothing is upgraded and the error says why
+/// (`Provider` for a moved/pinned/unavailable stable, `Upgrade`
+/// only when the upgrade command itself ran and failed). This is
+/// the only sanctioned path from a `Ready` snapshot to
+/// `brew upgrade`; [`Updater::install_with`] uses it, and UI code
+/// driving completion itself must call it instead of running
+/// [`brew_upgrade_argv`] directly.
+pub fn upgrade_homebrew_verified(
+    runner: &dyn CommandRunner,
+    kind: HomebrewKind,
+    token: &str,
+    current: &str,
+    release: &Release,
+) -> Result<(), ErrorKind> {
+    if probe_homebrew(runner, kind, token, current, release) != HomebrewState::Ready {
+        return Err(ErrorKind::Provider);
+    }
+    let argv = brew_upgrade_argv(kind, token);
+    let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    match runner.run(&argv_refs) {
+        Ok(output) if output.success() => Ok(()),
+        _ => Err(ErrorKind::Upgrade),
+    }
+}
+
 /// Resolve the installation for a completed check: classify from
-/// `exe_path`, and probe Homebrew **only** when `release` is newer than
-/// `current` (a current Homebrew install has a verified receipt but no
-/// newer version to probe, and must not spawn `brew`). Returns the
-/// installation and provider kind for [`Updater::complete_check`].
+/// `exe_path` (anchored prefixes), verify the on-disk
+/// receipt/bundle anchor ([`verify_installation_anchor`] — a
+/// classified copy whose anchor fails downgrades to `Unknown`,
+/// manual-only), and probe Homebrew **only** when `release` is
+/// newer than `current` (a current Homebrew install has a verified
+/// receipt but no newer version to probe, and must not spawn
+/// `brew`). Returns the installation and provider kind for
+/// [`Updater::complete_check`].
 pub fn resolve_installation(
     runner: &dyn CommandRunner,
     config: &Config,
@@ -1943,6 +2617,11 @@ pub fn resolve_installation(
     release: &Release,
 ) -> (Installation, Option<HomebrewKind>) {
     let (installation, kind) = classify_installation(exe_path);
+    let (installation, kind) = if verify_installation_anchor(exe_path) {
+        (installation, kind)
+    } else {
+        (Installation::Unknown, None)
+    };
     if !config.probe_formula || !version_newer(&release.version, &config.current) {
         return (installation, kind);
     }
@@ -1960,38 +2639,41 @@ pub fn resolve_installation(
 }
 
 impl Updater {
-    /// Install through the provider: for a Homebrew-`Ready` snapshot,
-    /// run the `brew upgrade` argv through `runner` (blocking) and
-    /// complete the install from its exit status; for `Direct`, start
-    /// the install and leave completion to the provider via
-    /// [`Updater::complete_install`]. Refused exactly like
-    /// [`Updater::install`].
+    /// Install through the provider: for a Homebrew-`Ready`
+    /// snapshot, re-probe immediately before upgrading
+    /// ([`upgrade_homebrew_verified`] — abort if stable no longer
+    /// equals the reviewed release) and complete the install from
+    /// the outcome. Refused exactly like [`Updater::install`],
+    /// which is also the kind-consistency gate: a `Ready` snapshot
+    /// whose kind and action disagree (or that has no kind, or is
+    /// `Direct` manual-only) never starts, so this method can never
+    /// be left in `Installing` with no provider to complete it.
     pub fn install_with(&self, runner: &dyn CommandRunner, busy: bool) -> bool {
         let snapshot = self.snapshot();
         if !self.install(busy) {
             return false;
         }
-        if let (Installation::Homebrew(HomebrewState::Ready), Some(kind)) =
-            (snapshot.installation, snapshot.homebrew_kind)
-        {
-            let config = self
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .config
-                .clone();
-            let token = match kind {
-                HomebrewKind::Formula => &config.formula,
-                HomebrewKind::Cask => &config.cask,
-            };
-            let argv = brew_upgrade_argv(kind, token);
-            let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let result = match runner.run(&argv_refs) {
-                Ok(output) if output.success() => Ok(()),
-                _ => Err(ErrorKind::Upgrade),
-            };
-            self.complete_install(result);
-        }
+        // `install` only succeeds for the consistent Ready pairing,
+        // so kind and release are present; anything else is a
+        // logic error, completed as a provider failure rather than
+        // left hanging in Installing.
+        let result = match (snapshot.homebrew_kind, snapshot.release.as_ref()) {
+            (Some(kind), Some(release)) => {
+                let config = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .config
+                    .clone();
+                let token = match kind {
+                    HomebrewKind::Formula => &config.formula,
+                    HomebrewKind::Cask => &config.cask,
+                };
+                upgrade_homebrew_verified(runner, kind, token, &config.current, release)
+            }
+            _ => Err(ErrorKind::Provider),
+        };
+        self.complete_install(result);
         true
     }
 }
@@ -2011,23 +2693,63 @@ pub fn run_check(
     runner: &dyn CommandRunner,
     exe_path: &Path,
 ) -> Snapshot {
+    let token = updater.cancellation_token();
+    run_check_with_token(updater, source, runner, exe_path, &token)
+}
+
+/// [`run_check`] with an explicit [`CancellationToken`]: the token
+/// is consulted before the fetch, between fetch and probe, and
+/// between probe and completion. Cancelling it — directly, through
+/// [`Updater::cancel`], or by opting out of automatic updates
+/// (which bumps the check generation) — stops the pipeline at the
+/// next boundary: no probe is spawned for a cancelled check, and a
+/// fetched/probed result is discarded instead of completed. A leg
+/// already running is bounded by its subprocess timeout; its
+/// result is what gets discarded.
+pub fn run_check_with_token(
+    updater: &Updater,
+    source: &dyn ReleaseSource,
+    runner: &dyn CommandRunner,
+    exe_path: &Path,
+    token: &CancellationToken,
+) -> Snapshot {
     let config = updater
         .inner
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .config
         .clone();
+    if token.is_cancelled() {
+        updater.cancel_if_current(token);
+        return updater.snapshot();
+    }
     match source.latest_release_json() {
         None => {
-            updater.fail_check(CheckFailure::new(ErrorKind::Network));
+            if !token.is_cancelled() {
+                updater.fail_check(CheckFailure::new(ErrorKind::Network));
+            } else {
+                updater.cancel_if_current(token);
+            }
         }
         Some(json) => match parse_release_json(&json) {
             None => {
-                updater.fail_check(CheckFailure::new(ErrorKind::Response));
+                if !token.is_cancelled() {
+                    updater.fail_check(CheckFailure::new(ErrorKind::Response));
+                } else {
+                    updater.cancel_if_current(token);
+                }
             }
             Some(release) => {
+                if token.is_cancelled() {
+                    updater.cancel_if_current(token);
+                    return updater.snapshot();
+                }
                 let (installation, kind) =
                     resolve_installation(runner, &config, exe_path, &release);
+                if token.is_cancelled() {
+                    updater.cancel_if_current(token);
+                    return updater.snapshot();
+                }
                 updater.complete_check(release, installation, kind);
             }
         },
@@ -2035,19 +2757,76 @@ pub fn run_check(
     updater.snapshot()
 }
 
+/// A home/base directory from the environment that paths may be
+/// built under: absolute and not the filesystem root. A relative
+/// `HOME` (or `HOME=/`) would put the cache/preference wherever the
+/// process happened to start — or in a system directory — so it is
+/// refused outright rather than honoured.
+fn usable_base_dir(dir: &str) -> bool {
+    !dir.is_empty() && Path::new(dir).is_absolute() && Path::new(dir) != Path::new("/")
+}
+
+/// Whether `dir` is an absolute Windows path (`C:\…`, `C:/…`, or a
+/// UNC `\\server\share\…`), judged textually so the Windows path
+/// builders stay pure and testable on every platform. A relative
+/// `%APPDATA%`/`%USERPROFILE%` is refused for the same reason a
+/// relative `HOME` is.
+#[cfg(any(windows, test))]
+fn windows_absolute(dir: &str) -> bool {
+    let bytes = dir.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || dir.starts_with("\\\\")
+}
+
+/// Largest cache/preference file read back. Ours are tens of bytes;
+/// anything bigger is corrupt or planted and reads as absent.
+const MAX_CACHE_BYTES: u64 = 64 * 1024;
+
+/// Read a small JSON state file with a size cap. `None` when
+/// missing, unreadable, oversize, or non-UTF-8.
+fn read_capped_text(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CACHE_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Best-effort atomic save of a small JSON state file: create the
+/// parent directories, then `O_EXCL` temp + rename
+/// (`menu_summary::write_atomic_excl`), so a planted temp symlink
+/// is never written through and a reader never sees half a file.
+/// Silent on failure, like the cache has always been.
+fn save_state_file(path: &Path, text: &str) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = write_atomic_excl(path, text.as_bytes());
+}
+
 /// Automatic-updates preference file location from environment values:
-/// `$XDG_CONFIG_HOME` when set, non-empty and absolute, else
-/// `$HOME/.config`, always under `leech-rs/auto-updates.json`. Pure, so
-/// tests do not mutate the process environment.
+/// `$XDG_CONFIG_HOME` when set and usable (absolute, not `/`), else
+/// `$HOME/.config` with an equally usable `HOME`, always under
+/// `leech-rs/auto-updates.json`. Pure, so tests do not mutate the
+/// process environment.
 #[cfg_attr(windows, allow(dead_code))]
 pub fn auto_updates_path_from(
     xdg_config_home: Option<&str>,
     home: Option<&str>,
 ) -> Option<PathBuf> {
     let base = match xdg_config_home {
-        Some(dir) if !dir.is_empty() && Path::new(dir).is_absolute() => PathBuf::from(dir),
+        Some(dir) if usable_base_dir(dir) => PathBuf::from(dir),
         _ => match home {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir).join(".config"),
+            Some(dir) if usable_base_dir(dir) => PathBuf::from(dir).join(".config"),
             _ => return None,
         },
     };
@@ -2055,16 +2834,19 @@ pub fn auto_updates_path_from(
 }
 
 /// Windows preference location: `%APPDATA%\\leech-rs\\auto-updates.json`,
-/// falling back to `%USERPROFILE%\\AppData\\Roaming\\…`. Pure.
+/// falling back to `%USERPROFILE%\\AppData\\Roaming\\…`. Both bases
+/// must be absolute Windows paths. Pure.
 #[cfg(any(windows, test))]
 pub fn windows_auto_updates_path_from(
     app_data: Option<&str>,
     user_profile: Option<&str>,
 ) -> Option<PathBuf> {
     let base = match app_data {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        Some(dir) if windows_absolute(dir) => PathBuf::from(dir),
         _ => match user_profile {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("AppData").join("Roaming"),
+            Some(dir) if windows_absolute(dir) => {
+                PathBuf::from(dir).join("AppData").join("Roaming")
+            }
             _ => return None,
         },
     };
@@ -2095,7 +2877,7 @@ pub fn auto_updates_path() -> Option<PathBuf> {
 /// `{"automatic":true}`, is opted out (upstream `NSUserDefaults`
 /// `boolForKey` semantics).
 pub fn load_auto_updates(path: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Some(text) = read_capped_text(path) else {
         return false;
     };
     let Some(fields) = top_level_fields(&text) else {
@@ -2105,16 +2887,12 @@ pub fn load_auto_updates(path: &Path) -> bool {
 }
 
 /// Save the automatic-updates opt-in at `path`, creating parent
-/// directories. Best-effort and silent, like the throttle cache; pair
-/// with [`Updater::set_automatic`] so opting out also cancels a pending
+/// directories, atomically (`O_EXCL` temp + rename). Best-effort
+/// and silent, like the throttle cache; pair with
+/// [`Updater::set_automatic`] so opting out also cancels a pending
 /// automatic check.
 pub fn save_auto_updates(path: &Path, automatic: bool) {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(path, format!("{{\"automatic\":{automatic}}}"));
+    save_state_file(path, &format!("{{\"automatic\":{automatic}}}"));
 }
 
 /// [`load_auto_updates`] at [`auto_updates_path`], OFF when there is no
@@ -2165,12 +2943,23 @@ pub fn should_check(last_unix: u64, now_unix: u64) -> bool {
     }
 }
 
-/// Fold a completed check into the cache: always stamp the time, and
-/// remember an available version so it is announced once.
+/// Fold a completed check into the cache. Only a check that
+/// actually reached GitHub (`Current` / `Available`) stamps the
+/// throttle time and remembers an available version. A failed
+/// (`Unknown`), cancelled, or still-running check stamps nothing:
+/// a failure must not inherit the 24-hour throttle and hide a
+/// transient outage for a day — the next launch is due again (the
+/// in-process failure back-off is [`FAILURE_RETRY_SECS`]).
 pub fn record_check(cache: &mut UpdateCache, check: &UpdateCheck) {
-    cache.last_check_unix = check.checked_at_unix;
-    if let UpdateStatus::Available(release) = &check.status {
-        cache.last_seen_version = release.version.clone();
+    match &check.status {
+        UpdateStatus::Current => {
+            cache.last_check_unix = check.checked_at_unix;
+        }
+        UpdateStatus::Available(release) => {
+            cache.last_check_unix = check.checked_at_unix;
+            cache.last_seen_version = release.version.clone();
+        }
+        UpdateStatus::Checking | UpdateStatus::Cancelled | UpdateStatus::Unknown => {}
     }
 }
 
@@ -2181,16 +2970,17 @@ pub fn should_notify(cache: &UpdateCache, release: &Release, current: &str) -> b
 }
 
 /// Cache file location from environment values: `$XDG_CACHE_HOME` when
-/// set, non-empty and absolute, else `$HOME/.cache`, always under
-/// `leech-rs/update-check.json`. `None` when neither yields a path.
+/// set and usable (absolute, not `/`), else `$HOME/.cache` with an
+/// equally usable `HOME`, always under `leech-rs/update-check.json`.
+/// `None` when neither yields a path.
 /// Pure, so tests do not mutate the process environment. Windows
 /// uses `windows_cache_path_from` instead, hence the allowance.
 #[cfg_attr(windows, allow(dead_code))]
 pub fn cache_path_from(xdg_cache_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     let base = match xdg_cache_home {
-        Some(dir) if !dir.is_empty() && Path::new(dir).is_absolute() => PathBuf::from(dir),
+        Some(dir) if usable_base_dir(dir) => PathBuf::from(dir),
         _ => match home {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir).join(".cache"),
+            Some(dir) if usable_base_dir(dir) => PathBuf::from(dir).join(".cache"),
             _ => return None,
         },
     };
@@ -2209,9 +2999,11 @@ pub fn windows_cache_path_from(
     user_profile: Option<&str>,
 ) -> Option<PathBuf> {
     let base = match local_app_data {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        Some(dir) if windows_absolute(dir) => PathBuf::from(dir),
         _ => match user_profile {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("AppData").join("Local"),
+            Some(dir) if windows_absolute(dir) => {
+                PathBuf::from(dir).join("AppData").join("Local")
+            }
             _ => return None,
         },
     };
@@ -2239,10 +3031,11 @@ pub fn cache_path() -> Option<PathBuf> {
     )
 }
 
-/// Load the cache at `path`. Best-effort and silent: a missing, unreadable
-/// or corrupt file is the default (never checked) cache.
+/// Load the cache at `path`, size-capped. Best-effort and silent: a
+/// missing, unreadable, oversize or corrupt file is the default
+/// (never checked) cache.
 pub fn load_cache(path: &Path) -> UpdateCache {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Some(text) = read_capped_text(path) else {
         return UpdateCache::default();
     };
     let Some(fields) = top_level_fields(&text) else {
@@ -2263,21 +3056,17 @@ pub fn load_cache(path: &Path) -> UpdateCache {
     }
 }
 
-/// Save the cache at `path`, creating parent directories. Best-effort
-/// and silent: every IO failure is ignored, the next run just checks
-/// again sooner than the throttle would like.
+/// Save the cache at `path`, creating parent directories,
+/// atomically (`O_EXCL` temp + rename). Best-effort and silent:
+/// every IO failure is ignored, the next run just checks again
+/// sooner than the throttle would like.
 pub fn save_cache(path: &Path, cache: &UpdateCache) {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
-    }
     let text = format!(
         "{{\"last_check_unix\":{},\"last_seen_version\":\"{}\"}}",
         cache.last_check_unix,
         json_escape(&cache.last_seen_version)
     );
-    let _ = fs::write(path, text);
+    save_state_file(path, &text);
 }
 
 /// [`load_cache`] at [`cache_path`], default cache when there is no path.
@@ -2774,6 +3563,9 @@ mod tests {
         next.action = Action::UpgradeFormula;
         assert!(!installable(&next));
         next.installation = Installation::Homebrew(HomebrewState::Ready);
+        // Ready with no kind has no verified upgrade argv: manual.
+        assert!(!installable(&next));
+        next.homebrew_kind = Some(HomebrewKind::Formula);
         let ready = update_panel(&next, false);
         assert_eq!(ready.command, COMMAND_INSTALL);
         assert!(ready.can_opt_in);
@@ -2786,16 +3578,28 @@ mod tests {
         assert_eq!(update_panel(&next, false).command, COMMAND_NONE);
         next.action = Action::AskSparkle;
         assert!(!installable(&next));
+        // Direct is manual-only: no Sparkle provider in this port,
+        // so no install command and no verification promise, even
+        // for a hand-built AskSparkle snapshot. The opt-in (for
+        // automatic checks) is still offered.
         next.installation = Installation::Direct;
-        let direct = update_panel(&next, false);
-        assert_eq!(direct.command, COMMAND_INSTALL);
-        assert!(direct.can_opt_in);
-        assert!(direct.detail.contains("Sparkle will verify"));
-        next.action = Action::UpgradeFormula;
+        next.homebrew_kind = None;
         assert!(!installable(&next));
-        // Cask twin of UpgradeFormula installs for Ready Homebrew.
+        let direct = update_panel(&next, false);
+        assert_eq!(direct.command, COMMAND_NONE);
+        assert!(direct.can_opt_in);
+        assert!(direct.detail.contains("manually"), "{}", direct.detail);
+        assert!(!direct.detail.contains("Sparkle"), "{}", direct.detail);
+        next.action = Action::ShowRelease;
+        assert!(!installable(&next));
+        assert_eq!(update_panel(&next, false).command, COMMAND_NONE);
+        // Cask twin of UpgradeFormula installs for Ready Homebrew,
+        // and only with the matching kind.
         next.installation = Installation::Homebrew(HomebrewState::Ready);
         next.action = Action::UpgradeCask;
+        next.homebrew_kind = Some(HomebrewKind::Formula);
+        assert!(!installable(&next));
+        next.homebrew_kind = Some(HomebrewKind::Cask);
         assert!(installable(&next));
     }
 
@@ -3088,29 +3892,28 @@ mod tests {
         assert!(!fresh.finish(true)); // single-use
         assert_eq!(brew.poll_at(manual, 1_007).status, Status::Restarting);
 
-        // Direct: busy defers, first idle automatic poll installs.
+        // Direct: manual-only. An automatic check may find the
+        // release, but no automatic-install arm exists: busy and
+        // idle automatic polls alike leave it Available/ShowRelease,
+        // manual install is refused, and restart is NotReady.
         let direct = updater_at("0.2.1");
         assert_eq!(direct.poll_at(busy, 1_000).status, Status::Checking);
         assert!(direct.complete_check(release("2.0.0", ""), Installation::Direct, None));
-        assert_eq!(direct.poll_at(busy, 1_001).action, Action::Defer);
-        assert_eq!(direct.poll_at(idle, 1_002).status, Status::Installing);
-        direct.set_progress(50);
-        assert_eq!(direct.poll_at(manual, 1_003).progress, Some(50));
-        assert!(direct.complete_install(Ok(())));
-        assert!(matches!(direct.restart(true), RestartOutcome::Vetoed));
-        assert!(matches!(direct.restart(false), RestartOutcome::Direct));
-        assert_eq!(direct.poll_at(idle, 1_004).status, Status::Restarting);
+        let found = direct.snapshot();
+        assert_eq!(found.status, Status::Available);
+        assert_eq!(found.action, Action::ShowRelease);
+        assert!(!installable(&found));
+        assert_eq!(direct.poll_at(busy, 1_001).status, Status::Available);
+        assert_eq!(direct.poll_at(idle, 1_002).status, Status::Available);
+        assert!(!direct.install(false));
+        assert!(matches!(direct.restart(false), RestartOutcome::NotReady));
+        assert_eq!(direct.poll_at(idle, 1_004).status, Status::Available);
     }
 
     #[test]
     fn update_failures_never_authorize_quit() {
-        for (kind, installation) in [
-            (
-                ErrorKind::Upgrade,
-                Installation::Homebrew(HomebrewState::Ready),
-            ),
-            (ErrorKind::Signature, Installation::Direct),
-        ] {
+        for kind in [ErrorKind::Upgrade, ErrorKind::Signature] {
+            let installation = Installation::Homebrew(HomebrewState::Ready);
             let updater = updater_at("0.2.1");
             assert!(updater.check());
             assert!(updater.complete_check(
@@ -3372,7 +4175,8 @@ mod tests {
         );
         assert!(runner.calls.borrow().is_empty());
 
-        // Install runs the exact brew upgrade argv and completes.
+        // Install re-probes immediately before upgrading, then runs
+        // the exact brew upgrade argv and completes.
         let updater = updater_at("0.2.1");
         assert!(updater.check());
         assert!(updater.complete_check(
@@ -3380,14 +4184,28 @@ mod tests {
             Installation::Homebrew(HomebrewState::Ready),
             Some(HomebrewKind::Cask),
         ));
-        let runner = FakeRunner::new(vec![FakeRunner::ok("upgraded")]);
+        let runner = FakeRunner::new(vec![
+            FakeRunner::ok(CASK_INFO),
+            FakeRunner::ok("upgraded"),
+        ]);
         assert!(updater.install_with(&runner, false));
+        assert_eq!(runner.calls.borrow().len(), 2);
         assert_eq!(
             runner.calls.borrow()[0],
+            vec![
+                "brew",
+                "info",
+                "--json=v2",
+                "--cask",
+                "turjaun985123/tap/leech-rs"
+            ]
+        );
+        assert_eq!(
+            runner.calls.borrow()[1],
             vec!["brew", "upgrade", "--cask", "turjaun985123/tap/leech-rs"]
         );
         assert_eq!(updater.snapshot().status, Status::RestartRequired);
-        // Formula argv and upgrade failure.
+        // Formula argv and upgrade failure (after a Ready re-probe).
         assert_eq!(
             brew_upgrade_argv(HomebrewKind::Formula, FORMULA),
             vec!["brew", "upgrade", "turjaun985123/tap/leech-rs"]
@@ -3399,12 +4217,16 @@ mod tests {
             Installation::Homebrew(HomebrewState::Ready),
             Some(HomebrewKind::Formula),
         ));
-        let runner = FakeRunner::new(vec![Ok(CommandOutput {
-            status: 1,
-            stdout: String::new(),
-            stderr: "boom".to_owned(),
-        })]);
+        let runner = FakeRunner::new(vec![
+            FakeRunner::ok(FORMULA_INFO),
+            Ok(CommandOutput {
+                status: 1,
+                stdout: String::new(),
+                stderr: "boom".to_owned(),
+            }),
+        ]);
         assert!(updater.install_with(&runner, false));
+        assert_eq!(runner.calls.borrow().len(), 2);
         assert_eq!(
             updater.snapshot().status,
             Status::Failed(ErrorKind::Upgrade)
@@ -3478,5 +4300,474 @@ mod tests {
                     .join("auto-updates.json")
             )
         );
+    }
+
+    fn command_envs(cmd: &Command) -> Vec<(String, Option<String>)> {
+        cmd.get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    fn command_args(cmd: &Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn fetch_commands_pin_host_proto_and_scrub_env() {
+        let gh = gh_release_command();
+        let args = command_args(&gh);
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--hostname" && w[1] == "github.com"),
+            "{args:?}"
+        );
+        let envs = command_envs(&gh);
+        assert!(envs.contains(&("GH_HOST".to_owned(), None)));
+        assert!(envs.contains(&("GIT_DIR".to_owned(), None)));
+        assert!(envs.contains(&("GIT_CONFIG_COUNT".to_owned(), None)));
+
+        let curl = curl_release_command();
+        let args = command_args(&curl);
+        assert_eq!(args.first().map(String::as_str), Some("-q"));
+        for pair in [
+            ["--proto", "=https"],
+            ["--proto-redir", "=https"],
+            ["--max-redirs", "5"],
+        ] {
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == pair[0] && w[1] == pair[1]),
+                "missing {pair:?}"
+            );
+        }
+        assert!(
+            args.last()
+                .is_some_and(|url| url.starts_with("https://api.github.com/"))
+        );
+
+        let brew = system_runner_command(&["brew", "info", "--json=v2", FORMULA])
+            .expect("brew command");
+        let envs = command_envs(&brew);
+        for key in ["HOMEBREW_PREFIX", "HOMEBREW_CELLAR", "HOMEBREW_API_DOMAIN"] {
+            assert!(envs.contains(&(key.to_owned(), None)), "{key} scrubbed");
+        }
+        assert!(envs.contains(&("GIT_DIR".to_owned(), None)));
+        assert!(envs.contains(&(
+            "HOMEBREW_NO_AUTO_UPDATE".to_owned(),
+            Some("1".to_owned())
+        )));
+        let program = brew.get_program().to_string_lossy().into_owned();
+        assert!(program.ends_with("brew"), "{program}");
+    }
+
+    #[test]
+    fn parse_release_json_is_strict() {
+        for json in [
+            // Duplicate top-level keys, either order.
+            r#"{"tag_name":"v0.2.0","tag_name":"v9.9.9","draft":false,"prerelease":false}"#,
+            r#"{"draft":false,"draft":true,"tag_name":"v0.2.0"}"#,
+            // Duplicate nested keys.
+            r#"{"tag_name":"v0.2.0","author":{"login":"a","login":"b"}}"#,
+            // Non-boolean draft/prerelease.
+            r#"{"tag_name":"v0.2.0","draft":"false"}"#,
+            r#"{"tag_name":"v0.2.0","prerelease":0}"#,
+            r#"{"tag_name":"v0.2.0","draft":null}"#,
+            // Prerelease tag claiming to be latest stable.
+            r#"{"tag_name":"v0.2.0-rc.1","draft":false,"prerelease":false}"#,
+            r#"{"tag_name":"v0.2.0-alpha"}"#,
+            // Wrong-typed text fields and whitespace tag.
+            r#"{"tag_name":"v0.2.0","body":{"x":1}}"#,
+            r#"{"tag_name":" v0.2.0 "}"#,
+        ] {
+            assert_eq!(parse_release_json(json), None, "should reject {json:?}");
+        }
+        // html_url is dropped: the URL is always the constructed
+        // exact-tag URL, whatever the payload claims.
+        let release = parse_release_json(
+            r#"{"tag_name":"v0.2.0","html_url":"https://evil.example/phish","draft":false,"prerelease":false}"#,
+        )
+        .expect("valid payload parses");
+        assert_eq!(
+            release.url,
+            "https://github.com/turjaun985123/leech-rs/releases/tag/v0.2.0"
+        );
+    }
+
+    #[test]
+    fn brew_token_grammar() {
+        for token in [
+            "leech-rs",
+            "turjaun985123/tap/leech-rs",
+            "python@3.12",
+            "homebrew/core/wget",
+            "a/b/c",
+            "gtk+3",
+        ] {
+            assert!(valid_brew_token(token), "{token}");
+        }
+        for token in [
+            "",
+            "-leech-rs",
+            "--cask",
+            "leech-rs-",
+            "Leech-RS",
+            "user/tap",
+            "user/tap/name/extra",
+            "user//name",
+            "/tap/name",
+            "user/tap/",
+            "user/tap/na me",
+            "user/tap/na;me",
+            "user/tap/$(id)",
+            "../tap/name",
+            "user/tap/..",
+            "user/tap/.hidden",
+            "user/tap/name.",
+        ] {
+            assert!(!valid_brew_token(token), "{token:?}");
+        }
+        // An invalid token never reaches the runner.
+        let runner = FakeRunner::new(vec![]);
+        assert_eq!(
+            probe_homebrew(
+                &runner,
+                HomebrewKind::Formula,
+                "--force",
+                "0.2.1",
+                &release("2.0.0", "")
+            ),
+            HomebrewState::InspectionFailed
+        );
+        assert!(runner.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn brew_probe_exact_identity_pinned_and_revisions() {
+        let next = release("2.0.0", "");
+        // Same name, different tap: not our entry.
+        let other_tap = FORMULA_INFO.replace(
+            "\"full_name\":\"turjaun985123/tap/leech-rs\"",
+            "\"full_name\":\"someone-else/tap/leech-rs\"",
+        );
+        let runner = FakeRunner::new(vec![FakeRunner::ok(&other_tap)]);
+        assert_eq!(
+            probe_homebrew(&runner, HomebrewKind::Formula, FORMULA, "0.2.1", &next),
+            HomebrewState::Unavailable
+        );
+        // Missing or non-boolean pinned: InspectionFailed, never
+        // silently "not pinned".
+        for info in [
+            FORMULA_INFO.replace(",\"pinned\":false", ""),
+            FORMULA_INFO.replace("\"pinned\":false", "\"pinned\":\"false\""),
+            CASK_INFO.replace(",\"pinned\":false", ""),
+        ] {
+            let kind = if info.contains("casks\":[{") {
+                HomebrewKind::Cask
+            } else {
+                HomebrewKind::Formula
+            };
+            let runner = FakeRunner::new(vec![FakeRunner::ok(&info)]);
+            assert_eq!(
+                probe_homebrew(&runner, kind, FORMULA, "0.2.1", &next),
+                HomebrewState::InspectionFailed,
+                "{info}"
+            );
+        }
+        // Revision suffixes on stable and installed still match.
+        let revised = FORMULA_INFO
+            .replace("\"stable\":\"2.0.0\"", "\"stable\":\"2.0.0_1\"")
+            .replace("\"version\":\"0.2.1\"", "\"version\":\"0.2.1_2\"");
+        let runner = FakeRunner::new(vec![FakeRunner::ok(&revised)]);
+        assert_eq!(
+            probe_homebrew(&runner, HomebrewKind::Formula, FORMULA, "0.2.1", &next),
+            HomebrewState::Ready
+        );
+        // Two exact entries are ambiguous.
+        let entry = r#"{"name":"leech-rs","full_name":"turjaun985123/tap/leech-rs","versions":{"stable":"2.0.0"},"installed":[{"version":"0.2.1"}],"pinned":false}"#;
+        let doubled = format!(r#"{{"formulae":[{entry},{entry}],"casks":[]}}"#);
+        let runner = FakeRunner::new(vec![FakeRunner::ok(&doubled)]);
+        assert_eq!(
+            probe_homebrew(&runner, HomebrewKind::Formula, FORMULA, "0.2.1", &next),
+            HomebrewState::InspectionFailed
+        );
+    }
+
+    #[test]
+    fn upgrade_reprobe_aborts_when_stable_moved() {
+        // Stable moved past the reviewed release between check and
+        // install: no upgrade argv is ever run.
+        let moved = FORMULA_INFO.replace("\"stable\":\"2.0.0\"", "\"stable\":\"2.0.1\"");
+        let runner = FakeRunner::new(vec![FakeRunner::ok(&moved)]);
+        assert_eq!(
+            upgrade_homebrew_verified(
+                &runner,
+                HomebrewKind::Formula,
+                FORMULA,
+                "0.2.1",
+                &release("2.0.0", "")
+            ),
+            Err(ErrorKind::Provider)
+        );
+        assert_eq!(runner.calls.borrow().len(), 1);
+        assert_eq!(runner.calls.borrow()[0][1], "info");
+
+        // Same through install_with: Failed(Provider), no upgrade.
+        let updater = updater_at("0.2.1");
+        assert!(updater.check());
+        assert!(updater.complete_check(
+            release("2.0.0", ""),
+            Installation::Homebrew(HomebrewState::Ready),
+            Some(HomebrewKind::Formula),
+        ));
+        let runner = FakeRunner::new(vec![FakeRunner::ok(&moved)]);
+        assert!(updater.install_with(&runner, false));
+        assert_eq!(runner.calls.borrow().len(), 1);
+        assert_eq!(
+            updater.snapshot().status,
+            Status::Failed(ErrorKind::Provider)
+        );
+    }
+
+    #[test]
+    fn classify_requires_anchored_prefixes() {
+        for path in [
+            "/tmp/evil/Cellar/leech-rs/0.2.1/bin/leech-rs",
+            "/home/u/Downloads/Cellar/leech-rs/0.2.1/bin/leech-rs",
+            "/opt/homebrew/Cellar/leech-rs/bin/leech-rs",
+            "/opt/homebrew/opt/leech-rs/leech-rs",
+            "/tmp/Leech.app/Contents/MacOS/leech-rs",
+            "/Applications/Other.app/Contents/MacOS/leech-rs",
+            "/Users/u/Downloads/Leech.app/Contents/MacOS/leech-rs",
+        ] {
+            assert_eq!(
+                classify_installation(Path::new(path)),
+                (Installation::Unknown, None),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            classify_installation(Path::new(
+                "/Users/u/Applications/Leech.app/Contents/MacOS/leech-rs"
+            )),
+            (Installation::Direct, None)
+        );
+        assert_eq!(
+            brew_prefix_for_exe(Path::new(
+                "/opt/homebrew/Caskroom/leech-rs/0.2.1/Leech.app/Contents/MacOS/leech-rs"
+            )),
+            Some(PathBuf::from("/opt/homebrew"))
+        );
+        assert_eq!(
+            brew_prefix_for_exe(Path::new("/usr/local/bin/leech-rs")),
+            None
+        );
+        // A Direct completion drops any stray Homebrew kind.
+        let updater = updater_at("0.2.1");
+        assert!(updater.check());
+        assert!(updater.complete_check(
+            release("2.0.0", ""),
+            Installation::Direct,
+            Some(HomebrewKind::Formula),
+        ));
+        let snapshot = updater.snapshot();
+        assert_eq!(snapshot.homebrew_kind, None);
+        assert_eq!(snapshot.action, Action::ShowRelease);
+        assert!(!installable(&snapshot));
+        assert!(!updater.install_with(&FakeRunner::new(vec![]), false));
+    }
+
+    struct CancellingSource(CancellationToken);
+
+    impl ReleaseSource for CancellingSource {
+        fn latest_release_json(&self) -> Option<String> {
+            // The user cancels while the fetch is in flight.
+            self.0.cancel();
+            Some(release_json("v2.0.0"))
+        }
+    }
+
+    #[test]
+    fn cancellation_token_stops_pipeline_between_legs() {
+        // Cancel during fetch: no probe, no completion.
+        let updater = updater_at("0.2.1");
+        assert!(updater.check());
+        let token = updater.cancellation_token();
+        let runner = FakeRunner::new(vec![]);
+        let snapshot = run_check_with_token(
+            &updater,
+            &CancellingSource(token.clone()),
+            &runner,
+            Path::new("/opt/homebrew/Cellar/leech-rs/0.2.1/bin/leech-rs"),
+            &token,
+        );
+        assert_eq!(snapshot.status, Status::Cancelled);
+        assert!(runner.calls.borrow().is_empty());
+
+        // Opting out cancels a pending automatic check and makes
+        // its token stale: the pipeline cannot complete afterwards.
+        let updater = updater_at("0.2.1");
+        let automatic = Policy {
+            automatic: true,
+            busy: false,
+        };
+        assert_eq!(updater.poll_at(automatic, 1_000).status, Status::Checking);
+        let token = updater.cancellation_token();
+        assert_eq!(
+            updater.poll_at(Policy::default(), 1_001).status,
+            Status::Cancelled
+        );
+        assert!(token.is_cancelled());
+        let runner = FakeRunner::new(vec![]);
+        let snapshot = run_check_with_token(
+            &updater,
+            &FakeSource(Some(release_json("v2.0.0"))),
+            &runner,
+            Path::new("/usr/local/bin/leech-rs"),
+            &token,
+        );
+        assert_eq!(snapshot.status, Status::Cancelled);
+        assert!(runner.calls.borrow().is_empty());
+
+        // A stale token cannot cancel a newer check.
+        let updater = updater_at("0.2.1");
+        assert!(updater.check());
+        let stale = updater.cancellation_token();
+        assert!(updater.cancel());
+        assert!(updater.check());
+        assert!(!updater.cancel_if_current(&stale));
+        assert_eq!(updater.snapshot().status, Status::Checking);
+    }
+
+    #[test]
+    fn busy_inputs_widen_the_predicate() {
+        assert!(!BusyInputs::default().is_busy());
+        for busy in [
+            BusyInputs {
+                scanning: true,
+                ..BusyInputs::default()
+            },
+            BusyInputs {
+                cleaning: true,
+                ..BusyInputs::default()
+            },
+            BusyInputs {
+                reviewing_worktrees: true,
+                ..BusyInputs::default()
+            },
+            BusyInputs {
+                moving_to_trash: true,
+                ..BusyInputs::default()
+            },
+            BusyInputs {
+                installing_update: true,
+                ..BusyInputs::default()
+            },
+            BusyInputs {
+                checking_update: true,
+                ..BusyInputs::default()
+            },
+            BusyInputs {
+                restart_pending: true,
+                ..BusyInputs::default()
+            },
+            BusyInputs {
+                modal_work: true,
+                ..BusyInputs::default()
+            },
+        ] {
+            assert!(busy.is_busy());
+            assert!(Policy::with_busy_inputs(true, busy).busy);
+        }
+    }
+
+    #[test]
+    fn failure_does_not_inherit_the_daily_throttle() {
+        // Cache: a failed check stamps nothing.
+        let mut cache = UpdateCache {
+            last_check_unix: 1_000,
+            last_seen_version: "0.2.0".to_owned(),
+        };
+        record_check(
+            &mut cache,
+            &UpdateCheck {
+                status: UpdateStatus::Unknown,
+                checked_at_unix: 9_999_999,
+            },
+        );
+        assert_eq!(cache.last_check_unix, 1_000);
+        record_check(
+            &mut cache,
+            &UpdateCheck {
+                status: UpdateStatus::Cancelled,
+                checked_at_unix: 9_999_999,
+            },
+        );
+        assert_eq!(cache.last_check_unix, 1_000);
+
+        // Updater: automatic retry after the short back-off, not
+        // 24 hours, and not immediately.
+        let updater = updater_at("0.2.1");
+        let automatic = Policy {
+            automatic: true,
+            busy: false,
+        };
+        assert_eq!(updater.poll_at(automatic, 1_000).status, Status::Checking);
+        assert!(updater.fail_check_at(CheckFailure::new(ErrorKind::Network), 1_010));
+        assert_eq!(
+            updater.poll_at(automatic, 1_011).status,
+            Status::Failed(ErrorKind::Network)
+        );
+        assert_eq!(
+            updater
+                .poll_at(automatic, 1_010 + FAILURE_RETRY_SECS)
+                .status,
+            Status::Checking
+        );
+    }
+
+    #[test]
+    fn state_paths_require_absolute_home_and_reads_are_capped() {
+        assert_eq!(cache_path_from(None, Some("relative/home")), None);
+        assert_eq!(cache_path_from(None, Some("/")), None);
+        assert_eq!(auto_updates_path_from(None, Some("relative")), None);
+        assert_eq!(windows_cache_path_from(Some("relative"), Some("also")), None);
+        assert_eq!(
+            windows_auto_updates_path_from(Some("AppData"), None),
+            None
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("leech-rs-updates-test-{}-capped", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("update-check.json");
+        save_cache(
+            &path,
+            &UpdateCache {
+                last_check_unix: 42,
+                last_seen_version: "0.2.0".to_owned(),
+            },
+        );
+        assert_eq!(load_cache(&path).last_check_unix, 42);
+        // Atomic save leaves no temp files behind.
+        let names: Vec<String> = fs::read_dir(&dir)
+            .expect("read cache dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["update-check.json"]);
+        // Oversize reads as absent, for cache and preference alike.
+        fs::write(&path, " ".repeat(70_000)).expect("write oversize cache");
+        assert_eq!(load_cache(&path), UpdateCache::default());
+        fs::write(&path, format!("{{\"automatic\":true}}{}", " ".repeat(70_000)))
+            .expect("write oversize pref");
+        assert!(!load_auto_updates(&path));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

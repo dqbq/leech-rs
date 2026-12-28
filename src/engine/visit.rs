@@ -45,7 +45,7 @@ use super::material::{
     BONE_HEX, DEFAULT_TURN, FRESH_HEX, LIFTED_HEX, PILL_ON_HEX, SEARCH_BORDER_HEX, SOLID_HEX,
 };
 use super::render::{Frame, FrameSpec, render_shot};
-use super::scan::{Disk, Node};
+use super::scan::{Disk, Node, summarize_items};
 use super::trash::can_trash;
 use super::treemap::Rect;
 use crate::fonts::{Face, draw as draw_glyphs, fit};
@@ -585,24 +585,28 @@ fn air(height: f64) -> f64 {
     }
 }
 
-/// The node at `path` in the tree, when it is there.
+/// The node at `path` in the tree, when it is there. Iterative:
+/// deep trees must not overflow the caller's stack.
 fn find_node<'a>(node: &'a Node, path: &Path) -> Option<&'a Node> {
-    if node.path == path {
-        return Some(node);
+    let mut stack: Vec<&Node> = vec![node];
+    while let Some(node) = stack.pop() {
+        if node.path == path {
+            return Some(node);
+        }
+        stack.extend(node.children.iter());
     }
-    node.children
-        .iter()
-        .find_map(|child| find_node(child, path))
+    None
 }
 
 fn collect_large_files(node: &Node, out: &mut Vec<(u64, PathBuf)>) {
-    for file in &node.loose {
-        if file.bytes >= 1_000_000 {
-            out.push((file.bytes, file.path.clone()));
+    let mut stack: Vec<&Node> = vec![node];
+    while let Some(node) = stack.pop() {
+        for file in &node.loose {
+            if file.bytes >= 1_000_000 {
+                out.push((file.bytes, file.path.clone()));
+            }
         }
-    }
-    for child in &node.children {
-        collect_large_files(child, out);
+        stack.extend(node.children.iter());
     }
 }
 
@@ -630,16 +634,10 @@ fn view_disk(disk: &Disk, focus: &Node) -> Disk {
         .iter()
         .filter(|item| item.kind == Kind::Tree)
         .count() as u64;
-    view.sums = [super::scan::Sum::default(); 15];
-    view.bloat_bytes = 0;
-    for item in &view.items {
-        if item.kind != Kind::Tree {
-            let sum = &mut view.sums[item.kind.index()];
-            sum.bytes += item.bytes;
-            sum.count += 1;
-            view.bloat_bytes += item.bytes;
-        }
-    }
+    // Same sums as the scan: zero-byte items excluded, worktrees
+    // summed under their kind but never counted as bloat, nested
+    // items counted once in the bloat total.
+    view.bloat_bytes = summarize_items(&view.items, &mut view.sums);
     view
 }
 
@@ -913,7 +911,7 @@ fn review_panel(pixels: &mut [u8], disk: &Disk, state: &VisitState) {
         .iter()
         .filter_map(|path| disk.items.iter().find(|item| &item.path == path))
         .map(|item| item.bytes)
-        .sum();
+        .fold(0u64, u64::saturating_add);
     draw_text(
         pixels,
         1124.0,
@@ -1069,13 +1067,14 @@ mod tests {
             name: name.to_string(),
             path: PathBuf::from(path),
             bytes,
-            files: loose.len() as u64 + children.iter().map(|child| child.files).sum::<u64>(),
+            files: children.iter().map(|child| child.files).fold(loose.len() as u64, u64::saturating_add),
             denied: false,
             incomplete: false,
             modified: NOW,
             newest: NOW,
             category,
             contains_checkout: false,
+            protected: false,
             identity: EntryId {
                 device: 1,
                 ino: 1,
@@ -1117,6 +1116,7 @@ mod tests {
             kind,
             bytes,
             newest: NOW,
+            touched: NOW,
             inspect_only: false,
             configured: false,
             incomplete: false,

@@ -1,0 +1,21 @@
+# Keep SHA-pinned actions and Cargo dependencies current.
+# Dependabot updates the pinned SHAs (and their version comments)
+# in the workflows; review those PRs like any other change, CI
+# is the judge.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      # Exact-pinned (=0.3.0) on purpose: GPUI is pre-1.0 and an
+      # upgrade is a porting task, not a version bump.
+      - dependency-name: gpui
+      - dependency-name: gpui_platform

@@ -5,23 +5,30 @@
 //! Semantics kept from upstream:
 //! - zero-byte items never match;
 //! - size and age are minimums, compared against the indexed tables;
-//! - the query is split into terms and every term must appear in the
+//!   the age is measured from the item's touched time (see
+//!   [`apply_touched`]);
+//! - the query is split on spaces only (Blood `split(" ")`, so a tab
+//!   stays inside its term) and every term must appear in the
 //!   lowercased `"<path> <kind label>"` text, where the path is the
 //!   part below the scan root (upstream `Disk.below`), so searching
-//!   for a component of the root itself matches nothing; inspect-only
-//!   items are the exception and search their full path, as upstream;
+//!   for a component of the root itself matches nothing — for
+//!   inspect-only items too;
 //! - an empty category mask matches every kind;
 //! - category totals ignore the category mask, so the user can add
 //!   another category after selecting the first.
 //!
 //! Worktrees mode (`Filters.trees`) hides every non-`Tree` item and
-//! vice versa, and a worktree nested inside another matched worktree
-//! is covered by it (upstream `Disk.covered`).
+//! vice versa. An item nested inside another matched item is covered
+//! by it (upstream `Disk.covered`) and is not listed or counted
+//! twice; in the category totals the covering is mask-aware, so a
+//! nested item still counts toward its own kind when the covering
+//! item's kind is not selected.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use super::classify::Kind;
-use super::scan::Item;
+use super::scan::{Item, Node};
 
 /// Minimum item size per size-filter step, upstream `MIN_BYTES`.
 pub const MIN_BYTES: [u64; 5] = [0, 10_000_000, 100_000_000, 1_000_000_000, 5_000_000_000];
@@ -36,6 +43,42 @@ pub const AGES_DAYS: [u64; 5] = [0, 30, 90, 180, 365];
 pub const AGE_LABELS: [&str; 5] = ["Any", "1 mo", "3 mo", "6 mo", "1 yr"];
 
 const SECONDS_PER_DAY: u64 = 86_400;
+
+/// Stamp each in-project item's touched time into `newest`: the
+/// later of the item's own newest change and its parent (project)
+/// folder's newest change, upstream's item age ("touched = project
+/// or own newest"). A `node_modules` untouched for a year inside a
+/// project edited yesterday is not a year old. Kinds that do not
+/// live in a project keep their own newest, as do items whose parent
+/// is not in `tree`.
+///
+/// The scan builds items from nodes without the parent at hand, so
+/// this runs over the finished tree: callers apply it once after a
+/// scan (and after each progress snapshot they display), before the
+/// age filter, the oldest-first sort, or the inspector read
+/// `newest`. It only ever raises `newest`, so re-applying is safe.
+pub fn apply_touched(items: &mut [Item], tree: &Node) {
+    fn collect(node: &Node, newest_by_path: &mut HashMap<PathBuf, u64>) {
+        newest_by_path.insert(node.path.clone(), node.newest);
+        for child in &node.children {
+            collect(child, newest_by_path);
+        }
+    }
+    let mut newest_by_path = HashMap::new();
+    collect(tree, &mut newest_by_path);
+    for item in items {
+        if !item.kind.in_project() {
+            continue;
+        }
+        if let Some(parent_newest) = item
+            .path
+            .parent()
+            .and_then(|parent| newest_by_path.get(parent))
+        {
+            item.newest = item.newest.max(*parent_newest);
+        }
+    }
+}
 
 /// The user's current filter state. Indexes address [`MIN_BYTES`] and
 /// [`AGES_DAYS`]; out-of-range indexes behave as step 0 ("Any").
@@ -112,27 +155,39 @@ impl Filter {
             return true;
         }
         // Upstream searches the path below the scan root, so the
-        // root's own components never match; an inspect-only item
-        // (a managed tree, possibly outside the root's naming) keeps
-        // its full path. An item not under the root at all also
-        // falls back to the full path rather than matching nothing.
-        // `Disk.below` keeps the leading slash (`/dev/app/...`), so
-        // the stripped path gets it back: searching `/dev` matches,
-        // searching `/home` (a root component) does not.
-        let shown = if item.inspect_only {
-            item.path.display().to_string()
-        } else {
-            match item.path.strip_prefix(root) {
-                Ok(below) => format!("/{}", below.display()),
-                Err(_) => item.path.display().to_string(),
-            }
+        // root's own components never match — inspect-only items
+        // included. `Disk.below` keeps the leading slash
+        // (`/dev/app/...`), so the stripped path gets it back:
+        // searching `/dev` matches, searching `/home` (a root
+        // component) does not. An item not under the root at all
+        // searches by its own name below a slash rather than leaking
+        // its full path into the haystack.
+        let shown = match item.path.strip_prefix(root) {
+            Ok(below) => format!("/{}", below.display()),
+            Err(_) => format!(
+                "/{}",
+                item.path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| item.name.clone())
+            ),
         };
         let haystack = format!("{} {}", shown, item.kind.label()).to_lowercase();
-        query.split_whitespace().all(|term| haystack.contains(term))
+        // Blood splits the query on spaces only; a tab or newline
+        // stays inside its term and simply matches nothing. Empty
+        // terms from repeated spaces match everything, as upstream.
+        query
+            .split(' ')
+            .filter(|term| !term.is_empty())
+            .all(|term| haystack.contains(term))
     }
 
     /// The items passing the filter under `scope`, in input order
-    /// (upstream keeps the size order `Disk.sort` established).
+    /// (upstream keeps the size order `Disk.sort` established). An
+    /// item nested inside another matched item is covered by it
+    /// (upstream `Disk.covered`) and not listed twice, whatever the
+    /// kinds: the covering item already accounts for its bytes, and
+    /// listing both would let a selection move or count them twice.
     pub fn matched_items<'a>(
         &self,
         items: &'a [Item],
@@ -144,26 +199,43 @@ impl Filter {
             .iter()
             .filter(|item| self.item_matches(item, scope, root, now))
             .collect();
-        if !self.trees {
-            return matched;
-        }
-        // The size order puts a containing worktree ahead of its
-        // children; covered worktrees are not listed twice.
-        let mut kept: Vec<&Item> = Vec::new();
-        for item in matched {
-            if !kept
-                .iter()
-                .any(|parent| item.path.starts_with(&parent.path))
-            {
-                kept.push(item);
+        // Judge covering shallowest-first so an ancestor wins even
+        // when the size order puts an equal-sized descendant first;
+        // the result keeps input order. A duplicate path is covered
+        // by its first copy.
+        let mut by_depth: Vec<usize> = (0..matched.len()).collect();
+        by_depth.sort_by_key(|&index| matched[index].path.components().count());
+        let mut kept_paths: Vec<&Path> = Vec::new();
+        let mut covered = vec![false; matched.len()];
+        for index in by_depth {
+            let item = matched[index];
+            if kept_paths.iter().any(|parent| item.path.starts_with(parent)) {
+                covered[index] = true;
+            } else {
+                kept_paths.push(&item.path);
             }
         }
-        kept
+        matched
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| !covered[*index])
+            .map(|(_, item)| item)
+            .collect()
     }
 
     /// Bytes and count per kind index under `scope`, respecting query,
     /// size and age but ignoring the category mask (upstream
     /// `Disk.measure` fills `sums` before applying the mask).
+    ///
+    /// Covering is mask-aware: an item nested inside a counted item
+    /// is skipped when the covering item's kind is selected by the
+    /// mask (or the mask is empty, selecting everything), because
+    /// then its bytes are already inside a total the user is looking
+    /// at, and always when both share a kind, whose total must never
+    /// double-count. When the covering kind is not selected and the
+    /// kinds differ, the nested item still counts toward its own
+    /// kind, so selecting that kind later shows the bytes it would
+    /// actually list.
     pub fn category_sums(
         &self,
         items: &[Item],
@@ -172,30 +244,36 @@ impl Filter {
         now: u64,
     ) -> [(u64, u64); 15] {
         let mut sums = [(0u64, 0u64); 15];
-        let mut counted_trees: Vec<&Path> = Vec::new();
-        for item in items {
-            if self.trees
-                && item.kind == Kind::Tree
-                && counted_trees
-                    .iter()
-                    .any(|parent| item.path.starts_with(parent))
-            {
+        // Counted ancestors, shallowest first, with their kinds.
+        let mut counted: Vec<(&Path, Kind)> = Vec::new();
+        let mut by_depth: Vec<&Item> = items.iter().collect();
+        by_depth.sort_by_key(|item| item.path.components().count());
+        for item in by_depth {
+            if !self.matches(item, scope, root, now, true) {
                 continue;
             }
-            if self.matches(item, scope, root, now, true) {
-                if item.kind == Kind::Tree {
-                    counted_trees.push(&item.path);
-                }
-                let sum = &mut sums[item.kind.index()];
-                sum.0 += item.bytes;
-                sum.1 += 1;
+            let covered = counted.iter().any(|(parent, parent_kind)| {
+                item.path.starts_with(parent)
+                    && (self.categories == 0
+                        || *parent_kind == item.kind
+                        || self.kind_selected(*parent_kind))
+            });
+            if covered {
+                continue;
             }
+            counted.push((&item.path, item.kind));
+            let sum = &mut sums[item.kind.index()];
+            sum.0 += item.bytes;
+            sum.1 += 1;
         }
         sums
     }
 
     /// Total bytes of matched items at or under `under`, for weighting
-    /// tiles when only matches are shown.
+    /// tiles when only matches are shown. Nested matched items count
+    /// once, under their topmost matched ancestor at or under
+    /// `under`, so a cache and a folder inside it never double the
+    /// tile's weight.
     pub fn matched_bytes_under(
         &self,
         items: &[Item],
@@ -204,11 +282,25 @@ impl Filter {
         under: &Path,
         now: u64,
     ) -> u64 {
-        self.matched_items(items, scope, root, now)
-            .iter()
+        let mut matched: Vec<&Item> = self
+            .matched_items(items, scope, root, now)
+            .into_iter()
             .filter(|item| item.path.starts_with(under))
-            .map(|item| item.bytes)
-            .sum()
+            .collect();
+        // `matched_items` already drops covered items; dedup again
+        // here so the total is correct even if that ever changes,
+        // judging containment shallowest-first.
+        matched.sort_by_key(|item| item.path.components().count());
+        let mut counted: Vec<&Path> = Vec::new();
+        let mut total: u64 = 0;
+        for item in matched {
+            if counted.iter().any(|parent| item.path.starts_with(parent)) {
+                continue;
+            }
+            counted.push(&item.path);
+            total += item.bytes;
+        }
+        total
     }
 }
 
@@ -231,6 +323,7 @@ mod tests {
             kind,
             bytes,
             newest: NOW - age_days * SECONDS_PER_DAY,
+            touched: NOW - age_days * SECONDS_PER_DAY,
             inspect_only: false,
             configured: false,
             incomplete: false,
@@ -281,10 +374,13 @@ mod tests {
         // The leading slash of `Disk.below` is searchable.
         f.query = "/dev app".to_string();
         assert!(f.item_matches(&it, &dev, &scope(), NOW));
-        // Inspect-only items search the full path, as upstream.
+        // Inspect-only items search below the root too: the root's
+        // own components match nothing for them either.
         let mut managed = it.clone();
         managed.inspect_only = true;
         f.query = "home".to_string();
+        assert!(!f.item_matches(&managed, &dev, &scope(), NOW));
+        f.query = "dev app".to_string();
         assert!(f.item_matches(&managed, &dev, &scope(), NOW));
     }
 
@@ -441,5 +537,154 @@ mod tests {
         assert_eq!(f, Filter::default());
         f.size_idx = 2;
         assert!(f.active());
+    }
+
+    fn node(path: &str, newest: u64, children: Vec<Node>) -> Node {
+        let path = PathBuf::from(path);
+        Node {
+            name: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            path,
+            bytes: 0,
+            files: 0,
+            denied: false,
+            incomplete: false,
+            protected: false,
+            modified: newest,
+            newest,
+            category: None,
+            contains_checkout: false,
+            identity: Default::default(),
+            marks: 0,
+            is_project: true,
+            cache_tag: false,
+            linked: false,
+            gitdir: None,
+            inspect_only: false,
+            managed_data: false,
+            contains_managed: false,
+            configured: false,
+            children,
+            loose: Vec::new(),
+        }
+    }
+
+    /// B12: an in-project item's touched time is the later of its
+    /// own newest and its project folder's newest, so the age filter
+    /// sees the project as recently used; other kinds keep their own.
+    #[test]
+    fn apply_touched_uses_parent_newest_for_in_project_items() {
+        let recent = NOW - SECONDS_PER_DAY;
+        let old = NOW - 400 * SECONDS_PER_DAY;
+        // Project edited yesterday, its node_modules a year old; a
+        // cache with the same ages is not in a project.
+        let tree = node(
+            "/home/u",
+            recent,
+            vec![
+                node(
+                    "/home/u/app",
+                    recent,
+                    vec![node("/home/u/app/node_modules", old, Vec::new())],
+                ),
+                node(
+                    "/home/u/.cache",
+                    recent,
+                    vec![node("/home/u/.cache/tool", old, Vec::new())],
+                ),
+            ],
+        );
+        let mut items = vec![
+            item("/home/u/app/node_modules", Kind::Node, 5_000_000, 400),
+            item("/home/u/.cache/tool", Kind::Caches, 5_000_000, 400),
+            item("/home/u/elsewhere/target", Kind::Rust, 5_000_000, 400),
+        ];
+        apply_touched(&mut items, &tree);
+        assert_eq!(items[0].newest, recent, "in-project: parent wins");
+        assert_eq!(items[1].newest, old, "not in-project: own newest");
+        assert_eq!(items[2].newest, old, "parent not in tree: unchanged");
+        // The age filter now treats the node_modules as fresh.
+        let f = Filter {
+            age_idx: 1, // 30 days
+            ..Filter::default()
+        };
+        assert!(!f.item_matches(&items[0], &scope(), &scope(), NOW));
+        assert!(f.item_matches(&items[1], &scope(), &scope(), NOW));
+        // Re-applying never lowers the touched time.
+        apply_touched(&mut items, &tree);
+        assert_eq!(items[0].newest, recent);
+    }
+
+    /// B15: nested matched items count once in matched_bytes_under,
+    /// under their topmost matched ancestor.
+    #[test]
+    fn matched_bytes_under_dedups_nested_items() {
+        let items = vec![
+            item("/home/u/app/node_modules", Kind::Node, 5_000_000, 0),
+            item(
+                "/home/u/app/node_modules/pkg/node_modules",
+                Kind::Node,
+                2_000_000,
+                0,
+            ),
+            item("/home/u/proj/target", Kind::Rust, 7_000_000, 0),
+        ];
+        let f = Filter::default();
+        assert_eq!(
+            f.matched_bytes_under(&items, &scope(), &scope(), &scope(), NOW),
+            12_000_000,
+            "the nested 2 MB is already inside the outer 5 MB"
+        );
+        // The matched list itself also hides the covered item.
+        let matched = f.matched_items(&items, &scope(), &scope(), NOW);
+        assert_eq!(matched.len(), 2);
+        // Equal-sized descendant listed first is still covered.
+        let mut reordered = items.clone();
+        reordered[0].bytes = 2_000_000;
+        reordered.swap(0, 1);
+        assert_eq!(
+            f.matched_bytes_under(&reordered, &scope(), &scope(), &scope(), NOW),
+            9_000_000
+        );
+    }
+
+    /// B16: the query splits on spaces only, and category sums cover
+    /// a nested item only when the covering kind is selected.
+    #[test]
+    fn query_splits_on_space_only_and_sums_cover_mask_aware() {
+        let it = item("/home/u/app/node_modules", Kind::Node, 5_000_000, 0);
+        let mut f = Filter {
+            query: "app\tnode".to_string(),
+            ..Filter::default()
+        };
+        // A tab is not a term separator in Blood: the whole
+        // "app\tnode" term appears nowhere in the haystack.
+        assert!(!f.item_matches(&it, &scope(), &scope(), NOW));
+        f.query = "app node".to_string();
+        assert!(f.item_matches(&it, &scope(), &scope(), NOW));
+
+        // A Rust target nested inside a Node cache.
+        let items = vec![
+            item("/home/u/app/node_modules", Kind::Node, 5_000_000, 0),
+            item("/home/u/app/node_modules/tool/target", Kind::Rust, 2_000_000, 0),
+        ];
+        // Empty mask: everything selected, nested item covered.
+        let sums = Filter::default().category_sums(&items, &scope(), &scope(), NOW);
+        assert_eq!(sums[Kind::Node.index()], (5_000_000, 1));
+        assert_eq!(sums[Kind::Rust.index()], (0, 0));
+        // Covering kind selected: still covered.
+        let mut f = Filter::default();
+        f.toggle_kind(Kind::Node);
+        let sums = f.category_sums(&items, &scope(), &scope(), NOW);
+        assert_eq!(sums[Kind::Rust.index()], (0, 0));
+        // Only the nested kind selected: it counts toward its kind,
+        // and the covering total is still reported for the mask UI.
+        let mut f = Filter::default();
+        f.toggle_kind(Kind::Rust);
+        let sums = f.category_sums(&items, &scope(), &scope(), NOW);
+        assert_eq!(sums[Kind::Node.index()], (5_000_000, 1));
+        assert_eq!(sums[Kind::Rust.index()], (2_000_000, 1));
     }
 }

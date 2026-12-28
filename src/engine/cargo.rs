@@ -27,48 +27,23 @@ pub const MAX_CONFIG_BYTES: u64 = 16_384;
 /// for the project at `project`, or `None` when the document does not
 /// declare a recognizable one.
 ///
-/// Upstream `declared_target` rules: no `include`, `build.target-dir`
-/// must be a single path component or `../<component>`, the leaf must
-/// not be empty, `.`, `..`, or contain `:` or `{` (no drive letters,
-/// no template variables), and the resulting target must itself be a
-/// Windows project root (`windows_project_root`), so `../AppData` or a
-/// hidden leaf never promotes. The TOML reading is deliberately
-/// minimal — section headers, dotted keys and quoted strings — because
-/// anything it cannot read simply yields `None`, never a wrong path.
+/// Upstream `declared_target` parses real TOML (`toml.parse_bytes_with`
+/// V1_0), rejects any top-level `include`, and reads
+/// `build.target-dir` as a string. The parser below is a strict
+/// subset with the same verdicts for config-shaped documents:
+/// section tracking (quoted/dotted headers included), dotted keys
+/// only at the top level for `build.target-dir`, `include` detected
+/// bare, quoted or dotted, duplicate sections/keys and dotted-table
+/// redefinition rejected, trailing junk after a value or header
+/// rejected, and string escapes validated. Anything it cannot read
+/// yields `None`, never a wrong path. The declared path must be a
+/// single component or `../<component>`, the leaf must not be empty,
+/// `.`, `..`, or contain `:` or `{`, and the target must itself be
+/// a Windows project root (`windows_project_root`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn declared_target(project: &Path, bytes: &[u8]) -> Option<PathBuf> {
     let text = std::str::from_utf8(bytes).ok()?;
-    let mut in_build = false;
-    let mut raw: Option<String> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(section) = line.strip_prefix('[') {
-            let section = section.split(']').next()?.trim();
-            if section == "include" || section.starts_with("include.") {
-                return None;
-            }
-            in_build = section == "build";
-            continue;
-        }
-        let (key, value) = line.split_once('=')?;
-        let key = key.trim();
-        if key == "include" && !in_build {
-            return None;
-        }
-        let wanted = (in_build && key == "target-dir") || key == "build.target-dir";
-        if wanted {
-            // A duplicate key is a TOML error upstream; never let the
-            // second declaration silently win.
-            if raw.is_some() {
-                return None;
-            }
-            raw = Some(parse_toml_string(value.trim())?);
-        }
-    }
-    let raw = raw?;
+    let raw = TomlParser::new(text).declared_target_dir()?;
     let normalized = raw.replace('\\', "/");
     let parts: Vec<&str> = normalized.split('/').collect();
     let (base, leaf) = match parts.as_slice() {
@@ -87,40 +62,515 @@ pub fn declared_target(project: &Path, bytes: &[u8]) -> Option<PathBuf> {
     }
 }
 
-/// A TOML basic (`"…"`) or literal (`'…'`) string, with trailing
-/// comment allowed. Anything else (array, number, table) is `None`.
-fn parse_toml_string(value: &str) -> Option<String> {
-    let mut chars = value.chars();
-    match chars.next()? {
-        '\'' => {
-            let rest = chars.as_str();
-            let end = rest.find('\'')?;
-            Some(rest[..end].to_string())
+enum TomlValue {
+    Str(String),
+    Table(Vec<(Vec<String>, TomlValue)>),
+    Other,
+}
+
+/// Strict TOML reader for the one value `declared_target` needs.
+/// See its docs for the rules; every doubt is `None`.
+struct TomlParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl TomlParser {
+    fn new(text: &str) -> Self {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        TomlParser {
+            chars: text.chars().collect(),
+            pos: 0,
         }
-        '"' => {
-            let mut out = String::new();
-            let mut escaped = false;
-            for c in chars {
-                if escaped {
-                    match c {
-                        'n' => out.push('\n'),
-                        't' => out.push('\t'),
-                        '"' => out.push('"'),
-                        '\\' => out.push('\\'),
-                        _ => return None,
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+
+    fn eat(&mut self, want: char) -> bool {
+        if self.peek() == Some(want) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn starts_with(&self, text: &str) -> bool {
+        text.chars()
+            .enumerate()
+            .all(|(i, c)| self.chars.get(self.pos + i) == Some(&c))
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\t')) {
+            self.pos += 1;
+        }
+    }
+
+    /// Whitespace, newlines and comments (inside arrays).
+    fn skip_trivia(&mut self) {
+        loop {
+            match self.peek() {
+                Some(' ' | '\t' | '\n' | '\r') => self.pos += 1,
+                Some('#') => {
+                    while let Some(c) = self.peek() {
+                        if c == '\n' {
+                            break;
+                        }
+                        self.pos += 1;
                     }
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == '"' {
-                    return Some(out);
-                } else {
-                    out.push(c);
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// End of a statement: optional comment, then newline or EOF.
+    /// Anything else is trailing junk.
+    fn end_of_statement(&mut self) -> Option<()> {
+        self.skip_ws();
+        if self.eat('#') {
+            while let Some(c) = self.peek() {
+                if c == '\n' {
+                    break;
+                }
+                if c.is_control() && c != '\t' {
+                    return None;
+                }
+                self.pos += 1;
+            }
+        }
+        match self.peek() {
+            None => Some(()),
+            Some('\n') => {
+                self.pos += 1;
+                Some(())
+            }
+            Some('\r') => {
+                self.pos += 1;
+                self.eat('\n');
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    fn declared_target_dir(mut self) -> Option<String> {
+        use std::collections::HashSet;
+        let mut section: Vec<String> = Vec::new();
+        let mut section_array_instance: Option<usize> = None;
+        let mut array_instances = 0usize;
+        let mut defined_tables: HashSet<Vec<String>> = HashSet::new();
+        let mut array_tables: HashSet<Vec<String>> = HashSet::new();
+        let mut dotted_tables: HashSet<Vec<String>> = HashSet::new();
+        let mut value_keys: HashSet<Vec<String>> = HashSet::new();
+        let mut target: Option<String> = None;
+
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                None => break,
+                Some('\n' | '\r') => {
+                    self.pos += 1;
+                    continue;
+                }
+                Some('#') => {
+                    self.end_of_statement()?;
+                    continue;
+                }
+                Some('[') => {
+                    self.pos += 1;
+                    let is_array = self.eat('[');
+                    self.skip_ws();
+                    let header = self.key_path()?;
+                    self.skip_ws();
+                    if !self.eat(']') || (is_array && !self.eat(']')) {
+                        return None;
+                    }
+                    self.end_of_statement()?;
+                    if header.first().map(String::as_str) == Some("include") {
+                        return None;
+                    }
+                    // A header may not redefine a table, an array of
+                    // tables, a dotted-key table, or a value; nor
+                    // sit below a value. Sub-tables of dotted tables
+                    // are the one allowed extension.
+                    if defined_tables.contains(&header)
+                        || array_tables.contains(&header)
+                        || dotted_tables.contains(&header)
+                        || value_keys.contains(&header)
+                        || (1..header.len()).any(|i| value_keys.contains(&header[..i]))
+                    {
+                        return None;
+                    }
+                    if is_array {
+                        if header == ["build"] {
+                            return None; // build is an array, not a table
+                        }
+                        array_tables.insert(header.clone());
+                        array_instances += 1;
+                        section_array_instance = Some(array_instances);
+                    } else {
+                        defined_tables.insert(header.clone());
+                        section_array_instance = None;
+                    }
+                    section = header;
+                }
+                Some(_) => {
+                    let key = self.key_path()?;
+                    self.skip_ws();
+                    if !self.eat('=') {
+                        return None;
+                    }
+                    self.skip_ws();
+                    let value = self.value(0)?;
+                    self.end_of_statement()?;
+
+                    if section.is_empty() && key.first().map(String::as_str) == Some("include") {
+                        return None;
+                    }
+                    // Full key path, scoped to the array element when
+                    // inside `[[…]]` so sibling elements may repeat
+                    // keys but one element may not.
+                    let mut full: Vec<String> = Vec::new();
+                    if let Some(instance) = section_array_instance {
+                        full.push(format!("\u{0}array{instance}"));
+                    }
+                    full.extend(section.iter().cloned());
+                    let section_len = full.len();
+                    full.extend(key.iter().cloned());
+                    if value_keys.contains(&full)
+                        || (1..full.len()).any(|i| value_keys.contains(&full[..i]))
+                        || value_keys
+                            .iter()
+                            .any(|seen| seen.len() > full.len() && seen[..full.len()] == full[..])
+                    {
+                        return None;
+                    }
+                    // Dotted intermediates define their tables once:
+                    // a later statement may not extend them, and
+                    // they may not shadow a `[table]` header.
+                    for i in (section_len + 1)..full.len() {
+                        let intermediate = &full[..i];
+                        if dotted_tables.contains(intermediate)
+                            || defined_tables.contains(intermediate)
+                            || array_tables.contains(intermediate)
+                        {
+                            return None;
+                        }
+                    }
+                    for i in (section_len + 1)..full.len() {
+                        dotted_tables.insert(full[..i].to_vec());
+                    }
+                    value_keys.insert(full);
+
+                    let in_build = section == ["build"] && section_array_instance.is_none();
+                    if (section.is_empty() && key == ["build", "target-dir"])
+                        || (in_build && key == ["target-dir"])
+                    {
+                        match value {
+                            TomlValue::Str(text) => target = Some(text),
+                            _ => return None,
+                        }
+                    } else if section.is_empty() && key == ["build"] {
+                        match value {
+                            TomlValue::Table(entries) => {
+                                for (entry_key, entry_value) in entries {
+                                    if entry_key == ["target-dir"] {
+                                        match entry_value {
+                                            TomlValue::Str(text) => target = Some(text),
+                                            _ => return None,
+                                        }
+                                    }
+                                }
+                            }
+                            _ => return None, // build is not a table
+                        }
+                    }
                 }
             }
-            None
         }
-        _ => None,
+        target
+    }
+
+    /// A dotted key: bare or quoted segments separated by `.`.
+    fn key_path(&mut self) -> Option<Vec<String>> {
+        let mut segments = Vec::new();
+        loop {
+            self.skip_ws();
+            segments.push(self.key_segment()?);
+            self.skip_ws();
+            if !self.eat('.') {
+                return Some(segments);
+            }
+        }
+    }
+
+    fn key_segment(&mut self) -> Option<String> {
+        match self.peek()? {
+            '"' => self.basic_string(),
+            '\'' => self.literal_string(),
+            _ => {
+                let start = self.pos;
+                while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    self.pos += 1;
+                }
+                if self.pos == start {
+                    None
+                } else {
+                    Some(self.chars[start..self.pos].iter().collect())
+                }
+            }
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Option<TomlValue> {
+        if depth > 32 {
+            return None;
+        }
+        match self.peek()? {
+            '"' => {
+                if self.starts_with("\"\"\"") {
+                    self.multiline_basic_string().map(TomlValue::Str)
+                } else {
+                    self.basic_string().map(TomlValue::Str)
+                }
+            }
+            '\'' => {
+                if self.starts_with("'''") {
+                    self.multiline_literal_string().map(TomlValue::Str)
+                } else {
+                    self.literal_string().map(TomlValue::Str)
+                }
+            }
+            '[' => {
+                self.pos += 1;
+                loop {
+                    self.skip_trivia();
+                    if self.eat(']') {
+                        return Some(TomlValue::Other);
+                    }
+                    self.value(depth + 1)?;
+                    self.skip_trivia();
+                    if self.eat(',') {
+                        continue;
+                    }
+                    if self.eat(']') {
+                        return Some(TomlValue::Other);
+                    }
+                    return None;
+                }
+            }
+            '{' => {
+                self.pos += 1;
+                let mut entries: Vec<(Vec<String>, TomlValue)> = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.eat('}') {
+                        return Some(TomlValue::Table(entries));
+                    }
+                    let key = self.key_path()?;
+                    self.skip_ws();
+                    if !self.eat('=') {
+                        return None;
+                    }
+                    self.skip_ws();
+                    let entry_value = self.value(depth + 1)?;
+                    // Duplicate or prefix-conflicting keys inside one
+                    // inline table are a TOML error.
+                    if entries.iter().any(|(seen, _)| {
+                        seen == &key
+                            || (seen.len() < key.len() && key[..seen.len()] == seen[..])
+                            || (key.len() < seen.len() && seen[..key.len()] == key[..])
+                    }) {
+                        return None;
+                    }
+                    entries.push((key, entry_value));
+                    self.skip_ws();
+                    if self.eat(',') {
+                        continue;
+                    }
+                    if self.eat('}') {
+                        return Some(TomlValue::Table(entries));
+                    }
+                    return None;
+                }
+            }
+            _ => self.bare_value(),
+        }
+    }
+
+    /// A number, boolean or datetime token, validated loosely by
+    /// charset: junk characters or a second token after it are
+    /// rejected by the caller, never silently accepted.
+    fn bare_value(&mut self) -> Option<TomlValue> {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c.is_whitespace() || matches!(c, ',' | ']' | '}' | '#') {
+                break;
+            }
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return None;
+        }
+        let token: String = self.chars[start..self.pos].iter().collect();
+        if matches!(token.as_str(), "true" | "false" | "inf" | "nan") {
+            return Some(TomlValue::Other);
+        }
+        let valid = token.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-' | '.' | ':')
+        }) && token
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || matches!(c, '+' | '-'))
+            && !token.contains("..");
+        if !valid {
+            return None;
+        }
+        // A datetime may carry a space between date and time.
+        let is_date = token.len() == 10
+            && token.as_bytes().get(4) == Some(&b'-')
+            && token.as_bytes().get(7) == Some(&b'-');
+        if is_date && self.peek() == Some(' ') {
+            let save = self.pos;
+            self.skip_ws();
+            let time_start = self.pos;
+            while matches!(self.peek(), Some(c) if c.is_ascii_digit() || matches!(c, ':' | '.' | '+' | '-' | 'Z' | 'z'))
+            {
+                self.pos += 1;
+            }
+            let time: String = self.chars[time_start..self.pos].iter().collect();
+            if !time.contains(':') {
+                self.pos = save;
+            }
+        }
+        Some(TomlValue::Other)
+    }
+
+    fn escape(&mut self) -> Option<char> {
+        // The backslash is already consumed.
+        match self.bump()? {
+            'b' => Some('\u{8}'),
+            't' => Some('\t'),
+            'n' => Some('\n'),
+            'f' => Some('\u{c}'),
+            'r' => Some('\r'),
+            '"' => Some('"'),
+            '\\' => Some('\\'),
+            'u' => self.unicode_escape(4),
+            'U' => self.unicode_escape(8),
+            _ => None,
+        }
+    }
+
+    fn unicode_escape(&mut self, digits: usize) -> Option<char> {
+        let mut value: u32 = 0;
+        for _ in 0..digits {
+            value = value.checked_mul(16)?.checked_add(self.bump()?.to_digit(16)?)?;
+        }
+        char::from_u32(value)
+    }
+
+    fn basic_string(&mut self) -> Option<String> {
+        if !self.eat('"') {
+            return None;
+        }
+        let mut out = String::new();
+        loop {
+            match self.bump()? {
+                '"' => return Some(out),
+                '\\' => out.push(self.escape()?),
+                c if c.is_control() && c != '\t' => return None,
+                c => out.push(c),
+            }
+        }
+    }
+
+    fn literal_string(&mut self) -> Option<String> {
+        if !self.eat('\'') {
+            return None;
+        }
+        let mut out = String::new();
+        loop {
+            match self.bump()? {
+                '\'' => return Some(out),
+                c if c.is_control() && c != '\t' => return None,
+                c => out.push(c),
+            }
+        }
+    }
+
+    fn multiline_basic_string(&mut self) -> Option<String> {
+        self.pos += 3; // opening """
+        let _ = self.eat('\n') || (self.eat('\r') && self.eat('\n'));
+        let mut out = String::new();
+        loop {
+            if self.starts_with("\"\"\"") {
+                self.pos += 3;
+                // One or two quotes may sit against the delimiter.
+                let mut extra = 0;
+                while extra < 2 && self.eat('"') {
+                    extra += 1;
+                }
+                for _ in 0..extra {
+                    out.push('"');
+                }
+                return Some(out);
+            }
+            match self.bump()? {
+                '\\' => {
+                    // A line-ending backslash trims the newline and
+                    // the next line's leading whitespace.
+                    let save = self.pos;
+                    let mut probe = self.pos;
+                    while matches!(self.chars.get(probe), Some(' ' | '\t')) {
+                        probe += 1;
+                    }
+                    if matches!(self.chars.get(probe), Some('\n' | '\r')) {
+                        self.pos = probe;
+                        self.skip_trivia();
+                    } else {
+                        self.pos = save;
+                        out.push(self.escape()?);
+                    }
+                }
+                c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => return None,
+                c => out.push(c),
+            }
+        }
+    }
+
+    fn multiline_literal_string(&mut self) -> Option<String> {
+        self.pos += 3; // opening '''
+        let _ = self.eat('\n') || (self.eat('\r') && self.eat('\n'));
+        let mut out = String::new();
+        loop {
+            if self.starts_with("'''") {
+                self.pos += 3;
+                let mut extra = 0;
+                while extra < 2 && self.eat('\'') {
+                    extra += 1;
+                }
+                for _ in 0..extra {
+                    out.push('\'');
+                }
+                return Some(out);
+            }
+            match self.bump()? {
+                c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => return None,
+                c => out.push(c),
+            }
+        }
     }
 }
 
@@ -612,6 +1062,81 @@ mod tests {
             let doc = format!("build.target-dir = '{path}'");
             assert_eq!(declared_target(&win, doc.as_bytes()), None, "{path}");
         }
+    }
+
+    #[test]
+    fn declared_target_toml_is_strict() {
+        let out = Some(PathBuf::from("/work/demo/out"));
+        // Section tracking: target-dir elsewhere is not build's, and
+        // a dotted key is only build's at the top level.
+        for doc in [
+            &b"[other]\ntarget-dir = 'out'"[..],
+            b"[other]\nbuild.target-dir = 'out'",
+            b"[build.other]\ntarget-dir = 'out'",
+            b"target-dir = 'out'",
+            // Duplicate section, duplicate key, dotted redefinition.
+            b"[build]\ntarget-dir = 'a'\n[build]\njobs = 1",
+            b"build.target-dir = 'a'\nbuild.target-dir = 'b'",
+            b"build.target-dir = 'out'\n[build]\njobs = 1",
+            b"[build]\ntarget-dir = 'a'\n[build.target-dir]\nx = 1",
+            b"build = { target-dir = 'a', target-dir = 'b' }",
+            // Trailing junk after values and headers.
+            b"[build]\ntarget-dir = 'out' junk",
+            b"[build] junk\ntarget-dir = 'out'",
+            b"build.target-dir = 'out' 'extra'",
+            b"[build]\ntarget-dir = out",
+            b"[build]\ntarget-dir = 'out'\njobs = 4 5",
+            // Include, bare, quoted and dotted, anywhere top-level.
+            b"\"include\" = 'x.toml'\n[build]\ntarget-dir = 'out'",
+            b"include.path = 'x.toml'\nbuild.target-dir = 'out'",
+            b"[\"include\"]\npath = 'x.toml'\n[build]\ntarget-dir = 'out'",
+            b"[[include]]\npath = 'x.toml'\n[build]\ntarget-dir = 'out'",
+            // Bad escapes and unterminated strings.
+            b"[build]\ntarget-dir = \"ou\\qt\"",
+            b"[build]\ntarget-dir = \"out",
+            b"[build]\ntarget-dir = \"\\uD800\"",
+            b"[build]\ntarget-dir = \"\\u{}\"",
+            // build is not a table.
+            b"build = 4",
+            b"[[build]]\ntarget-dir = 'out'",
+            b"[build]\ntarget-dir = ['out']",
+        ] {
+            assert_eq!(
+                declared_target(&project(), doc),
+                None,
+                "{}",
+                String::from_utf8_lossy(doc)
+            );
+        }
+        // Quoted and dotted forms that are build's target-dir.
+        for doc in [
+            &b"\"build\".\"target-dir\" = 'out'"[..],
+            b"['build']\ntarget-dir = 'out'",
+            b"[ build ]\n\"target-dir\" = 'out'",
+            b"build = { target-dir = 'out' }",
+            b"build = { 'target-dir' = \"out\" }",
+            b"[build]\ntarget-dir = \"out\" # comment",
+            b"[other]\ninclude = 'not-top-level'\n[build]\ntarget-dir = 'out'",
+            b"jobs = [1, 2, { nested = 'x]y' }]\n[build]\ntarget-dir = 'out'",
+            b"when = 1979-05-27 07:32:00\n[build]\ntarget-dir = 'out'",
+            b"note = '''\n[build]\ntarget-dir = 'fake'\n'''\n[build]\ntarget-dir = 'out'",
+        ] {
+            assert_eq!(
+                declared_target(&project(), doc),
+                out,
+                "{}",
+                String::from_utf8_lossy(doc)
+            );
+        }
+        // Escapes decode before the leaf rules judge the path.
+        assert_eq!(
+            declared_target(&project(), b"[build]\ntarget-dir = \"build\\u002dout\""),
+            Some(PathBuf::from("/work/demo/build-out"))
+        );
+        assert_eq!(
+            declared_target(&project(), b"[build]\ntarget-dir = \"..\\u002fshared\""),
+            Some(PathBuf::from("/work/shared"))
+        );
     }
 
     #[test]

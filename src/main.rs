@@ -38,10 +38,7 @@ mod ui;
 mod volumes;
 
 use std::io::Write;
-#[cfg(any(windows, test))]
-use std::path::Component;
-#[cfg(any(windows, target_os = "macos", test))]
-use std::path::Path;
+use std::path::{Component, Path};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
@@ -56,6 +53,163 @@ use engine::render::{
 use engine::scan::{Disk, ProgressFn, kinds_in_order, scan, scan_with};
 use engine::visit::{VisitPainter, VisitScript, VisitState, parse_visit_script, visit_cell_count};
 
+/// Write one line to stderr, ignoring failure: a closed stderr
+/// (broken pipe) must never panic the process the way `eprintln!`
+/// does.
+fn err_line(message: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
+
+/// Write text to stdout; `false` when it could not be written
+/// (broken pipe included), so callers whose output *is* the
+/// product can exit non-zero instead of panicking in `println!`.
+fn out_text(text: &str) -> bool {
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(text.as_bytes()).is_ok() && stdout.flush().is_ok()
+}
+
+/// What the command line asked for, after strict parsing.
+#[derive(Debug, PartialEq, Eq)]
+enum Cli {
+    Help,
+    MacFlag(String),
+    Run {
+        root: Option<String>,
+        mode: CliMode,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliMode {
+    Gui,
+    Time,
+    Render(Vec<String>),
+    Shot(Vec<String>),
+}
+
+/// Strict CLI grammar. Anything outside it is an error (exit 2),
+/// never a guess: an unknown flag must not fall through to root
+/// parsing and open a window, and `--help`/`-h` and the macOS
+/// helper flags are exact sole arguments. `--` separates: every
+/// argument after it is positional, so a folder literally named
+/// `--time` is `leech-rs -- --time`.
+///
+/// ```text
+/// leech-rs [--] [ROOT] [--time]
+/// leech-rs ROOT --render FROM TO [SPEED [EVERY [MODE]]]
+/// leech-rs ROOT --shot OUT.png [MODE]
+/// leech-rs --help | -h
+/// leech-rs --menu-bar | --menu-scan | --link-app | --unlink-app
+/// ```
+fn parse_cli(args: &[String]) -> Result<Cli, String> {
+    let Some(first) = args.first() else {
+        return Ok(Cli::Run {
+            root: None,
+            mode: CliMode::Gui,
+        });
+    };
+    if first == "--" {
+        return match &args[1..] {
+            [] => Ok(Cli::Run {
+                root: None,
+                mode: CliMode::Gui,
+            }),
+            [root] => Ok(Cli::Run {
+                root: Some(root.clone()),
+                mode: CliMode::Gui,
+            }),
+            _ => Err("leech: expected at most one ROOT after --".to_string()),
+        };
+    }
+    if first == "--help" || first == "-h" {
+        if args.len() == 1 {
+            return Ok(Cli::Help);
+        }
+        return Err(format!("leech: {first} takes no other arguments"));
+    }
+    if is_macos_flag(first) {
+        if args.len() == 1 {
+            return Ok(Cli::MacFlag(first.clone()));
+        }
+        return Err(format!("leech: {first} takes no other arguments"));
+    }
+    if first == "--time" && args.len() == 1 {
+        return Ok(Cli::Run {
+            root: None,
+            mode: CliMode::Time,
+        });
+    }
+    if first.starts_with('-') && first != "-" {
+        return Err(format!("leech: unknown flag {first}"));
+    }
+    let root = Some(first.clone());
+    match &args[1..] {
+        [] => Ok(Cli::Run {
+            root,
+            mode: CliMode::Gui,
+        }),
+        [flag] if flag == "--time" => Ok(Cli::Run {
+            root,
+            mode: CliMode::Time,
+        }),
+        [flag, rest @ ..] if flag == "--render" => {
+            if (2..=5).contains(&rest.len()) {
+                Ok(Cli::Run {
+                    root,
+                    mode: CliMode::Render(rest.to_vec()),
+                })
+            } else {
+                Err("usage: leech ROOT --render FROM TO [SPEED [EVERY [flow|intro]]]"
+                    .to_string())
+            }
+        }
+        [flag, rest @ ..] if flag == "--shot" => {
+            let mode_ok = rest.get(1).is_none_or(|mode| {
+                matches!(
+                    mode.as_str(),
+                    "flat" | "3d" | "three-d" | "review" | "updates" | "menu-bar" | "menu"
+                )
+            });
+            if (1..=2).contains(&rest.len()) && mode_ok {
+                Ok(Cli::Run {
+                    root,
+                    mode: CliMode::Shot(rest.to_vec()),
+                })
+            } else {
+                Err("usage: leech ROOT --shot OUT.png [flat|3d|review|updates|menu-bar]"
+                    .to_string())
+            }
+        }
+        [flag, ..] if flag.starts_with('-') => Err(format!("leech: unknown flag {flag}")),
+        [extra, ..] => Err(format!("leech: unexpected argument {extra}")),
+    }
+}
+
+const HELP: &str = "\
+Usage: leech-rs [--] [ROOT] [--time]
+       leech-rs ROOT --render FROM TO [SPEED [EVERY [MODE]]]
+       leech-rs ROOT --shot OUT.png [flat|3d|review|updates|menu-bar]
+       leech-rs --menu-bar | --menu-scan | --link-app | --unlink-app
+
+Scan ROOT (default: This Mac on macOS, your home directory
+elsewhere) and show what is
+taking space. --time prints scan statistics, no window.
+On macOS, --menu-bar runs the menu bar helper, --menu-scan
+scans This Mac once and stores the menu summary, and
+--link-app / --unlink-app manage the ~/Applications link.
+--shot writes a 1440x900 PNG of the full window layout
+(header, sidebar, marble tiles) without opening a window;
+--render writes 2880x1800 BGRA frames to stdout between
+FROM and TO seconds on a 60 fps clock, for piping to
+ffmpeg. SPEED plays the scan faster than real time,
+EVERY writes one frame in every N. With no MODE, flow,
+intro, or an unknown word it plays upstream's scripted
+visit over the full-window layout; flat, liquid and 3d
+select the treemap material instead. Liquid and 3d are
+CPU approximations of the shader material, not
+pixel-identical to it.
+";
+
 fn main() -> ExitCode {
     // `args_os`, never `args`: a non-Unicode argument (a folder name
     // in a legacy code page on Windows, invalid UTF-8 on Unix) must
@@ -66,68 +220,27 @@ fn main() -> ExitCode {
         match arg.into_string() {
             Ok(arg) => args.push(arg),
             Err(_) => {
-                eprintln!("leech: Choose a folder with a valid Unicode path.");
-                return ExitCode::FAILURE;
+                err_line("leech: Choose a folder with a valid Unicode path.");
+                return ExitCode::from(2);
             }
         }
     }
-    // macOS helper flags, upstream shape: exact single argument
-    // (`main.blood` checks `args.len() == 1` on macOS). With other
-    // arguments they are not a mode at all; refuse rather than let
-    // the flag fall through to root parsing and open a window.
-    if let Some(flag) = args.first().filter(|arg| is_macos_flag(arg)) {
-        if args.len() != 1 {
-            eprintln!("leech: {flag} takes no other arguments");
+    let (root_arg, mode) = match parse_cli(&args) {
+        Ok(Cli::Help) => {
+            return if out_text(HELP) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(5)
+            };
+        }
+        Ok(Cli::MacFlag(flag)) => return run_macos_flag(&flag),
+        Ok(Cli::Run { root, mode }) => (root, mode),
+        Err(message) => {
+            err_line(&message);
             return ExitCode::from(2);
         }
-        return run_macos_flag(flag);
-    }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Usage: leech-rs [ROOT] [--time]");
-        println!("       leech-rs ROOT --render FROM TO [SPEED [EVERY [MODE]]]");
-        println!("       leech-rs ROOT --shot OUT.png [flat|3d|review|updates|menu-bar]");
-        println!("       leech-rs --menu-bar | --menu-scan | --link-app | --unlink-app");
-        println!();
-        println!("Scan ROOT (default: This Mac on macOS, your home directory");
-        println!("elsewhere) and show what is");
-        println!("taking space. --time prints scan statistics, no window.");
-        println!("On macOS, --menu-bar runs the menu bar helper, --menu-scan");
-        println!("scans This Mac once and stores the menu summary, and");
-        println!("--link-app / --unlink-app manage the ~/Applications link.");
-        println!("--shot writes a 1440x900 PNG of the full window layout");
-        println!("(header, sidebar, marble tiles) without opening a window;");
-        println!("--render writes 2880x1800 BGRA frames to stdout between");
-        println!("FROM and TO seconds on a 60 fps clock, for piping to");
-        println!("ffmpeg. SPEED plays the scan faster than real time,");
-        println!("EVERY writes one frame in every N. With no MODE, flow,");
-        println!("intro, or an unknown word it plays upstream's scripted");
-        println!("visit over the full-window layout; flat, liquid and 3d");
-        println!("select the treemap material instead. Liquid and 3d are");
-        println!("CPU approximations of the shader material, not");
-        println!("pixel-identical to it.");
-        return ExitCode::SUCCESS;
-    }
+    };
 
-    // Upstream shape: ROOT first, then the mode flag (`main.blood`
-    // checks args[1]). `--render` anywhere else is not a render, and
-    // its numbers are never mistaken for the root.
-    let render_args: Option<&[String]> = if args.len() > 1 && args[1] == "--render" {
-        Some(&args[2..])
-    } else {
-        None
-    };
-    let shot_args: Option<&[String]> = if args.len() > 1 && args[1] == "--shot" {
-        Some(&args[2..])
-    } else {
-        None
-    };
-    let time_mode =
-        render_args.is_none() && shot_args.is_none() && args.iter().any(|a| a == "--time");
-    let root_arg = if render_args.is_some() || shot_args.is_some() {
-        args.first()
-    } else {
-        args.iter().find(|a| !a.starts_with("--"))
-    };
     let root: PathBuf = match root_arg {
         Some(path) => {
             let path = PathBuf::from(path);
@@ -136,31 +249,32 @@ fn main() -> ExitCode {
             } else {
                 // Upstream `windows_root` joins against the working
                 // directory, falling back to home when there is none.
+                // `home_dir` rejects a relative HOME, so the fallback
+                // can never retarget the join at the cwd by stealth.
                 let cwd = std::env::current_dir()
                     .ok()
+                    .filter(|cwd| cwd.is_absolute())
                     .or_else(platform::home_dir)
                     .unwrap_or_else(|| PathBuf::from("/"));
                 cwd.join(path)
             };
-            // Upstream normalizes the Windows root lexically, so
-            // `C:\\Users\\me\\..\\me` scans (and displays) as the
-            // folder it names. Unix keeps the path as given.
-            #[cfg(windows)]
-            let joined = normalize_root(&joined);
-            joined
+            // Normalize lexically on every platform, so
+            // `~/proj/../proj` (or `C:\\Users\\me\\..\\me`)
+            // scans and displays as the folder it names.
+            normalize_root(&joined)
         }
         None => default_root(),
     };
 
     if !root.exists() {
-        eprintln!("leech: {} does not exist", root.display());
+        err_line(&format!("leech: {} does not exist", root.display()));
         return ExitCode::FAILURE;
     }
     // Upstream: a file root is an error on Windows; on Unix the scan
     // simply comes back denied/empty.
     #[cfg(windows)]
     if !root.is_dir() {
-        eprintln!("leech: {} is not a folder", root.display());
+        err_line(&format!("leech: {} is not a folder", root.display()));
         return ExitCode::FAILURE;
     }
 
@@ -170,18 +284,15 @@ fn main() -> ExitCode {
     // The window receives the display root and applies
     // `platform::real_root` at its own scan entry.
     let scan_root = platform::real_root(&root);
-    if let Some(render_args) = render_args {
-        return render_scan(&scan_root, render_args);
+    match mode {
+        CliMode::Render(render_args) => render_scan(&scan_root, &render_args),
+        CliMode::Shot(shot_args) => shot_scan(&scan_root, &shot_args),
+        CliMode::Time => time_scan(&scan_root),
+        CliMode::Gui => {
+            ui::run(root);
+            ExitCode::SUCCESS
+        }
     }
-    if let Some(shot_args) = shot_args {
-        return shot_scan(&scan_root, shot_args);
-    }
-    if time_mode {
-        return time_scan(&scan_root);
-    }
-
-    ui::run(root);
-    ExitCode::SUCCESS
 }
 
 /// The folder scanned with no argument. On macOS that is This
@@ -200,13 +311,7 @@ fn default_root() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
-        let drive = drive.trim_end_matches(['\\', '/']);
-        if drive.is_empty() {
-            PathBuf::from("C:\\")
-        } else {
-            PathBuf::from(format!("{drive}\\"))
-        }
+        system_drive_root(std::env::var("SystemDrive").ok().as_deref())
     }
     #[cfg(not(windows))]
     {
@@ -226,6 +331,22 @@ fn no_arg_root(macos: bool, home: Option<PathBuf>) -> Option<PathBuf> {
     }
 }
 
+/// The Windows fallback root from `%SystemDrive%`: only a bare
+/// drive letter (`C:`, optionally slash-terminated) is trusted;
+/// anything else — a path, a UNC share, junk — falls back to
+/// `C:\\`, so a poisoned environment cannot aim the default scan
+/// at an arbitrary folder.
+#[cfg(any(windows, test))]
+fn system_drive_root(value: Option<&str>) -> PathBuf {
+    let drive = value.unwrap_or("").trim_end_matches(['\\', '/']);
+    let bytes = drive.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        PathBuf::from(format!("{drive}\\"))
+    } else {
+        PathBuf::from(r"C:\")
+    }
+}
+
 /// The exact single-argument macOS helper flags.
 fn is_macos_flag(arg: &str) -> bool {
     matches!(
@@ -238,7 +359,7 @@ fn is_macos_flag(arg: &str) -> bool {
 /// same way and never opens a window.
 #[cfg(not(target_os = "macos"))]
 fn run_macos_flag(flag: &str) -> ExitCode {
-    eprintln!("leech: {flag} is macOS only");
+    err_line(&format!("leech: {flag} is macOS only"));
     ExitCode::FAILURE
 }
 
@@ -293,13 +414,13 @@ fn menu_scan() -> ExitCode {
 fn link_app() -> ExitCode {
     let Some(home) = platform::home_dir().filter(|home| engine::menu_summary::valid_home(home))
     else {
-        eprintln!("leech: HOME is not a usable home directory");
+        err_line("leech: HOME is not a usable home directory");
         return ExitCode::FAILURE;
     };
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => {
-            eprintln!("leech: cannot find this executable: {error}");
+            err_line(&format!("leech: cannot find this executable: {error}"));
             return ExitCode::FAILURE;
         }
     };
@@ -308,19 +429,19 @@ fn link_app() -> ExitCode {
             let dest = platform::app_link_path(&home);
             match outcome {
                 platform::LinkOutcome::Linked => {
-                    println!("Linked {} to Leech.app", dest.display())
+                    let _ = out_text(&format!("Linked {} to Leech.app\n", dest.display()));
                 }
                 platform::LinkOutcome::AlreadyLinked => {
-                    println!("{} already links to Leech.app", dest.display())
+                    let _ = out_text(&format!("{} already links to Leech.app\n", dest.display()));
                 }
                 platform::LinkOutcome::Updated => {
-                    println!("Updated {} to this Leech.app", dest.display())
+                    let _ = out_text(&format!("Updated {} to this Leech.app\n", dest.display()));
                 }
             }
             ExitCode::SUCCESS
         }
         Err(message) => {
-            eprintln!("{message}");
+            err_line(&message);
             ExitCode::FAILURE
         }
     }
@@ -332,29 +453,28 @@ fn link_app() -> ExitCode {
 fn unlink_app() -> ExitCode {
     let Some(home) = platform::home_dir().filter(|home| engine::menu_summary::valid_home(home))
     else {
-        eprintln!("leech: HOME is not a usable home directory");
+        err_line("leech: HOME is not a usable home directory");
         return ExitCode::FAILURE;
     };
     let exe = std::env::current_exe().ok();
     match platform::unlink_app(&home, exe.as_deref()) {
         Ok(platform::UnlinkOutcome::Unlinked) => {
-            println!("Removed {}", platform::app_link_path(&home).display());
+            let _ = out_text(&format!("Removed {}\n", platform::app_link_path(&home).display()));
             ExitCode::SUCCESS
         }
         Ok(platform::UnlinkOutcome::Absent) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("{message}");
+            err_line(&message);
             ExitCode::FAILURE
         }
     }
 }
 
 /// Collapse `.` and `..` components lexically, without touching the
-/// filesystem (upstream `std.path.normalize_in(.Windows, ...)`). A
-/// `..` at the root stays at the root; leading `..` in a relative
-/// path is kept. Compiled on other platforms only for its test,
-/// hence the cfg.
-#[cfg(any(windows, test))]
+/// filesystem (upstream `std.path.normalize_in(.Windows, ...)`,
+/// applied on every platform). A `..` at the root stays at the
+/// root; leading `..` in a relative path is kept. An empty result
+/// (`.` alone) normalizes to `.`, never to an empty path.
 fn normalize_root(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     // Rooted is tracked separately from `is_absolute`: on Windows
@@ -381,7 +501,50 @@ fn normalize_root(path: &Path) -> PathBuf {
             Component::Normal(name) => out.push(name),
         }
     }
-    out
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+/// Longest `--render` span accepted, in seconds. At 60 fps of
+/// 2880x1800 BGRA one hour is already ~4.5 TB of frames; an
+/// uncapped `TO` (or `inf`) would run until the disk or the
+/// pipe gave out.
+const MAX_RENDER_SECONDS: f64 = 3600.0;
+
+/// Parse one `--render` number strictly: it must parse, be
+/// finite (`inf`/`NaN`/`1e999` are refused, not defaulted), and
+/// lie in `min..=max`.
+fn render_number(arg: &str, name: &str, min: f64, max: f64) -> Result<f64, String> {
+    let value: f64 = arg
+        .parse()
+        .map_err(|_| format!("leech: --render {name} is not a number: {arg}"))?;
+    if !value.is_finite() || value < min || value > max {
+        return Err(format!(
+            "leech: --render {name} must be finite and between {min} and {max}: {arg}"
+        ));
+    }
+    Ok(value)
+}
+
+/// The validated `--render` numbers: `(from, to, speed, every)`.
+fn render_numbers(args: &[String]) -> Result<(f64, f64, f64, u64), String> {
+    let from = render_number(&args[0], "FROM", 0.0, MAX_RENDER_SECONDS)?;
+    let to = render_number(&args[1], "TO", 0.0, MAX_RENDER_SECONDS)?;
+    if from > to {
+        return Err(format!("leech: --render FROM ({from}) is after TO ({to})"));
+    }
+    let speed = match args.get(2) {
+        Some(arg) => render_number(arg, "SPEED", f64::MIN_POSITIVE, 1000.0)?,
+        None => 1.0,
+    };
+    let every = match args.get(3) {
+        Some(arg) => render_number(arg, "EVERY", 1.0, 1_000_000.0)? as u64,
+        None => 1,
+    };
+    Ok((from, to, speed, every.max(1)))
 }
 
 /// Upstream `shots.blood`: scan once, then write BGRA frames between
@@ -395,22 +558,16 @@ fn normalize_root(path: &Path) -> PathBuf {
 /// frame fails (broken pipe included), 0 after the stderr summary.
 fn render_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
     if args.len() < 2 {
-        eprintln!("usage: leech ROOT --render FROM TO [SPEED [EVERY [flow|intro]]]");
+        err_line("usage: leech ROOT --render FROM TO [SPEED [EVERY [flow|intro]]]");
         return ExitCode::from(2);
     }
-    // Upstream defaults for unparsable numbers: FROM/TO 0, SPEED and
-    // EVERY 1; EVERY is clamped to at least 1.
-    let from: f64 = args[0].parse().unwrap_or(0.0);
-    let to: f64 = args[1].parse().unwrap_or(0.0);
-    let speed: f64 = args
-        .get(2)
-        .map(|arg| arg.parse().unwrap_or(1.0))
-        .unwrap_or(1.0);
-    let every: u64 = args
-        .get(3)
-        .map(|arg| arg.parse::<f64>().unwrap_or(1.0) as u64)
-        .unwrap_or(1)
-        .max(1);
+    let (from, to, speed, every) = match render_numbers(args) {
+        Ok(numbers) => numbers,
+        Err(message) => {
+            err_line(&message);
+            return ExitCode::from(2);
+        }
+    };
     let mode_arg = args.get(4).map(String::as_str).unwrap_or("");
     // Upstream's shape: no MODE, `flow`, `intro` — and any unknown
     // word, which falls through upstream's mode match — play the
@@ -422,10 +579,10 @@ fn render_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
         }
         "flat" => {}
         "liquid" | "3d" | "three-d" | "threed" => {
-            eprintln!("leech: {mode_arg} is a CPU approximation of the shader material")
+            err_line(&format!("leech: {mode_arg} is a CPU approximation of the shader material"));
         }
         other => {
-            eprintln!("leech: unknown mode {other}, running the default scripted visit");
+            err_line(&format!("leech: unknown mode {other}, running the default scripted visit"));
             return render_visit(root, from, to, speed, every, VisitScript::Default);
         }
     }
@@ -469,12 +626,12 @@ fn render_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
         last
     };
     let end = scan_end_frame.min(last.saturating_sub(1));
-    eprintln!(
+    err_line(&format!(
         "{} cells, slowest frame on the CPU {} µs, scan ended at {} s",
         cells,
         busiest.as_micros(),
         fixed1(end as f64 / 60.0)
-    );
+    ));
     ExitCode::SUCCESS
 }
 
@@ -591,12 +748,12 @@ fn render_visit(
         return ExitCode::from(5);
     }
     let end = end.min(last.saturating_sub(1));
-    eprintln!(
+    err_line(&format!(
         "{} cells, slowest frame on the CPU {} µs, scan ended at {} s",
         cells,
         busiest.as_micros(),
         fixed1(end as f64 / 60.0)
-    );
+    ));
     ExitCode::SUCCESS
 }
 
@@ -611,7 +768,7 @@ fn fixed1(value: f64) -> String {
 /// without an output path, 5 when writing fails.
 fn shot_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
     let Some(out) = args.first() else {
-        eprintln!("usage: leech ROOT --shot OUT.png [flat|3d|review|updates|menu-bar]");
+        err_line("usage: leech ROOT --shot OUT.png [flat|3d|review|updates|menu-bar]");
         return ExitCode::from(2);
     };
     let mode = parse_shot_mode(args.get(1).map(String::as_str).unwrap_or("flat"));
@@ -626,11 +783,11 @@ fn shot_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
     let png = encode_png(width, height, &pixels);
     match std::fs::write(out, &png) {
         Ok(()) => {
-            eprintln!("wrote {out} ({width}x{height}, {} bytes)", png.len());
+            err_line(&format!("wrote {out} ({width}x{height}, {} bytes)", png.len()));
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("leech: cannot write {out}: {error}");
+            err_line(&format!("leech: cannot write {out}: {error}"));
             ExitCode::from(5)
         }
     }
@@ -686,8 +843,12 @@ fn time_scan(root: &std::path::Path) -> ExitCode {
             ));
         }
     }
-    print!("{out}");
-    ExitCode::SUCCESS
+    if out_text(&out) {
+        ExitCode::SUCCESS
+    } else {
+        // Broken pipe: the statistics were the product.
+        ExitCode::from(5)
+    }
 }
 
 #[cfg(test)]
@@ -718,6 +879,115 @@ mod tests {
             Some(PathBuf::from("/home/me"))
         );
         assert_eq!(no_arg_root(false, None), None);
+    }
+
+    fn cli(args: &[&str]) -> Result<Cli, String> {
+        parse_cli(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn cli_grammar_is_strict() {
+        assert_eq!(
+            cli(&[]),
+            Ok(Cli::Run {
+                root: None,
+                mode: CliMode::Gui
+            })
+        );
+        assert_eq!(cli(&["--help"]), Ok(Cli::Help));
+        assert_eq!(cli(&["-h"]), Ok(Cli::Help));
+        // Help and helper flags are sole arguments only.
+        assert!(cli(&["--help", "/tmp"]).is_err());
+        assert!(cli(&["/tmp", "--help"]).is_err());
+        assert!(cli(&["--menu-bar", "/tmp"]).is_err());
+        assert_eq!(
+            cli(&["--menu-bar"]),
+            Ok(Cli::MacFlag("--menu-bar".to_string()))
+        );
+        // Unknown flags never fall through to a root.
+        assert!(cli(&["--bogus"]).is_err());
+        assert!(cli(&["/tmp", "--bogus"]).is_err());
+        assert!(cli(&["-x"]).is_err());
+        assert!(cli(&["--render", "0", "1"]).is_err());
+        assert!(cli(&["--shot", "out.png"]).is_err());
+        // Modes and arity.
+        assert_eq!(
+            cli(&["--time"]),
+            Ok(Cli::Run {
+                root: None,
+                mode: CliMode::Time
+            })
+        );
+        assert!(matches!(
+            cli(&["/tmp", "--time"]),
+            Ok(Cli::Run {
+                mode: CliMode::Time,
+                ..
+            })
+        ));
+        assert!(cli(&["/tmp", "--time", "extra"]).is_err());
+        assert!(cli(&["/tmp", "/other"]).is_err());
+        assert!(cli(&["/tmp", "--render", "0"]).is_err());
+        assert!(cli(&["/tmp", "--render", "0", "1", "1", "1", "flat", "extra"]).is_err());
+        assert!(matches!(
+            cli(&["/tmp", "--render", "0", "1"]),
+            Ok(Cli::Run {
+                mode: CliMode::Render(_),
+                ..
+            })
+        ));
+        assert!(cli(&["/tmp", "--shot"]).is_err());
+        assert!(cli(&["/tmp", "--shot", "out.png", "bogus"]).is_err());
+        assert!(matches!(
+            cli(&["/tmp", "--shot", "out.png", "3d"]),
+            Ok(Cli::Run {
+                mode: CliMode::Shot(_),
+                ..
+            })
+        ));
+        // `--` makes flag-shaped roots positional.
+        assert_eq!(
+            cli(&["--", "--time"]),
+            Ok(Cli::Run {
+                root: Some("--time".to_string()),
+                mode: CliMode::Gui
+            })
+        );
+        assert!(cli(&["--", "/tmp", "/other"]).is_err());
+    }
+
+    #[test]
+    fn render_numbers_reject_non_finite_and_uncapped() {
+        let ok = |args: &[&str]| {
+            render_numbers(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(ok(&["0", "0.05"]), Ok((0.0, 0.05, 1.0, 1)));
+        assert_eq!(ok(&["0", "2", "4", "3"]), Ok((0.0, 2.0, 4.0, 3)));
+        for bad in [
+            vec!["inf", "1"],
+            vec!["0", "inf"],
+            vec!["0", "NaN"],
+            vec!["0", "1e999"],
+            vec!["0", "3601"],
+            vec!["-1", "1"],
+            vec!["2", "1"],
+            vec!["0", "1", "0"],
+            vec!["0", "1", "-2"],
+            vec!["0", "1", "inf"],
+            vec!["0", "1", "1", "0"],
+            vec!["soon", "1"],
+        ] {
+            assert!(ok(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn system_drive_only_trusts_a_bare_drive_letter() {
+        assert_eq!(system_drive_root(Some("D:")), PathBuf::from(r"D:\"));
+        assert_eq!(system_drive_root(Some(r"d:\")), PathBuf::from(r"d:\"));
+        for bad in [None, Some(""), Some(r"\\server\share"), Some(r"C:\Windows"), Some("junk")] {
+            assert_eq!(system_drive_root(bad), PathBuf::from(r"C:\"), "{bad:?}");
+        }
     }
 
     #[test]

@@ -61,6 +61,8 @@ const CONTENT_W: f32 = 310.0;
 /// login launch and a click in the app can coincide) and after a
 /// normal quit.
 pub fn run_menu_bar() -> u8 {
+    // `home_dir` already rejects a relative/root-only HOME; the
+    // support-dir check below applies the same rule again.
     let Some(home) = home_dir() else {
         return 1;
     };
@@ -72,7 +74,15 @@ pub fn run_menu_bar() -> u8 {
         Singleton::Duplicate => return 0,
         Singleton::Failed => return 1,
     }
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("leech-rs"));
+    // No relative fallback: the panel spawns this path for scans
+    // and writes it into the LaunchAgent plist, both of which
+    // must name the real executable absolutely.
+    let Ok(exe) = std::env::current_exe() else {
+        return 1;
+    };
+    if !exe.is_absolute() {
+        return 1;
+    }
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
@@ -322,6 +332,7 @@ impl MenuPanel {
     fn quit(&mut self) {
         if let Some(scanner) = &mut self.scanner {
             let _ = scanner.kill();
+            let _ = scanner.wait();
         }
         std::process::exit(0);
     }
