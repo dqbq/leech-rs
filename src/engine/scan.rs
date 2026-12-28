@@ -906,7 +906,7 @@ impl ListedEntry {
 /// and mount-root attribute together), entry metadata elsewhere.
 /// The folder's own identity/modified and each child's come from
 /// this listing, so no later stat repeats it.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn list_entries(path: &Path, parent_device: u64) -> (Vec<ListedEntry>, bool) {
     let read = match fs::read_dir(path) {
         Ok(read) => read,
