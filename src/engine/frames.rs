@@ -227,16 +227,8 @@ pub fn layout_frames(root: &Node, area: Rect, options: FrameOptions) -> Vec<Fram
         });
         return cells;
     }
-    fill(
-        root,
-        area,
-        0,
-        None,
-        options,
-        options.matches_only,
-        &mut cache,
-        &mut cells,
-    );
+    let mut ctx = FillContext { options, cache: &mut cache, cells: &mut cells };
+    fill(root, area, 0, None, options.matches_only, &mut ctx);
     cells
 }
 
@@ -444,19 +436,27 @@ fn crisp(value: f64) -> f64 {
     (value * 2.0 + 0.5).floor() * 0.5
 }
 
+/// State shared by every recursive [`fill`] call in one layout:
+/// the switches, the bloat memo, and the cells in paint order.
+struct FillContext<'a> {
+    options: FrameOptions,
+    cache: &'a mut BloatCache,
+    cells: &'a mut Vec<FrameCell>,
+}
+
 /// Lay out `node`'s parts in `area`; returns the indices of the
-/// direct cells created, in paint order.
+/// direct cells created, in paint order. `matches` is the
+/// matches-only weighting in force at this node, which the
+/// subset rule can switch off below a selected cleanup item.
 fn fill(
     node: &Node,
     area: Rect,
     depth: u32,
     parent: Option<usize>,
-    options: FrameOptions,
     matches: bool,
-    cache: &mut BloatCache,
-    cells: &mut Vec<FrameCell>,
+    ctx: &mut FillContext<'_>,
 ) -> Vec<usize> {
-    let visible = parts(node, area.area(), matches, cache);
+    let visible = parts(node, area.area(), matches, ctx.cache);
     let sizes: Vec<f64> = visible.iter().map(|part| part.weight() as f64).collect();
     let gap = match depth {
         0 => 5.0,
@@ -475,7 +475,7 @@ fn fill(
             (crisp(raw.y + raw.h - gap * 0.5) - y).max(1.0),
         );
         let expand = match &part {
-            Part::Dir { .. } if options.detail => {
+            Part::Dir { .. } if ctx.options.detail => {
                 depth < DETAIL_MAX_DEPTH && rect.w > DETAIL_MIN_PT && rect.h > DETAIL_MIN_PT
             }
             Part::Dir { .. } => part.opens() && rect.w > EXPAND_MIN_PT && rect.h > EXPAND_MIN_PT,
@@ -503,8 +503,8 @@ fn fill(
             children: Vec::new(),
         };
         if !expand {
-            direct.push(cells.len());
-            cells.push(cell);
+            direct.push(ctx.cells.len());
+            ctx.cells.push(cell);
             continue;
         }
         let Part::Dir { node: top, .. } = part else {
@@ -512,14 +512,14 @@ fn fill(
         };
         cell.head = rect.w > HEAD_MIN_W_PT && rect.h > HEAD_MIN_H_PT;
         let side = if depth == 0 { 5.0 } else { 3.0 };
-        let head = if options.detail || !cell.head {
+        let head = if ctx.options.detail || !cell.head {
             side
         } else if depth == 0 {
             26.0
         } else {
             20.0
         };
-        cell.head_height = if cell.head && !options.detail {
+        cell.head_height = if cell.head && !ctx.options.detail {
             head
         } else {
             0.0
@@ -534,12 +534,12 @@ fn fill(
         // subset rule (upstream `subset`). Match totals live on
         // the item and its ancestors only, so detail layout
         // inside the item weights by total bytes again.
-        let subset = matches && !(options.detail && top.category.is_some());
+        let subset = matches && !(ctx.options.detail && top.category.is_some());
         // A folder with nothing but one folder in it says nothing,
         // so look further down; identity stays the outermost.
         let mut deep = top;
-        let mut inner = parts(deep, room.area(), subset, cache);
-        if !options.detail {
+        let mut inner = parts(deep, room.area(), subset, ctx.cache);
+        if !ctx.options.detail {
             while inner.len() == 1 && inner[0].opens() {
                 let next = match &inner[0] {
                     Part::Dir { node, .. } => *node,
@@ -547,15 +547,15 @@ fn fill(
                 };
                 deep = next;
                 cell.chain.push(deep.name.clone());
-                inner = parts(deep, room.area(), subset, cache);
+                inner = parts(deep, room.area(), subset, ctx.cache);
             }
         }
         cell.title = cell.chain.join("/");
         cell.deep_path = deep.path.clone();
         // The level reads the deep folder's bloat (upstream
         // `aim` on `c.node`), not the outermost folder's.
-        cell.bloat_bytes = bloat_of(deep, cache);
-        cell.is_group = if options.detail {
+        cell.bloat_bytes = bloat_of(deep, ctx.cache);
+        cell.is_group = if ctx.options.detail {
             !inner.is_empty()
         } else {
             inner.len() > 1 || (inner.len() == 1 && inner[0].is_item())
@@ -569,21 +569,12 @@ fn fill(
             cell.head = false;
             cell.head_height = 0.0;
         }
-        let index = cells.len();
+        let index = ctx.cells.len();
         direct.push(index);
-        cells.push(cell);
-        if cells[index].is_group {
-            let children = fill(
-                deep,
-                room,
-                depth + 1,
-                Some(index),
-                options,
-                subset,
-                cache,
-                cells,
-            );
-            cells[index].children = children;
+        ctx.cells.push(cell);
+        if ctx.cells[index].is_group {
+            let children = fill(deep, room, depth + 1, Some(index), subset, ctx);
+            ctx.cells[index].children = children;
         }
     }
     direct

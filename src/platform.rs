@@ -523,6 +523,11 @@ fn spawn_detached(program: &Path, args: &[&OsStr]) -> bool {
 struct CappedOutput {
     status: std::process::ExitStatus,
     stdout: Vec<u8>,
+    /// Retained for the Trash tool's failure note; only the
+    /// Linux/macOS Trash backend reads it. The stream is drained
+    /// on Windows too (a full pipe must not block the child),
+    /// but nothing there keeps the bytes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     stderr: Vec<u8>,
     /// Either stream produced more than [`MAX_CHILD_OUTPUT`]; the
     /// retained bytes are its first [`MAX_CHILD_OUTPUT`].
@@ -581,9 +586,13 @@ fn run_capped(command: &mut Command, timeout: Duration) -> std::io::Result<Cappe
     let (stderr, err_truncated) = stderr_thread
         .and_then(|t| t.join().ok())
         .unwrap_or_default();
+    // Drained but not retained off Linux/macOS (see the field).
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _stderr = stderr;
     Ok(CappedOutput {
         status,
         stdout,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         stderr,
         truncated: out_truncated || err_truncated,
     })

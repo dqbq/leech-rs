@@ -213,7 +213,8 @@ pub(crate) fn collect_capped(
 ///
 /// The returned path is as written in the file (after the prefix,
 /// trimmed); backslashes are preserved. Resolving a relative path is the
-/// caller's job (see [`linked_gitdir`]).
+/// caller's job (the scan's marker reader joins it onto the folder,
+/// after its no-follow open and inode recheck).
 pub fn parse_gitdir_file(content: &str) -> Option<PathBuf> {
     let line = content.trim();
     if line.contains('\n') {
@@ -229,37 +230,6 @@ pub fn parse_gitdir_file(content: &str) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(path))
-}
-
-/// If `folder` is a linked Git worktree, return its gitdir.
-///
-/// Reads `folder/.git` only when it is a regular file — a directory (main
-/// checkout), a symlink, or anything else yields `None` — at most 4096
-/// bytes, lossy UTF-8, parsed by [`parse_gitdir_file`]. A relative gitdir
-/// is resolved against `folder` (joined as written, `..` not normalized).
-///
-/// Deviation from upstream: `linked_tree` opens `.git` with `O_NOFOLLOW`
-/// relative to the directory it just listed and rejects dataless files on
-/// macOS. Std-only Rust has no portable `O_NOFOLLOW`, so this checks
-/// `symlink_metadata` before opening; a swap between the check and the
-/// open is not defended against. The scan calls this only when `.git` was
-/// already seen as a regular file, which narrows that window further.
-pub fn linked_gitdir(folder: &Path) -> Option<PathBuf> {
-    let git_file = folder.join(".git");
-    let metadata = fs::symlink_metadata(&git_file).ok()?;
-    if !metadata.file_type().is_file() {
-        return None;
-    }
-    let file = fs::File::open(&git_file).ok()?;
-    let mut bytes = Vec::new();
-    file.take(4096).read_to_end(&mut bytes).ok()?;
-    let content = String::from_utf8_lossy(&bytes);
-    let gitdir = parse_gitdir_file(&content)?;
-    if gitdir.is_absolute() {
-        Some(gitdir)
-    } else {
-        Some(folder.join(gitdir))
-    }
 }
 
 /// Review of one linked worktree. Field defaults are upstream's: every
@@ -876,18 +846,20 @@ mod tests {
         dir
     }
 
+    /// One canned raw git answer: `Some((stdout, stderr))`, or
+    /// `None` for a failed invocation.
+    type RawAnswer = Option<(String, String)>;
+
     /// Fake git: canned answers keyed by the joined argument list.
     /// Tests never run real git.
     #[derive(Default)]
     struct FakeGit {
         responses: HashMap<String, Option<String>>,
-        raw_responses: HashMap<String, Option<(String, String)>>,
+        raw_responses: HashMap<String, RawAnswer>,
         /// Per-argv queues of raw answers, consumed in order before
         /// falling back to `raw_responses` (for re-sample tests where
         /// the second status differs from the first).
-        raw_sequences: std::cell::RefCell<
-            HashMap<String, std::collections::VecDeque<Option<(String, String)>>>,
-        >,
+        raw_sequences: std::cell::RefCell<HashMap<String, std::collections::VecDeque<RawAnswer>>>,
         calls: std::cell::RefCell<Vec<String>>,
     }
 
@@ -1061,73 +1033,6 @@ mod tests {
         // "worktrees" must be the second-to-last part.
         assert_eq!(parse_gitdir_file("gitdir: /x/.git/worktrees/y/sub"), None);
         assert_eq!(parse_gitdir_file("gitdir: worktrees/y"), None);
-    }
-
-    #[test]
-    fn linked_gitdir_reads_git_file() {
-        let root = fixture("linked-file");
-        let folder = root.join("wt");
-        fs::create_dir_all(&folder).unwrap();
-
-        // An absolute gitdir is returned as written. On Windows a
-        // leading-slash path is only root-relative (no drive), so
-        // `is_absolute` is false and joining would graft it onto
-        // the folder's drive; git writes a drive letter there.
-        #[cfg(windows)]
-        let (content, expected) = (
-            "gitdir: C:/home/u/repo/.git/worktrees/feature\n",
-            PathBuf::from("C:/home/u/repo/.git/worktrees/feature"),
-        );
-        #[cfg(not(windows))]
-        let (content, expected) = (
-            "gitdir: /home/u/repo/.git/worktrees/feature\n",
-            PathBuf::from("/home/u/repo/.git/worktrees/feature"),
-        );
-        fs::write(folder.join(".git"), content).unwrap();
-        assert_eq!(linked_gitdir(&folder), Some(expected));
-
-        // Relative gitdirs resolve against the folder.
-        fs::write(
-            folder.join(".git"),
-            "gitdir: ../repo/.git/worktrees/feature\n",
-        )
-        .unwrap();
-        assert_eq!(
-            linked_gitdir(&folder),
-            Some(folder.join("../repo/.git/worktrees/feature"))
-        );
-
-        // Submodule pointer: not a linked worktree.
-        fs::write(folder.join(".git"), "gitdir: ../repo/.git/modules/sub\n").unwrap();
-        assert_eq!(linked_gitdir(&folder), None);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn linked_gitdir_rejects_dir_missing_and_symlink() {
-        let root = fixture("linked-rejects");
-        let folder = root.join("wt");
-        fs::create_dir_all(&folder).unwrap();
-
-        // No .git at all.
-        assert_eq!(linked_gitdir(&folder), None);
-
-        // .git directory: a main checkout.
-        fs::create_dir_all(folder.join(".git")).unwrap();
-        assert_eq!(linked_gitdir(&folder), None);
-        fs::remove_dir_all(folder.join(".git")).unwrap();
-
-        // .git symlink to a valid marker file: still not followed.
-        #[cfg(unix)]
-        {
-            let target = root.join("marker");
-            fs::write(&target, "gitdir: /home/u/repo/.git/worktrees/feature\n").unwrap();
-            std::os::unix::fs::symlink(&target, folder.join(".git")).unwrap();
-            assert_eq!(linked_gitdir(&folder), None);
-        }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1796,7 +1796,7 @@ impl LeechView {
                             } else {
                                 format!(
                                     "  ·  {}",
-                                    age_text(now.saturating_sub(item.newest) / 86_400)
+                                    age_text(now.saturating_sub(item.touched) / 86_400)
                                 )
                             };
                             (item_title(item, &disk.root.path), format!("{detail}{age}"))
@@ -2656,7 +2656,7 @@ impl Render for LeechView {
                             item_title(item, &disk.root.path),
                             item.kind.label().to_string(),
                             item.bytes,
-                            item.newest,
+                            item.touched,
                             can_trash(item, &disk.root.path),
                         )
                     })
@@ -3040,7 +3040,7 @@ impl Render for LeechView {
                 .child(
                     div()
                         .id("search")
-                        .w(px((map_w - 287.0).min(372.0).max(120.0)))
+                        .w(px(clamp_range(f64::from(map_w) - 287.0, 120.0, 372.0) as f32))
                         .h(px(32.0))
                         .flex()
                         .items_center()
@@ -3431,12 +3431,14 @@ impl Render for LeechView {
                     |_bounds, _window, _cx| {},
                     move |bounds, _state, window, cx| {
                         paint_tiles(
-                            &tiles,
-                            &layer_roots,
-                            flow_clock,
-                            paint_mode,
-                            picked_path.as_deref(),
-                            flow_hint,
+                            PaintScene {
+                                tiles: &tiles,
+                                roots: &layer_roots,
+                                clock: flow_clock,
+                                mode: paint_mode,
+                                picked: picked_path.as_deref(),
+                                flow_hint,
+                            },
                             bounds,
                             window,
                             cx,
@@ -3647,6 +3649,18 @@ impl Render for LeechView {
                     .text_color(bone(if hover_tile.is_some() { 0.86 } else { 0.6 }))
                     .child(hint),
             )
+            // Menu-bar helper opt-in (macOS only, upstream's
+            // "Show in Menu Bar").
+            .children(cfg!(target_os = "macos").then(|| {
+                button("menu-bar", "Menu Bar".to_string(), false)
+                    .h(px(26.0))
+                    .flex()
+                    .items_center()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.show_in_menu_bar(cx);
+                    }))
+                    .into_any_element()
+            }))
             .children(
                 (matches!(
                     update_snapshot.status,
@@ -4163,7 +4177,7 @@ impl Render for LeechView {
                 .iter()
                 .enumerate()
                 .map(
-                    |(index, (path, title, kind_label, bytes, newest, eligible))| {
+                    |(index, (path, title, kind_label, bytes, touched, eligible))| {
                         let path = path.clone();
                         let inspect_path = path.clone();
                         let checked = self.selection.contains(&path);
@@ -4286,7 +4300,7 @@ impl Render for LeechView {
                                                                 "{}  ·  {}",
                                                                 kind_label,
                                                                 age_text(
-                                                                    now.saturating_sub(*newest)
+                                                                    now.saturating_sub(*touched)
                                                                         / 86_400
                                                                 )
                                                             )
@@ -4402,15 +4416,7 @@ impl Render for LeechView {
                         .gap(px(5.0))
                         .h(px(32.0))
                         .child(
-                            button(
-                                "cleanup-sort",
-                                if matches!(self.sort, SortOrder::Oldest) {
-                                    "Oldest first ↓".to_string()
-                                } else {
-                                    "Largest first ↓".to_string()
-                                },
-                                false,
-                            )
+                            button("cleanup-sort", format!("{} ↓", self.sort.label()), false)
                             .w(px(102.0))
                             .h(px(25.0))
                             .flex()
@@ -6013,11 +6019,7 @@ fn paint_label(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mut
     let wide = crate::fonts::measure(crate::fonts::Face::Sans, &bytes, small);
     let room = tile.rect.x + tile.rect.w - left - 7.0;
     let side = tile.is_group && room > wide + 60.0;
-    let name = if tile.is_rest {
-        tile.label.clone()
-    } else {
-        tile.label.clone()
-    };
+    let name = tile.label.clone();
     let face = if tile.is_group {
         crate::fonts::Face::SansSemiBold
     } else {
@@ -6450,13 +6452,12 @@ fn paint_tiles_3d(
                 faces.roof.iter().map(|p| p.y).sum::<f64>() / 4.0,
             );
             let wide = tile.branch && roof_w > 215.0;
-            let chip_w = (if wide {
+            let chip_w = if wide {
                 roof_w * 0.5 - 24.0
             } else {
                 roof_w - 12.0
-            })
-            .min(155.0)
-            .max(40.0);
+            };
+            let chip_w = clamp_range(chip_w, 40.0, 155.0);
             let tall = roof_h > 49.0;
             let chip_h = if tall { 43.0 } else { 22.0 };
             let chip = Rect::new(
@@ -6599,17 +6600,20 @@ fn paint_tiles_3d(
         );
     }
 }
-fn paint_tiles(
-    tiles: &[Tile],
-    roots: &[(String, u64)],
+/// What one map paint needs besides the canvas: the tiles and
+/// their layer roots, the flow clock and material, the picked
+/// tile, and the flow hint line.
+struct PaintScene<'a> {
+    tiles: &'a [Tile],
+    roots: &'a [(String, u64)],
     clock: f64,
     mode: MaterialMode,
-    picked: Option<&Path>,
-    flow_hint: Option<&str>,
-    bounds: Bounds<Pixels>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+    picked: Option<&'a Path>,
+    flow_hint: Option<&'a str>,
+}
+
+fn paint_tiles(scene: PaintScene<'_>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    let PaintScene { tiles, roots, clock, mode, picked, flow_hint } = scene;
     let origin: Point<Pixels> = bounds.origin;
     if mode == MaterialMode::ThreeD {
         paint_tiles_3d(tiles, roots, clock, flow_hint, bounds, window, cx);

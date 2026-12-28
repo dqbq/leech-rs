@@ -56,9 +56,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 #[cfg(not(target_os = "macos"))]
 use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use super::cargo::{
@@ -73,6 +73,7 @@ use super::classify::{
 use super::classify::{MARK_CARGO, MARK_WIN_CARGO_TARGET, windows_project_root};
 #[cfg(target_os = "linux")]
 use super::classify::{linux_cleanup, linux_cleanup_start, linux_extra_roots};
+use super::worktrees::parse_gitdir_file;
 
 #[derive(Debug, Clone)]
 pub struct FileNode {
@@ -176,16 +177,6 @@ impl Node {
             } else {
                 stack.extend(node.children.iter());
             }
-        }
-        total
-    }
-
-    pub fn dir_count(&self) -> u64 {
-        let mut total = 0u64;
-        let mut stack: Vec<&Node> = vec![self];
-        while let Some(node) = stack.pop() {
-            total = total.saturating_add(1);
-            stack.extend(node.children.iter());
         }
         total
     }
@@ -763,20 +754,7 @@ fn linked_gitdir_marker(folder: &Path, expected_ino: Option<u64>) -> Option<Path
     let mut bytes = Vec::new();
     file.by_ref().take(4096).read_to_end(&mut bytes).ok()?;
     let content = String::from_utf8_lossy(&bytes);
-    let line = content.trim();
-    if line.contains('\n') {
-        return None;
-    }
-    let target = line.strip_prefix("gitdir: ")?.trim();
-    if target.is_empty() {
-        return None;
-    }
-    let normalized = target.replace('\\', "/");
-    let parts: Vec<&str> = normalized.split('/').collect();
-    if parts.len() < 3 || parts[parts.len() - 2] != "worktrees" {
-        return None;
-    }
-    let gitdir = PathBuf::from(target);
+    let gitdir = parse_gitdir_file(&content)?;
     if gitdir.is_absolute() {
         Some(gitdir)
     } else {
@@ -1106,7 +1084,7 @@ fn list_entries(path: &Path, _parent_device: u64) -> (Vec<ListedEntry>, bool) {
     // folder's entries are fully listed before any child is scanned.
     thread_local! {
         static BULK_BUFFER: std::cell::RefCell<Vec<u8>> =
-            std::cell::RefCell::new(Vec::new());
+            const { std::cell::RefCell::new(Vec::new()) };
     }
     let mut buffer = BULK_BUFFER.with(|held| std::mem::take(&mut *held.borrow_mut()));
     if buffer.len() < 256 * 1024 {
@@ -2048,7 +2026,7 @@ where
             match std::thread::Builder::new()
                 .name("leech-scan-worker".to_string())
                 .stack_size(32 * 1024 * 1024)
-                .spawn_scoped(scope, &work)
+                .spawn_scoped(scope, work)
             {
                 Ok(handle) => handles.push(handle),
                 // Spawn failure is graceful: the calling thread and

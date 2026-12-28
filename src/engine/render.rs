@@ -1716,52 +1716,56 @@ fn shot_label(canvas: &mut Canvas, disk: &Disk, cell: &FrameCell, rect: Rect, no
         .find(|item| item.path == cell.path || item.path == cell.deep_path);
     // Hero: not a group, not REST, over 174x111, bloat present,
     // and a cleanup item. Insets 14, rows at -100/-85, +20, +39.
-    if !cell.is_group && !cell.is_rest && rect.w > 174.0 && rect.h > 111.0 && cell.bloat_bytes > 0 {
-        if let Some(item) = item {
-            let big = rect.w > 260.0 && rect.h > 150.0;
-            let number = if big { 36.0 } else { 24.0 };
-            let inset = 14.0;
-            let room = rect.w - 2.0 * inset;
-            let y = rect.y + rect.h - if big { 100.0 } else { 85.0 };
-            let title = item_title(item, &disk.root.path);
-            let detail = if item.kind == Kind::Tree {
-                "Git worktree".to_string()
-            } else {
-                cell.name.clone()
-            };
-            let age = age_text(now.saturating_sub(item.newest) / 86_400);
-            draw_text(
-                canvas,
-                rect.x + inset,
-                y,
-                14.0,
-                hex_col(BONE_HEX),
-                1.0,
-                Face::SansSemiBold,
-                &crate::fonts::fit(Face::SansSemiBold, &title, 14.0, room),
-            );
-            draw_text(
-                canvas,
-                rect.x + inset,
-                y + 20.0,
-                12.0,
-                hex_col(BONE_HEX),
-                0.80,
-                Face::SansMedium,
-                &crate::fonts::fit(Face::SansMedium, &format!("{detail}  ·  {age}"), 12.0, room),
-            );
-            draw_text(
-                canvas,
-                rect.x + inset,
-                y + 39.0,
-                number,
-                hex_col(BONE_HEX),
-                1.0,
-                Face::Serif,
-                &size_text(cell.bytes),
-            );
-            return;
-        }
+    if !cell.is_group
+        && !cell.is_rest
+        && rect.w > 174.0
+        && rect.h > 111.0
+        && cell.bloat_bytes > 0
+        && let Some(item) = item
+    {
+        let big = rect.w > 260.0 && rect.h > 150.0;
+        let number = if big { 36.0 } else { 24.0 };
+        let inset = 14.0;
+        let room = rect.w - 2.0 * inset;
+        let y = rect.y + rect.h - if big { 100.0 } else { 85.0 };
+        let title = item_title(item, &disk.root.path);
+        let detail = if item.kind == Kind::Tree {
+            "Git worktree".to_string()
+        } else {
+            cell.name.clone()
+        };
+        let age = age_text(now.saturating_sub(item.touched) / 86_400);
+        draw_text(
+            canvas,
+            rect.x + inset,
+            y,
+            14.0,
+            hex_col(BONE_HEX),
+            1.0,
+            Face::SansSemiBold,
+            &crate::fonts::fit(Face::SansSemiBold, &title, 14.0, room),
+        );
+        draw_text(
+            canvas,
+            rect.x + inset,
+            y + 20.0,
+            12.0,
+            hex_col(BONE_HEX),
+            0.80,
+            Face::SansMedium,
+            &crate::fonts::fit(Face::SansMedium, &format!("{detail}  ·  {age}"), 12.0, room),
+        );
+        draw_text(
+            canvas,
+            rect.x + inset,
+            y + 39.0,
+            number,
+            hex_col(BONE_HEX),
+            1.0,
+            Face::Serif,
+            &size_text(cell.bytes),
+        );
+        return;
     }
     let outer = cell.depth == 0;
     let size = if outer {
@@ -1897,6 +1901,8 @@ fn paint_stream(canvas: &mut Canvas, anchors: &[Point], clock: f32) {
 }
 
 fn paint_stream_segment(canvas: &mut Canvas, from: Point, to: Point, segment: usize, clock: f32) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+
     let path = vein_path(&[from, to]);
     // Cumulative arc length for the along-stream parameter.
     let mut cumulative = vec![0.0f64; path.len()];
@@ -1938,7 +1944,7 @@ fn paint_stream_segment(canvas: &mut Canvas, from: Point, to: Point, segment: us
             let travel = along + segment as f32;
             let phase = (clock * 0.5 - segment as f32 * 0.5).fract() * 2.0;
             let beat = (-26.0 * (along - phase).powi(2)).exp();
-            let wave = (6.28 * travel - 1.57 * clock).sin();
+            let wave = (TAU * travel - 1.57 * clock).sin();
             let bend = (std::f32::consts::PI * along).sin();
             let drift =
                 bend * (8.0 * wave + 4.0 * (along * std::f32::consts::PI + 2.35619 * clock).sin());
@@ -1960,7 +1966,7 @@ fn paint_stream_segment(canvas: &mut Canvas, from: Point, to: Point, segment: us
                 smoothstep(-0.9, 0.89, side),
             );
             let grain =
-                (31.0 * travel - 6.283185 * clock + (8.0 * side + 5.0 * travel).sin()).sin();
+                (31.0 * travel - TAU * clock + (8.0 * side + 5.0 * travel).sin()).sin();
             wine = scale_lin(wine, 0.78 + 0.15 * grain + 0.36 * beat);
             // Two speeds of cells under the surface.
             for j in 0..2 {
@@ -1972,7 +1978,7 @@ fn paint_stream_segment(canvas: &mut Canvas, from: Point, to: Point, segment: us
                     signed - half * center_side,
                     (row.fract() - 0.5) * (total as f32 / 9.0),
                 ];
-                let a = clock * 1.570796 + seed;
+                let a = clock * FRAC_PI_2 + seed;
                 let spun = [
                     b[0] * a.cos() - b[1] * a.sin(),
                     (b[0] * a.sin() + b[1] * a.cos()) * (1.33 + 0.45 * (seed + travel * 5.0).sin()),
@@ -2899,7 +2905,7 @@ pub fn render_shot(disk: &Disk, three_d: bool, now: u64, scan_seconds: f64) -> (
                 &format!(
                     "{}  ·  {}",
                     item.kind.label(),
-                    age_text(now.saturating_sub(item.newest) / 86_400)
+                    age_text(now.saturating_sub(item.touched) / 86_400)
                 ),
             );
             draw_text_right(

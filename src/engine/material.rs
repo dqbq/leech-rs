@@ -922,14 +922,21 @@ pub fn random01(state: &mut u64) -> f64 {
     (next_random(state) >> 11) as f64 / (1u64 << 53) as f64
 }
 
+/// The shader hash multiplier, ported exactly: the classic
+/// `fract(sin(n) * 43758.5453)` hash. The excess precision over
+/// f32 is the shader's own constant; rounding it would change
+/// every hashed value, so it stays as written upstream.
+#[allow(clippy::excessive_precision)]
+const SHADER_HASH_MULTIPLIER: f32 = 43758.5453;
+
 /// Shader `hash1`: `fract(sin(n * 127.1) * 43758.5453)`.
 pub fn hash1(n: f32) -> f32 {
-    let v = (n * 127.1).sin() * 43758.5453;
+    let v = (n * 127.1).sin() * SHADER_HASH_MULTIPLIER;
     v - v.floor()
 }
 
 fn hash2(x: f32, y: f32) -> f32 {
-    let v = (x * 127.1 + y * 311.7).sin() * 43758.5453;
+    let v = (x * 127.1 + y * 311.7).sin() * SHADER_HASH_MULTIPLIER;
     v - v.floor()
 }
 

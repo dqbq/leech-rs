@@ -48,7 +48,7 @@ use std::time::{Duration, Instant};
 use engine::format::{count_text, size_text};
 use engine::render::{
     FrameSpec, cell_count_mode, encode_png, parse_render_mode, parse_shot_mode, playback_progress,
-    render_at_mode, render_shot_mode,
+    render_at_mode, render_frame_count, render_shot_mode,
 };
 use engine::scan::{Disk, ProgressFn, kinds_in_order, scan, scan_with};
 use engine::visit::{VisitPainter, VisitScript, VisitState, parse_visit_script, visit_cell_count};
@@ -537,6 +537,15 @@ fn render_numbers(args: &[String]) -> Result<(f64, f64, f64, u64), String> {
     if from > to {
         return Err(format!("leech: --render FROM ({from}) is after TO ({to})"));
     }
+    // TO must name a whole frame count on the 60 fps clock; a
+    // non-finite or negative TO has none (render_number already
+    // bounds it, this keeps the frame cast honest).
+    if render_frame_count(to).is_none() {
+        return Err(format!(
+            "leech: --render TO must be finite and between 0 and {MAX_RENDER_SECONDS}: {}",
+            args[1]
+        ));
+    }
     let speed = match args.get(2) {
         Some(arg) => render_number(arg, "SPEED", f64::MIN_POSITIVE, 1000.0)?,
         None => 1.0,
@@ -598,7 +607,7 @@ fn render_scan(root: &std::path::Path, args: &[String]) -> ExitCode {
     let scan_seconds = scan_start.elapsed().as_secs_f64();
 
     let spec = FrameSpec::UPSTREAM;
-    let last = (to * 60.0) as u64;
+    let last = render_frame_count(to).unwrap_or(0);
     let mut cells = cell_count_mode(&disk, spec, mode);
     let mut busiest = Duration::ZERO;
     let stdout = std::io::stdout();
@@ -701,7 +710,7 @@ fn render_visit(
     state.reading = true;
     let mut painter = VisitPainter::new();
     let spec = FrameSpec::UPSTREAM;
-    let last = (to * 60.0) as u64;
+    let last = render_frame_count(to).unwrap_or(0);
     let mut cells = visit_cell_count(&disk, &state);
     let mut busiest = Duration::ZERO;
     let mut end: u64 = 0;

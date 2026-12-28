@@ -38,7 +38,7 @@ impl SortOrder {
 }
 
 /// Sort matched items in place. Largest: bytes descending. Oldest:
-/// touched time ascending (`newest`, stamped by
+/// touched time ascending (stamped by
 /// `super::filter::apply_touched` so an in-project item ages with its
 /// project), larger first among equals (upstream breaks ties by
 /// position in the size order, which is the same thing). The sort is
@@ -47,7 +47,7 @@ pub fn sort_items(items: &mut [&Item], order: SortOrder) {
     match order {
         SortOrder::Largest => items.sort_by_key(|item| std::cmp::Reverse(item.bytes)),
         SortOrder::Oldest => {
-            items.sort_by_key(|item| (item.newest, std::cmp::Reverse(item.bytes)));
+            items.sort_by_key(|item| (item.touched, std::cmp::Reverse(item.bytes)));
         }
     }
 }

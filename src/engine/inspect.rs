@@ -122,8 +122,8 @@ pub fn inspect_item(item: &Item, root: &Path, now: u64) -> Inspect {
 /// ("Outside the current filters") instead of describing how it
 /// would come back, since it is not in the cleanup list at all. The
 /// status badge still names a managed, worktree, or configured item.
-/// Age is measured from the item's touched time (`newest`, stamped
-/// by `super::filter::apply_touched`).
+/// Age is measured from the item's touched time (stamped by
+/// `super::filter::apply_touched`).
 pub fn inspect_item_filtered(item: &Item, root: &Path, now: u64, matched: bool) -> Inspect {
     let (status, remedy) = if !matched {
         let status = if item.inspect_only {
@@ -162,7 +162,7 @@ pub fn inspect_item_filtered(item: &Item, root: &Path, now: u64, matched: bool) 
         kind_label: item.kind.label().to_string(),
         path: item.path.clone(),
         bytes: item.bytes,
-        age_days: age_days(now, item.newest),
+        age_days: age_days(now, item.touched),
         remedy,
         is_dir: true,
         status,

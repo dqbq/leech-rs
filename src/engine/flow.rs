@@ -321,12 +321,10 @@ impl SpreadMotion {
             !self.paused || self.spread < 1.0
         } else {
             self.spread = (self.spread - delta).max(0.0);
-            if self.spread == 0.0 {
-                if self.replay {
-                    self.replay = false;
-                    self.open = true;
-                    self.clock = 0.0;
-                }
+            if self.spread == 0.0 && self.replay {
+                self.replay = false;
+                self.open = true;
+                self.clock = 0.0;
             }
             true
         }

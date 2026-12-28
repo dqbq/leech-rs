@@ -44,19 +44,20 @@ pub const AGE_LABELS: [&str; 5] = ["Any", "1 mo", "3 mo", "6 mo", "1 yr"];
 
 const SECONDS_PER_DAY: u64 = 86_400;
 
-/// Stamp each in-project item's touched time into `newest`: the
+/// Stamp each item's `touched` time: for in-project kinds the
 /// later of the item's own newest change and its parent (project)
 /// folder's newest change, upstream's item age ("touched = project
 /// or own newest"). A `node_modules` untouched for a year inside a
 /// project edited yesterday is not a year old. Kinds that do not
-/// live in a project keep their own newest, as do items whose parent
-/// is not in `tree`.
+/// live in a project keep their own newest as `touched`, as do
+/// items whose parent is not in `tree`. `newest` itself is left
+/// alone: it stays the folder's own last change.
 ///
 /// The scan builds items from nodes without the parent at hand, so
 /// this runs over the finished tree: callers apply it once after a
 /// scan (and after each progress snapshot they display), before the
 /// age filter, the oldest-first sort, or the inspector read
-/// `newest`. It only ever raises `newest`, so re-applying is safe.
+/// `touched`. It only ever raises `touched`, so re-applying is safe.
 pub fn apply_touched(items: &mut [Item], tree: &Node) {
     fn collect(node: &Node, newest_by_path: &mut HashMap<PathBuf, u64>) {
         newest_by_path.insert(node.path.clone(), node.newest);
@@ -67,6 +68,7 @@ pub fn apply_touched(items: &mut [Item], tree: &Node) {
     let mut newest_by_path = HashMap::new();
     collect(tree, &mut newest_by_path);
     for item in items {
+        item.touched = item.touched.max(item.newest);
         if !item.kind.in_project() {
             continue;
         }
@@ -75,7 +77,7 @@ pub fn apply_touched(items: &mut [Item], tree: &Node) {
             .parent()
             .and_then(|parent| newest_by_path.get(parent))
         {
-            item.newest = item.newest.max(*parent_newest);
+            item.touched = item.touched.max(*parent_newest);
         }
     }
 }
@@ -143,7 +145,7 @@ impl Filter {
             return false;
         }
         let min_age = AGES_DAYS.get(self.age_idx).copied().unwrap_or(0);
-        let age_days = now.saturating_sub(item.newest) / SECONDS_PER_DAY;
+        let age_days = now.saturating_sub(item.touched) / SECONDS_PER_DAY;
         if age_days < min_age {
             return false;
         }
@@ -427,6 +429,7 @@ mod tests {
         // A future timestamp is age 0, not a huge age.
         let mut future = item("/home/u/c/target", Kind::Rust, 5_000_000, 0);
         future.newest = NOW + SECONDS_PER_DAY;
+        future.touched = NOW + SECONDS_PER_DAY;
         assert!(!f.item_matches(&future, &scope(), &scope(), NOW));
     }
 
@@ -605,9 +608,11 @@ mod tests {
             item("/home/u/elsewhere/target", Kind::Rust, 5_000_000, 400),
         ];
         apply_touched(&mut items, &tree);
-        assert_eq!(items[0].newest, recent, "in-project: parent wins");
-        assert_eq!(items[1].newest, old, "not in-project: own newest");
-        assert_eq!(items[2].newest, old, "parent not in tree: unchanged");
+        assert_eq!(items[0].touched, recent, "in-project: parent wins");
+        assert_eq!(items[1].touched, old, "not in-project: own newest");
+        assert_eq!(items[2].touched, old, "parent not in tree: unchanged");
+        // `newest` stays each folder's own last change.
+        assert!(items.iter().all(|item| item.newest == old));
         // The age filter now treats the node_modules as fresh.
         let f = Filter {
             age_idx: 1, // 30 days
@@ -617,7 +622,7 @@ mod tests {
         assert!(f.item_matches(&items[1], &scope(), &scope(), NOW));
         // Re-applying never lowers the touched time.
         apply_touched(&mut items, &tree);
-        assert_eq!(items[0].newest, recent);
+        assert_eq!(items[0].touched, recent);
     }
 
     /// B15: nested matched items count once in matched_bytes_under,
