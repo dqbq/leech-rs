@@ -4081,13 +4081,7 @@ mod tests {
         );
         assert_eq!(
             runner.calls.borrow()[0],
-            vec![
-                "brew",
-                "info",
-                "--json=v2",
-                "--cask",
-                "dqbq/tap/leech-rs"
-            ]
+            vec!["brew", "info", "--json=v2", "--cask", "dqbq/tap/leech-rs"]
         );
         // Pinned formula / cask.
         for (kind, info) in [
@@ -4193,13 +4187,7 @@ mod tests {
         assert_eq!(runner.calls.borrow().len(), 2);
         assert_eq!(
             runner.calls.borrow()[0],
-            vec![
-                "brew",
-                "info",
-                "--json=v2",
-                "--cask",
-                "dqbq/tap/leech-rs"
-            ]
+            vec!["brew", "info", "--json=v2", "--cask", "dqbq/tap/leech-rs"]
         );
         assert_eq!(
             runner.calls.borrow()[1],
