@@ -455,7 +455,7 @@ pub fn fine_factor(small: f32) -> f32 {
 pub fn vessel_radius_for(width: f64, height: f64, level: f64, group: bool, outer: bool) -> f64 {
     let small = width.min(height).max(0.0);
     if group {
-        (if outer { 11.0 } else { 7.0 }).min(small * 0.2)
+        (if outer { 11.0f64 } else { 7.0 }).min(small * 0.2)
     } else if level > 0.0015 {
         (small * 0.24).min(7.0)
     } else {

@@ -197,7 +197,7 @@ jobs:
   macos:
     name: macOS universal (Leech.app zip + CLI tarball)
     needs: meta
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     env:
       VERSION: ${{ needs.meta.outputs.version }}

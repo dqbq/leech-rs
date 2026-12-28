@@ -11,7 +11,23 @@
 #   "RUSTSEC-0000-0000",
 # ]
 #
-# No advisories are currently allowlisted.
+# Allowlisted 2026-12-28, all transitive via gpui/gpui_platform
+# =0.3.0 exact pin; revisit by 2027-01-28 or on any GPUI bump.
 
 [advisories]
-ignore = []
+ignore = [
+  # RUSTSEC-2026-0724: zbus 5.19.1 unknown D-Bus header disconnect;
+  # 6.9.0 also in tree, 5.x pinned by gpui_platform. DoS of session
+  # only, not code execution.
+  "RUSTSEC-2026-0724",
+  # RUSTSEC-2024-0436: paste unmaintained (build-time proc-macro).
+  "RUSTSEC-2024-0436",
+  # RUSTSEC-2026-0192: ttf-parser unmaintained; embedded fonts only.
+  "RUSTSEC-2026-0192",
+  # RUSTSEC-2026-0371: zbus_names unmaintained (zbus 5.x tree).
+  "RUSTSEC-2026-0371",
+  # RUSTSEC-2026-0370: zvariant unmaintained (zbus 5.x tree).
+  "RUSTSEC-2026-0370",
+  # RUSTSEC-2026-0372: zvariant_derive unmaintained (zbus 5.x tree).
+  "RUSTSEC-2026-0372",
+]

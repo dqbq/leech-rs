@@ -2228,7 +2228,7 @@ impl LeechView {
                 drag.moved = true;
             }
             if drag.moved {
-                self.turn = clamp_turn(drag.start_turn + dx as f64 / 600.0);
+                self.turn = clamp_turn(drag.start_turn + dx as f64 * 0.003);
                 self.hover = None;
                 self.hover_path = None;
                 cx.notify();
@@ -3404,15 +3404,6 @@ impl Render for LeechView {
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
                 this.on_hover(event, cx);
-            }))
-            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-                if !hovered {
-                    // Leave clears hover + drag (upstream Leave).
-                    this.hover = None;
-                    this.hover_path = None;
-                    this.turn_drag = None;
-                    cx.notify();
-                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
