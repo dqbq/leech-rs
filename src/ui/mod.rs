@@ -5987,7 +5987,7 @@ fn paint_label(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mut
     // Upstream label(): size by depth/room, measured fit, REST
     // dimmed and suppressed when truncated, size side/below.
     let outer = tile.depth == 0;
-    let size: f32 = if outer {
+    let size: f64 = if outer {
         12.5
     } else if !tile.is_group && tile.rect.w > 140.0 && tile.rect.h > 80.0 {
         13.0
@@ -6046,7 +6046,7 @@ fn paint_label(tile: &Tile, origin: Point<Pixels>, window: &mut Window, cx: &mut
         cx,
         origin + point(px(left as f32), px(top as f32)),
         &text,
-        size,
+        size as f32,
         with_alpha(rgb(BONE_HEX).into(), tile.alpha * bright),
         false,
         if tile.is_group {
