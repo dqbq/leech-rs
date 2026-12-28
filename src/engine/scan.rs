@@ -56,7 +56,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 use std::time::UNIX_EPOCH;
 use std::time::{Duration, Instant};
 
@@ -906,7 +906,7 @@ impl ListedEntry {
 /// and mount-root attribute together), entry metadata elsewhere.
 /// The folder's own identity/modified and each child's come from
 /// this listing, so no later stat repeats it.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn list_entries(path: &Path, parent_device: u64) -> (Vec<ListedEntry>, bool) {
     let read = match fs::read_dir(path) {
         Ok(read) => read,
